@@ -22,7 +22,7 @@ make test   # typecheck，加单测、kill -9 崩溃、重组、property/fuzz �
 
 只跑其中一类：`npm run test:crash`、`npm run test:reorg`、`npm run test:property`。
 
-复现 A1 原始代码 PoC 请 `git checkout a282221 && npm run test:poc`。
+复现 A1 原始代码的审计 PoC：`make audit-poc`（在临时 worktree 里运行，不动当前目录）。手动方式：`git checkout a282221 && npm ci && npm run test:poc`，只含 `a282221` 自带的用例。
 
 手动部署的顺序：
 

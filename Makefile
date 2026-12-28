@@ -1,4 +1,4 @@
-.PHONY: demo test
+.PHONY: demo test audit-poc
 .DEFAULT_GOAL := test
 
 # 依赖变化时自动重装
@@ -14,3 +14,7 @@ demo: node_modules/.package-lock.json
 test: node_modules/.package-lock.json
 	npm run typecheck
 	npm test
+
+# A1 原始代码（a282221）的审计 PoC：在临时 worktree 里运行，不动当前目录
+audit-poc:
+	./audit/run-poc.sh
