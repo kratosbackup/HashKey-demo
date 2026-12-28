@@ -1,0 +1,175 @@
+import type { Sources } from '../online/sources.ts'
+import { crashpoint } from '../shared/crashpoint.ts'
+import { alert, errorMessage, log } from '../shared/log.ts'
+import { proposalSchema, Rejection, type Proposal, type SignerClient, type SignerStatus } from '../shared/protocol.ts'
+import type { Journal, JournalAttempt, JournalOperation } from './journal.ts'
+
+/** 结论所在区块在这么多块以内仍会复查是否被重组。 */
+const RECHECK_DEPTH = 512
+
+export interface Outcome {
+  accepted: number
+  /** 按拒绝码计数。 */
+  rejected: Record<string, number>
+}
+
+/**
+ * 确定性执行层：把 Agent 的提案原样交给签名机，广播签名机返回的交易，推动结算。
+ * 它不替 Agent 过滤或修正提案，因此安全结论在 Agent 绕过它、直接连上签名机时同样成立。
+ */
+export class Dispatcher {
+  readonly #sources: Sources
+  readonly #journal: Journal
+  readonly #signer: SignerClient
+
+  constructor(sources: Sources, journal: Journal, signer: SignerClient) {
+    this.#sources = sources
+    this.#journal = journal
+    this.#signer = signer
+  }
+
+  async submit(proposals: unknown[]): Promise<Outcome> {
+    const outcome: Outcome = { accepted: 0, rejected: {} }
+    for (const raw of proposals) {
+      const code = await this.#submitOne(raw)
+      if (code === null) outcome.accepted++
+      else outcome.rejected[code] = (outcome.rejected[code] ?? 0) + 1
+    }
+    return outcome
+  }
+
+  async #submitOne(raw: unknown): Promise<string | null> {
+    const parsed = proposalSchema.safeParse(raw)
+    try {
+      // 格式非法或与已登记内容冲突的，照样交给签名机裁决，但不进日志
+      if (!parsed.success || this.#conflicts(parsed.data)) {
+        await this.#signer.propose(raw as Proposal)
+        return null
+      }
+      this.#journal.record(parsed.data)
+      crashpoint('agent:after-intent')
+      return await this.#sign(parsed.data)
+    } catch (err) {
+      if (err instanceof Rejection) return err.code
+      alert('agent-submit', '提交提案失败，稍后重试', { error: errorMessage(err) })
+      return 'UNAVAILABLE'
+    }
+  }
+
+  #conflicts(p: Proposal): boolean {
+    const existing = this.#journal.attempts(p.id).find((a) => a.attempt === p.attempt)
+    return existing !== undefined && JSON.stringify(existing.proposal) !== JSON.stringify(p)
+  }
+
+  /** 请求签名、落盘、广播；对同一 attempt 可以安全地重复执行。返回拒绝码，成功为 null。 */
+  async #sign(p: Proposal): Promise<string | null> {
+    try {
+      const signed = await this.#signer.propose(p)
+      crashpoint('agent:before-store-signature')
+      this.#journal.saveSignature(p, signed.hash, signed.raw)
+      crashpoint('agent:after-store-signature')
+      await this.#broadcast(signed.raw)
+      crashpoint('agent:after-broadcast')
+      return null
+    } catch (err) {
+      if (!(err instanceof Rejection) || err.code === 'INTERNAL') throw err
+      this.#journal.reject(p, err.code)
+      return err.code
+    }
+  }
+
+  /** 推进所有未结算的操作，并复查近期结论是否被重组推翻。cursor 是账本已扫到的高度。 */
+  async track(status: SignerStatus, cursor: number): Promise<void> {
+    for (const op of this.#journal.operations('settled', 'failed', 'suspended')) {
+      if (op.status !== 'suspended' && (op.blockNumber === null || op.blockNumber < cursor - RECHECK_DEPTH)) continue
+      await this.#isolated(op, async () => {
+        if (op.status === 'suspended' || (await this.#blockHash(op.blockNumber!)) !== op.blockHash) await this.#settle(op, status, cursor)
+      })
+    }
+    for (const op of this.#journal.operations('open')) await this.#isolated(op, () => this.#settle(op, status, cursor))
+  }
+
+  async #isolated(op: JournalOperation, fn: () => Promise<void>): Promise<void> {
+    try {
+      await fn()
+    } catch (err) {
+      log.warn('操作处理失败，稍后重试', { id: op.id, error: errorMessage(err) })
+    }
+  }
+
+  async #settle(op: JournalOperation, status: SignerStatus, cursor: number): Promise<void> {
+    const attempts = this.#journal.attempts(op.id)
+    const last = attempts.at(-1)!
+    if (last.raw === null) return void (await this.#sign(last.proposal))
+
+    const result = await this.#signer.settle(op.id)
+    switch (result.status) {
+      case 'settled':
+      case 'failed': {
+        // 等账本也扫到该区块再关闭，否则 Agent 会看到过期余额
+        if (result.blockNumber > cursor) return
+        const blockHash = await this.#blockHash(result.blockNumber)
+        if (result.status === 'settled') this.#journal.conclude(op.id, 'settled', { ...result, blockHash })
+        else {
+          this.#journal.conclude(op.id, 'failed', { ...result, blockHash })
+          alert(`failed:${op.id}`, '归集失败', { id: op.id, reason: result.reason })
+        }
+        return
+      }
+      case 'suspended':
+        return this.#journal.conclude(op.id, 'suspended')
+      case 'pending':
+        if (op.status !== 'open') this.#journal.conclude(op.id, 'open')
+        return this.#push(attempts, status)
+    }
+  }
+
+  /** 仍未上链：必要时用同一 nonce 加价替换（价格过低，或冷地址已变更），否则重播。 */
+  async #push(attempts: JournalAttempt[], status: SignerStatus): Promise<void> {
+    const { proposal, raw } = attempts.at(-1)!
+    const moved = proposal.method !== 'gas.topUp' && proposal.destination !== status.destination!.address
+    const { baseFeePerGas } = await this.#sources.primary.getBlock({ blockTag: 'latest' })
+    if (moved || (baseFeePerGas ?? 0n) > BigInt(proposal.maxFeePerGas)) {
+      const next = bump(proposal, status, baseFeePerGas ?? 0n)
+      if (next) {
+        if (moved) next.destination = status.destination!.address
+        this.#journal.record(next)
+        if ((await this.#sign(next)) === null) return
+      }
+      // 付往旧冷地址的签名不再重播
+      if (moved) return void alert(`moved:${proposal.id}`, '冷地址已变更且未能替换，停止广播旧签名', { id: proposal.id })
+    }
+    await this.#broadcast(raw!)
+  }
+
+  async #broadcast(raw: `0x${string}`): Promise<void> {
+    for (const client of this.#sources.all) {
+      try {
+        await client.sendRawTransaction({ serializedTransaction: raw })
+        return
+      } catch (err) {
+        const message = errorMessage(err)
+        if (/already known|already imported|known transaction|nonce too low/i.test(message)) return
+        log.warn('广播失败，稍后重试', { error: message })
+      }
+    }
+  }
+
+  async #blockHash(number: number) {
+    return (await this.#sources.primary.getBlock({ blockNumber: BigInt(number) })).hash
+  }
+}
+
+function bump(p: Proposal, status: SignerStatus, baseFee: bigint): Proposal | null {
+  const min = (a: bigint, b: bigint) => (a < b ? a : b)
+  const raise = (v: string) => (BigInt(v) * 11n + 9n) / 10n
+  const tip = raise(p.maxPriorityFeePerGas)
+  const floor = raise(p.maxFeePerGas)
+  const [feeCap, tipCap] = [BigInt(status.maxFeePerGas), BigInt(status.maxPriorityFeePerGas)]
+  if (floor > feeCap || tip > tipCap || baseFee + tip > feeCap) return null
+  const wanted = (baseFee * 5n) / 4n + tip
+  return {
+    ...p, attempt: p.attempt + 1,
+    maxFeePerGas: min(wanted > floor ? wanted : floor, feeCap).toString(), maxPriorityFeePerGas: tip.toString(),
+  }
+}

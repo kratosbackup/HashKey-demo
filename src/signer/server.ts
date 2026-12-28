@@ -71,6 +71,13 @@ async function handle(engine: SignerEngine, line: string): Promise<Response> {
         return { ok: true, result: await engine.settle(request.id) }
       case 'authorizeDestination':
         return { ok: true, result: await engine.authorizeDestination(request.authorization) }
+      case 'x402.pay':
+        return { ok: true, result: await engine.x402.pay(request.request) }
+      case 'x402.settle':
+        return { ok: true, result: await engine.x402.settle(request.id) }
+      case 'x402.delivered':
+        engine.x402.delivered(request.id)
+        return { ok: true, result: null }
     }
   } catch (err) {
     if (err instanceof Rejection) {

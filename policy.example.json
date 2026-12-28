@@ -11,7 +11,7 @@
     "0x0000000000000000000000000000000000000003"
   ],
   "maxIndex": 9999,
-  "nativeMinSweep": "0.01",
+  "nativeMinSweep": "0.03",
   "tokens": [
     {
       "symbol": "mUSD",
@@ -22,32 +22,59 @@
         "name": "Mock USD",
         "version": "1"
       },
-      "minSweep": "10",
-      "nativePerToken": "0.0003"
+      "minSweep": "100",
+      "nativePerToken": "0.0003",
+      "maxUnverified": "500",
+      "usdCeiling": "1.05"
     },
     {
       "symbol": "PLAIN",
       "address": "0x0000000000000000000000000000000000000012",
       "decimals": 18,
       "mode": "erc20",
-      "minSweep": "10",
-      "nativePerToken": "0.0003"
+      "minSweep": "100",
+      "nativePerToken": "0.0003",
+      "maxUnverified": "500",
+      "usdCeiling": "1.05"
     }
   ],
   "limits": {
     "maxFeePerGasGwei": "50",
-    "maxPriorityFeePerGasGwei": "5",
+    "maxPriorityFeePerGasGwei": "2",
     "gas": {
       "native": 60000,
       "erc20": 120000,
       "eip3009": 160000,
       "topUp": 60000
     },
-    "maxCostPerTx": "0.005",
-    "minValueToCost": 5,
-    "maxTopUp": "0.005",
-    "maxTopUpPerAddressDaily": "0.01",
-    "relayerDailyBudget": "0.2"
+    "maxCostPerTx": "0.006",
+    "minValueToCost": 4,
+    "maxTopUp": "0.006",
+    "maxTopUpPerAddressDaily": "0.012",
+    "relayerDailyBudget": "0.1"
   },
-  "authorizationTtlSeconds": 1800
+  "guards": {
+    "clock": "system",
+    "sweepFeeDailyBudget": "0.03",
+    "cooldownSeconds": 1200,
+    "maxProposalsPerHour": 60,
+    "breakerFailures": 3,
+    "ethUsdCeiling": "10000"
+  },
+  "authorizationTtlSeconds": 1800,
+  "x402": {
+    "asset": "0x0000000000000000000000000000000000000011",
+    "dailyBudget": "2",
+    "authorizationTtlSeconds": 60,
+    "cooldownSeconds": 600,
+    "maxUndelivered": 2,
+    "resources": [
+      {
+        "method": "GET",
+        "url": "http://127.0.0.1:8402/gas",
+        "payTo": "0x0000000000000000000000000000000000000021",
+        "maxAmount": "0.01"
+      }
+    ]
+  }
 }

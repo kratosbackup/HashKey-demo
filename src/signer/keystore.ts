@@ -8,27 +8,31 @@ import { generatePrivateKey, HDKey, privateKeyToAccount, publicKeyToAddress } fr
 
 const SEED_FILE = 'deposit.seed'
 const RELAYER_FILE = 'relayer.key'
+const BUYER_FILE = 'x402-buyer.key'
 /** 充值地址所在的 BIP-44 账户；在线服务只拿到这一层的 xpub。 */
 export const DEPOSIT_ACCOUNT_PATH = "m/44'/60'/0'"
 
 /**
  * 全系统唯一接触私钥的地方，只存在于签名机进程。
- * 充值地址由种子派生；gas 站（relayer）使用与种子无关的独立私钥，两者可以分别轮换。
+ * 充值地址由种子派生；gas 站（relayer）与 x402 小额付款账户各用与种子无关的独立私钥，可以分别轮换。
  */
 export class Keystore {
   readonly xpub: string
   readonly relayer: LocalAccount
+  /** Part C 之前生成的密钥目录没有它，此时为 null。 */
+  readonly buyer: LocalAccount | null
   readonly #account: HDKey
   readonly #external: HDKey
   readonly #addressIndex = new Map<string, number>()
   #indexedUpTo = -1
 
-  constructor(mnemonic: string, relayerKey: Hex) {
+  constructor(mnemonic: string, relayerKey: Hex, buyerKey?: Hex) {
     if (!validateMnemonic(mnemonic, wordlist)) throw new Error('种子文件内容无效')
     this.#account = HDKey.fromMasterSeed(mnemonicToSeedSync(mnemonic)).derive(DEPOSIT_ACCOUNT_PATH)
     this.#external = this.#account.deriveChild(0)
     this.xpub = this.#account.publicExtendedKey
     this.relayer = privateKeyToAccount(relayerKey)
+    this.buyer = buyerKey ? privateKeyToAccount(buyerKey) : null
   }
 
   deposit(index: number): LocalAccount {
@@ -68,21 +72,33 @@ export class Keystore {
         throw new Error(`无法读取密钥文件 ${name}: ${reason}`)
       }
     }
-    const relayerKey = read(RELAYER_FILE)
-    if (!/^0x[0-9a-f]{64}$/.test(relayerKey)) throw new Error(`${RELAYER_FILE} 格式不正确`)
-    return new Keystore(read(SEED_FILE), relayerKey as Hex)
+    const readKey = (name: string): Hex => {
+      const key = read(name)
+      if (!/^0x[0-9a-f]{64}$/.test(key)) throw new Error(`${name} 格式不正确`)
+      return key as Hex
+    }
+    const relayerKey = readKey(RELAYER_FILE)
+    return new Keystore(read(SEED_FILE), relayerKey, existsSync(join(dir, BUYER_FILE)) ? readKey(BUYER_FILE) : undefined)
   }
 
   /** 生成全新的测试密钥；已存在时拒绝覆盖。 */
   static init(dir: string): Keystore {
     mkdirSync(dir, { recursive: true, mode: 0o700 })
     if (existsSync(join(dir, SEED_FILE)) || existsSync(join(dir, RELAYER_FILE))) throw new Error('密钥已存在，拒绝覆盖')
-    const write = (name: string, content: string) => {
-      writeFileSync(join(dir, name), `${content}\n`, { mode: 0o600, flag: 'wx' })
-      chmodSync(join(dir, name), 0o600)
-    }
-    write(SEED_FILE, generateMnemonic(wordlist, 256))
-    write(RELAYER_FILE, generatePrivateKey())
+    writeSecret(dir, SEED_FILE, generateMnemonic(wordlist, 256))
+    writeSecret(dir, RELAYER_FILE, generatePrivateKey())
+    return Keystore.initBuyer(dir)
+  }
+
+  /** 为已有的密钥目录补一个 x402 付款账户；已存在时拒绝覆盖。 */
+  static initBuyer(dir: string): Keystore {
+    Keystore.load(dir)
+    writeSecret(dir, BUYER_FILE, generatePrivateKey())
     return Keystore.load(dir)
   }
+}
+
+function writeSecret(dir: string, name: string, content: string): void {
+  writeFileSync(join(dir, name), `${content}\n`, { mode: 0o600, flag: 'wx' })
+  chmodSync(join(dir, name), 0o600)
 }

@@ -3,6 +3,7 @@ import { parseEther, parseGwei, parseUnits } from 'viem'
 import { z } from 'zod'
 import { finalitySchema, LOCAL_CHAIN_ID, localRpcUrl } from '../shared/chain.ts'
 import { checksumAddress, GUARDIAN_COUNT } from '../shared/destination.ts'
+import { canonicalUrl } from '../shared/x402.ts'
 
 const decimal = z
   .string()
@@ -10,6 +11,7 @@ const decimal = z
   .refine((v) => /[1-9]/.test(v), '必须大于 0')
 const ether = decimal.transform((v) => parseEther(v))
 const gwei = decimal.transform((v) => parseGwei(v))
+const usd = decimal.transform((v) => parseUnits(v, 6))
 const gasLimit = z.int().min(21_000).max(1_000_000).transform(BigInt)
 
 const tokenSchema = z
@@ -24,10 +26,37 @@ const tokenSchema = z
     minSweep: decimal,
     /** 一个代币值多少原生币。由运维给出的保守固定值，不接受在线价格。 */
     nativePerToken: ether,
+    /** 已签名但尚未核实到账的总量上限，即该代币突然变恶意时最多能损失多少。 */
+    maxUnverified: decimal,
+    /** 一个代币的美元价格上界，只用于推导损失上界 L。 */
+    usdCeiling: usd,
   })
   .refine((t) => t.mode === 'erc20' || t.domain !== undefined, 'eip3009 代币必须提供 domain')
-  .transform((t) => ({ ...t, minSweep: parseUnits(t.minSweep, t.decimals) }))
+  .transform((t) => ({ ...t, minSweep: parseUnits(t.minSweep, t.decimals), maxUnverified: parseUnits(t.maxUnverified, t.decimals) }))
   .refine((t) => t.minSweep > 0n, 'minSweep 小于代币最小单位')
+  .refine((t) => t.maxUnverified >= t.minSweep, 'maxUnverified 不能小于 minSweep，否则永远无法归集')
+
+/** Part C：x402 小额付款。整段省略即禁用。 */
+const x402Schema = z.strictObject({
+  /** 付款用的稳定币，必须是 tokens 里的 eip3009 代币。 */
+  asset: checksumAddress,
+  /** 滑动 24 小时付款总额上限。 */
+  dailyBudget: decimal,
+  /** 授权有效期上限；报价要求更短时取更短的。 */
+  authorizationTtlSeconds: z.int().min(10).max(600),
+  /** 同一资源两次付款的最小间隔。 */
+  cooldownSeconds: z.int().min(0).max(86_400),
+  /** 连续这么多次已收款却未确认交付，就停止向该资源付款，等待人工恢复。 */
+  maxUndelivered: z.int().min(1),
+  /** 唯一的收款依据：只有登记过的资源才付款，收款人与价格以这里为准。 */
+  resources: z.array(z.strictObject({
+    method: z.literal('GET'),
+    /** 完整 URL，含查询串；请求与报价都必须与它完全相同。 */
+    url: localRpcUrl.refine((v) => canonicalUrl(v) === v, '必须是归一化后的绝对 URL，不含用户信息与片段'),
+    payTo: checksumAddress,
+    maxAmount: decimal,
+  })).min(1).refine((list) => new Set(list.map((r) => r.url)).size === list.length, '资源重复'),
+})
 
 /** 签名机的全部策略。任何一项都不能由在线服务覆盖；冷地址不在这里，只能走离线授权。 */
 export const policySchema = z.strictObject({
@@ -56,8 +85,42 @@ export const policySchema = z.strictObject({
     /** relayer 24 小时总支出硬顶：补 gas 金额 + relayer 付出的全部手续费。 */
     relayerDailyBudget: ether,
   }),
+  /** Part B：假设提案方（LLM Agent）完全失控时仍然成立的护栏。没有默认值，漏配即拒绝启动。规则说明见 POLICY.md。 */
+  guards: z.strictObject({
+    /** 滑动窗口的时间来源；chain 仅用于本地加速模拟。 */
+    clock: z.enum(['system', 'chain']),
+    /** 充值地址自付手续费（原生币归集与 ERC-20 transfer）的滑动 24 小时总上限。 */
+    sweepFeeDailyBudget: ether,
+    /** 同一地址、资产、方法两次发起新操作的最小间隔。 */
+    cooldownSeconds: z.int().min(0).max(86_400),
+    /** 任意 1 小时内受理的提案总数，无论签名还是拒绝。 */
+    maxProposalsPerHour: z.int().min(1),
+    /** 24 小时内有这么多个不同地址因代币自身原因失败，就熔断该代币；到账不符一次即熔断。 */
+    breakerFailures: z.int().min(1),
+    /** 1 ETH 的美元价格上界，只用于推导损失上界 L。 */
+    ethUsdCeiling: usd,
+  }),
   /** EIP-3009 授权的有效期。 */
   authorizationTtlSeconds: z.int().min(60).max(86_400),
+  x402: x402Schema.optional(),
+}).transform((policy, ctx) => {
+  if (!policy.x402) return { ...policy, x402: undefined }
+  const token = policy.tokens.find((t) => t.address === policy.x402!.asset && t.mode === 'eip3009')
+  if (!token) {
+    ctx.addIssue({ code: 'custom', path: ['x402', 'asset'], message: '必须是 tokens 里的 eip3009 代币' })
+    return z.NEVER
+  }
+  const units = (v: string) => parseUnits(v, token.decimals)
+  const x402 = {
+    ...policy.x402,
+    dailyBudget: units(policy.x402.dailyBudget),
+    resources: policy.x402.resources.map((r) => ({ ...r, maxAmount: units(r.maxAmount) })),
+  }
+  if (x402.resources.some((r) => r.maxAmount === 0n || r.maxAmount > x402.dailyBudget)) {
+    ctx.addIssue({ code: 'custom', path: ['x402', 'resources'], message: 'maxAmount 必须大于最小单位且不超过 dailyBudget' })
+    return z.NEVER
+  }
+  return { ...policy, x402 }
 })
 
 export type Policy = z.infer<typeof policySchema>

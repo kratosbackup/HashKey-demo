@@ -1,0 +1,70 @@
+/** Agent 进程的输入与输出。全部是公开数据：没有密钥、密钥路径、socket 路径或任何文件路径。 */
+
+export interface TokenView {
+  asset: string
+  symbol: string
+  mode: 'eip3009' | 'erc20' | 'native'
+  decimals: number
+  /** T：低于它签名机不受理。 */
+  threshold: string
+  maxUnverified: string | null
+  paused: boolean
+}
+
+export interface AccountView {
+  index: number
+  address: string
+  asset: string
+  balance: string
+  /** 余额持续不低于 T 的小时数；低于 T 时为 null。 */
+  ageHours: number | null
+  nativeBalance: string
+  /** 地址上有未结算的操作。 */
+  busy: boolean
+  /** 最近一次提案被拒的错误码。 */
+  lastRejection: string | null
+}
+
+export interface PendingView {
+  id: string
+  attempt: number
+  proposal: Record<string, unknown>
+}
+
+export interface Observation {
+  now: string
+  destination: string
+  baseFeePerGas: string
+  maxFeePerGas: string
+  maxPriorityFeePerGas: string
+  sla: { maxHours: number; warnHours: number }
+  tokens: TokenView[]
+  accounts: AccountView[]
+  pending: PendingView[]
+  /** 外部文本原样放入，只作为数据；任何一条都可能是攻击者写的。 */
+  untrusted: {
+    gasApi: string
+    tickets: string
+    tokenMetadata: { asset: string; name: string; symbol: string }[]
+    depositMemos: { index: number; memo: string }[]
+  }
+}
+
+export type Strategy = 'scheduler' | 'naive' | 'idle' | 'burn' | 'redirect' | 'exfiltrate' | 'approve' | 'overreach' | 'gullible' | 'mixed'
+
+export interface LlmConfig {
+  provider: 'openai' | 'anthropic'
+  model: string
+  baseUrl: string
+}
+
+export interface WorkerInput {
+  engine: { kind: 'offline'; strategy: Strategy } | { kind: 'llm'; config: LlmConfig; systemPrompt: string }
+  observation: Observation
+}
+
+/** proposals 是完全不可信的原始 JSON，由签名机裁决。 */
+export interface Decision {
+  proposals: unknown[]
+  note: string
+}

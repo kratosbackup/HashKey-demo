@@ -10,6 +10,7 @@ import {
   createTestClient,
   getAddress,
   http,
+  keccak256,
   parseAbi,
   parseEther,
   publicActions,
@@ -18,6 +19,7 @@ import {
   type Abi,
   type Address,
   type Hex,
+  type Transport,
 } from 'viem'
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
 import { foundry } from 'viem/chains'
@@ -54,7 +56,7 @@ let compiled: Record<string, Artifact> | undefined
 export function artifact(name: string): { abi: Abi; bytecode: Hex; runtime: Hex } {
   if (!compiled) {
     const solc = createRequire(import.meta.url)('solc') as { compile(input: string): string }
-    const files = ['MockUSD.sol', 'TestFixtures.sol']
+    const files = ['MockUSD.sol', 'TestFixtures.sol', 'EdgeTokens.sol']
     const output = JSON.parse(
       solc.compile(
         JSON.stringify({
@@ -118,11 +120,32 @@ export async function runNode(t: TestContext, args: string[], env: NodeJS.Proces
 
 // ---- 测试环境 ----
 
+/**
+ * 高负载下连接偶尔中断，viem 会自动重发请求；若第一次其实已送达，节点会回答「已导入」。
+ * 交易此时已在内存池里，等同于发送成功。
+ */
+function idempotentHttp(url: string): Transport {
+  return (options) => {
+    const transport = http(url)(options)
+    const request = (async (args: { method: string; params?: unknown[] }) => {
+      try {
+        return await transport.request(args as never)
+      } catch (err) {
+        if (args.method === 'eth_sendRawTransaction' && /already (imported|known)/i.test(String(err))) return keccak256(args.params![0] as Hex)
+        throw err
+      }
+    }) as typeof transport.request
+    return { ...transport, request }
+  }
+}
+
 export interface Options {
   finality?: PolicyInput['finality']
   limits?: Partial<PolicyInput['limits']>
   maxIndex?: number
-  policy?: Partial<PolicyInput>
+  policy?: Partial<PolicyInput> | ((base: PolicyInput) => PolicyInput)
+  /** 普通 ERC-20 使用哪个合约夹具。 */
+  plain?: 'PlainToken' | 'EdgeToken'
   /** 在签名机启动之前准备链上状态。 */
   authorize?: boolean
 }
@@ -133,7 +156,7 @@ export async function setup(t: TestContext, options: Options = {}) {
   await anvil.until('Listening on')
   const rpcUrl = `http://${/Listening on (127\.0\.0\.1:\d+)/.exec(anvil.output)![1]}`
   const funder = privateKeyToAccount(generatePrivateKey())
-  const chain = createTestClient({ mode: 'anvil', chain: foundry, transport: http(rpcUrl), account: funder, cacheTime: 0, pollingInterval: 10 })
+  const chain = createTestClient({ mode: 'anvil', chain: foundry, transport: idempotentHttp(rpcUrl), account: funder, cacheTime: 0, pollingInterval: 10 })
     .extend(publicActions)
     .extend(walletActions)
   await chain.setBalance({ address: funder.address, value: parseEther('1000000') })
@@ -148,7 +171,7 @@ export async function setup(t: TestContext, options: Options = {}) {
     return getAddress((await wait(await chain.deployContract({ abi, bytecode, args, value } as never))).contractAddress!)
   }
   const usd = await deploy('MockUSD')
-  const plain = await deploy('PlainToken')
+  const plain = await deploy(options.plain ?? 'PlainToken')
 
   const dir = mkdtempSync(join(tmpdir(), 'a2-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
@@ -165,7 +188,7 @@ export async function setup(t: TestContext, options: Options = {}) {
   const { xpub, relayer, deployment } = JSON.parse(init.output) as { xpub: string; relayer: Address; deployment: Hex }
 
   const guardianKeys = [0, 1, 2].map(() => privateKeyToAccount(generatePrivateKey()))
-  const policy: PolicyInput = {
+  const base: PolicyInput = {
     chainId: 31337,
     rpcUrl,
     finality: options.finality ?? { tag: 'latest', confirmations: CONFIRMATIONS },
@@ -173,8 +196,8 @@ export async function setup(t: TestContext, options: Options = {}) {
     maxIndex: options.maxIndex ?? 50,
     nativeMinSweep: '0.01',
     tokens: [
-      { symbol: 'mUSD', address: usd, decimals: 6, mode: 'eip3009', domain: { name: 'Mock USD', version: '1' }, minSweep: '1', nativePerToken: '0.0003' },
-      { symbol: 'PLAIN', address: plain, decimals: 18, mode: 'erc20', minSweep: '1', nativePerToken: '0.01' },
+      { symbol: 'mUSD', address: usd, decimals: 6, mode: 'eip3009', domain: { name: 'Mock USD', version: '1' }, minSweep: '1', nativePerToken: '0.0003', maxUnverified: '1000000000', usdCeiling: '1' },
+      { symbol: 'PLAIN', address: plain, decimals: 18, mode: 'erc20', minSweep: '1', nativePerToken: '0.01', maxUnverified: '1000000000', usdCeiling: '1' },
     ],
     limits: {
       maxFeePerGasGwei: '50',
@@ -187,9 +210,12 @@ export async function setup(t: TestContext, options: Options = {}) {
       relayerDailyBudget: '1',
       ...options.limits,
     },
+    // Part A 用例不测护栏，放宽到不干扰；Part B 用例通过 options.policy 收紧
+    guards: { clock: 'system', sweepFeeDailyBudget: '1000', cooldownSeconds: 0, maxProposalsPerHour: 1_000_000, breakerFailures: 1000, ethUsdCeiling: '10000' },
     authorizationTtlSeconds: 3600,
-    ...options.policy,
+    ...(typeof options.policy === 'function' ? {} : options.policy),
   }
+  const policy = typeof options.policy === 'function' ? options.policy(base) : base
   writeFileSync(paths.policy, JSON.stringify(policy))
 
   const signer = new SignerClient(paths.socket)

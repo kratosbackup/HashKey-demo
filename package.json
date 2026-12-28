@@ -12,11 +12,18 @@
     "signer": "node src/signer/main.ts",
     "online": "node --env-file=.env src/online/main.ts",
     "authorize": "node src/offline/authorize.ts",
+    "agent": "node --env-file=.env src/agent/main.ts",
+    "watchdog": "node src/watchdog/main.ts",
+    "simulate": "node src/sim/main.ts",
+    "redteam": "node src/redteam/main.ts",
+    "x402-demo": "node src/x402/demo.ts",
     "typecheck": "tsc --noEmit",
     "test": "node --test 'test/**/*.test.ts'",
     "test:crash": "node --test test/crash.test.ts",
     "test:reorg": "node --test test/reorg.test.ts",
-    "test:property": "node --test 'test/property-*.test.ts'"
+    "test:property": "node --test 'test/property-*.test.ts'",
+    "test:redteam": "node --test 'test/redteam/*.test.ts'",
+    "test:x402": "node --test 'test/x402/*.test.ts'"
   },
   "dependencies": {
     "@scure/bip39": "^2.5.0",

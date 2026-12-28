@@ -1,4 +1,5 @@
 import {
+  decodeFunctionData,
   encodeFunctionData,
   keccak256,
   parseEventLogs,
@@ -34,11 +35,15 @@ import {
   type SignedOperation,
   type SignerStatus,
 } from '../shared/protocol.ts'
+import { transferTypedData } from '../shared/x402.ts'
+import { Clock } from './clock.ts'
 import type { Keystore } from './keystore.ts'
 import { tokenValue, type Policy, type TokenPolicy } from './policy.ts'
-import type { Operation, Signature, SignerStore } from './store.ts'
+import type { FaultKind, Operation, Signature, SignerStore } from './store.ts'
+import { X402Guard } from './x402-guard.ts'
 
 const DAY_MS = 86_400_000
+const HOUR_MS = 3_600_000
 /** 重组后交易可能落在比签名时更低的高度，查找事件时往前多看这么多块。 */
 const REORG_MARGIN = 512
 
@@ -65,6 +70,8 @@ export class SignerEngine {
   readonly #policy: Policy
   readonly #keys: Keystore
   readonly #deployment: Hex
+  readonly #clock: Clock
+  readonly x402: X402Guard
 
   constructor(client: Client, store: SignerStore, policy: Policy, keys: Keystore) {
     this.#client = client
@@ -72,9 +79,11 @@ export class SignerEngine {
     this.#policy = policy
     this.#keys = keys
     this.#deployment = deploymentId(keys.xpub)
+    this.#clock = new Clock(client, store, policy.guards.clock)
     store.pin('deployment', this.#deployment)
     store.pin('relayer', keys.relayer.address)
     store.pin('guardians', [...policy.guardians].sort().join(','))
+    this.x402 = new X402Guard(client, store, policy, keys, this.#clock)
   }
 
   // ---- 冷地址 ----
@@ -107,6 +116,7 @@ export class SignerEngine {
 
     const target = auth.change.newDestination
     if (target === this.#keys.relayer.address) throw reject('冷地址不能是 relayer')
+    if (target === this.#keys.buyer?.address) throw reject('冷地址不能是 x402 付款账户')
     if (this.#policy.tokens.some((t) => t.address === target)) throw reject('冷地址不能是代币合约')
     // 覆盖全部可签名的序号，包括尚未分配给用户的
     if (this.#keys.hasDepositAddress(target, this.#policy.maxIndex)) {
@@ -132,13 +142,29 @@ export class SignerEngine {
       maxFeePerGas: p.limits.maxFeePerGasGwei.toString(),
       maxPriorityFeePerGas: p.limits.maxPriorityFeePerGasGwei.toString(),
       nativeMinSweep: p.nativeMinSweep.toString(),
-      tokens: p.tokens.map((t) => ({ address: t.address, symbol: t.symbol, mode: t.mode, minSweep: t.minSweep.toString() })),
+      tokens: p.tokens.map((t) => ({
+        address: t.address, symbol: t.symbol, mode: t.mode, decimals: t.decimals, minSweep: t.minSweep.toString(),
+        maxUnverified: t.maxUnverified.toString(), paused: this.#store.paused(t.address),
+      })),
+      x402: await this.x402.status(),
     }
   }
 
   // ---- 签名 ----
 
   async propose(p: Proposal): Promise<SignedOperation> {
+    try {
+      return await this.#propose(p)
+    } catch (err) {
+      // 余额与参数都已核对过，此时预演失败只能归因于代币合约自身
+      if (err instanceof Rejection && (err.code === 'SIMULATION_FAILED' || err.code === 'GAS_LIMIT_EXCEEDED') && p.asset !== 'native') {
+        this.#fault(p.asset, 'simulation', p.index, null, await this.#clock.now())
+      }
+      throw err
+    }
+  }
+
+  async #propose(p: Proposal): Promise<SignedOperation> {
     const cold = await this.destination()
     const existing = this.#store.operation(p.id)
     const signatures = existing ? this.#store.signatures(p.id) : []
@@ -154,10 +180,21 @@ export class SignerEngine {
       return { hash: replay.hash, raw: replay.raw, amount: replay.amount.toString() }
     }
 
+    const now = await this.#clock.now()
+    const { guards } = this.#policy
+    if (!this.#store.admitProposal(now, HOUR_MS, guards.maxProposalsPerHour)) {
+      alert('rate-limited', '提案频率超过上限，疑似提案方失控', { limit: guards.maxProposalsPerHour })
+      throw new Rejection('RATE_LIMITED', '一小时内的提案数已达上限')
+    }
     const { method, token } = this.#checkStatic(p, cold?.address)
+    if (token && this.#store.paused(token.address)) throw new Rejection('TOKEN_PAUSED', '该代币已熔断，等待人工排查')
     const amount = BigInt(p.amount)
     const fees: Fees = { maxFeePerGas: BigInt(p.maxFeePerGas), maxPriorityFeePerGas: BigInt(p.maxPriorityFeePerGas) }
     this.#checkSequence(p, method, existing, signatures.at(-1), fees)
+    const lastOpened = existing ? null : this.#store.lastOpenedAt(p.index, p.asset, method)
+    if (lastOpened !== null && now - lastOpened < guards.cooldownSeconds * 1000) {
+      throw new Rejection('COOLDOWN', '该地址仍在归集冷却期内')
+    }
 
     const source = this.#keys.deposit(p.index)
     const recipient = method === 'gas.topUp' ? source.address : cold!.address
@@ -170,8 +207,14 @@ export class SignerEngine {
       throw new Rejection('NONCE_CONSUMED', '该操作的 nonce 已上链，无法替换')
     }
 
+    // 低于当前 base fee 的交易上不了链，却会占住 relayer 的 nonce，堵死后面所有归集
+    const { baseFeePerGas } = await this.#client.getBlock({ blockTag: 'latest' })
+    if (fees.maxFeePerGas < (baseFeePerGas ?? 0n)) throw new Rejection('FEE_TOO_LOW', 'maxFeePerGas 低于当前 base fee')
+
     const draft = await this.#draft(method, token, source, recipient, amount, existing, p)
+    if (draft.call.data !== '0x') this.#checkExposure(p, token!)
     const gas = await this.#estimate(sender, draft)
+    if (draft.call.data !== '0x') await this.#checkEffect(sender, token!, source.address, recipient, amount, draft.call, gas)
     let topUp = 0n
     if (method === 'gas.topUp') {
       topUp = await this.#topUpAmount(token!, source.address, cold!.address, amount, fees)
@@ -198,7 +241,12 @@ export class SignerEngine {
     }
     const nextTopUp = existing ? maxBigInt(existing.topUp, topUp) : topUp
     const nextBudget = relayed ? (existing ? maxBigInt(existing.budget, topUp + cost) : topUp + cost) : 0n
-    if (relayed) await this.#checkRelayerBudget(p, nextTopUp, nextBudget)
+    const nextFee = relayed ? 0n : maxBigInt(existing?.fee ?? 0n, cost)
+    const charged = this.#store.chargedOperations(now - DAY_MS).filter((o) => o.id !== p.id)
+    if (relayed) await this.#checkRelayerBudget(p, charged, nextTopUp, nextBudget)
+    else if (sum(charged.map((o) => o.fee)) + nextFee > guards.sweepFeeDailyBudget) {
+      throw new Rejection('BUDGET_EXCEEDED', '充值地址自付手续费的 24 小时总上限已用完')
+    }
 
     const raw = await draft.account.signTransaction({
       type: 'eip1559', chainId: LOCAL_CHAIN_ID, nonce, gas, ...draft.call, ...fees,
@@ -211,14 +259,16 @@ export class SignerEngine {
       attempt: p.attempt, proposal: fingerprint, hash: keccak256(raw), raw, destination: recipient, amount: sent, ...fees,
     }
     const operation: Operation = existing
-      ? { ...existing, topUp: nextTopUp, budget: nextBudget, signedAt: Date.now() }
+      ? { ...existing, topUp: nextTopUp, budget: nextBudget, fee: nextFee, signedAt: now }
       : {
           id: p.id, method, index: p.index, asset: p.asset, amount, sender, nonce,
           authNonce: draft.authNonce,
           startBlock: Number(await this.#client.getBlockNumber()),
           status: 'open', topUp: nextTopUp,
           budget: nextBudget,
-          signedAt: Date.now(),
+          fee: nextFee,
+          signedAt: now,
+          openedAt: now,
         }
     crashpoint('signer:before-persist')
     this.#store.recordSignature(operation, signature)
@@ -297,31 +347,12 @@ export class SignerEngine {
 
     const authNonce = existing?.authNonce ?? (await this.#authorizationNonce(token!, source.address, p))
     const { timestamp } = await this.#client.getBlock({ blockTag: 'latest' })
-    const message = {
-      from: source.address,
-      to: recipient,
-      value: amount,
-      validAfter: 0n,
-      validBefore: timestamp + BigInt(this.#policy.authorizationTtlSeconds),
-      nonce: authNonce,
-    }
-    const signature = parseSignature(
-      await source.signTypedData!({
-        domain: { ...token!.domain!, chainId: LOCAL_CHAIN_ID, verifyingContract: token!.address },
-        types: {
-          TransferWithAuthorization: [
-            { name: 'from', type: 'address' },
-            { name: 'to', type: 'address' },
-            { name: 'value', type: 'uint256' },
-            { name: 'validAfter', type: 'uint256' },
-            { name: 'validBefore', type: 'uint256' },
-            { name: 'nonce', type: 'bytes32' },
-          ],
-        },
-        primaryType: 'TransferWithAuthorization',
-        message,
-      }),
-    )
+    const typedData = transferTypedData(token!.address, token!.domain!, {
+      from: source.address, to: recipient, value: amount.toString(), validAfter: '0',
+      validBefore: (timestamp + BigInt(this.#policy.authorizationTtlSeconds)).toString(), nonce: authNonce,
+    })
+    const { message } = typedData
+    const signature = parseSignature(await source.signTypedData!(typedData))
     const data = encodeFunctionData({
       abi: eip3009Abi,
       functionName: 'transferWithAuthorization',
@@ -367,6 +398,42 @@ export class SignerEngine {
     return gas
   }
 
+  /** 在途敞口：代币在上链那一刻才变恶意时，最多只能吞掉已签名未核实的这部分。 */
+  #checkExposure(p: Proposal, token: TokenPolicy): void {
+    const inFlight = sum(this.#store.liveOperations()
+      .filter((o) => o.id !== p.id && o.asset === token.address && o.method !== 'gas.topUp')
+      .map((o) => o.amount))
+    if (inFlight + BigInt(p.amount) > token.maxUnverified) throw new Rejection('EXPOSURE_EXCEEDED', '该代币未核实到账的在途总量超过上限')
+  }
+
+  /** 预演转账前后的真实余额：扣费代币在签名之前就会被发现，不必付出任何本金。 */
+  async #checkEffect(sender: Address, token: TokenPolicy, from: Address, to: Address, amount: bigint, call: Call, gas: bigint): Promise<void> {
+    const balanceOf = (owner: Address) => ({
+      account: sender, to: token.address, data: encodeFunctionData({ abi: erc20Abi, functionName: 'balanceOf', args: [owner] }),
+    })
+    await this.#read(async () => {
+      const [block] = await this.#client.simulateBlocks({
+        blockTag: 'latest',
+        blocks: [{ calls: [balanceOf(from), balanceOf(to), { account: sender, ...call, gas }, balanceOf(from), balanceOf(to)] }],
+      })
+      const calls = block!.calls
+      if (calls.some((c) => c.status !== 'success')) throw new Rejection('SIMULATION_FAILED', '余额预演执行失败')
+      const [fromBefore, toBefore, , fromAfter, toAfter] = calls.map((c) => (c.data === '0x' ? 0n : BigInt(c.data)))
+      if (toAfter! - toBefore! < amount || fromBefore! - fromAfter! > amount) {
+        throw new Rejection('SIMULATION_FAILED', '预演到账金额与转账金额不符')
+      }
+    })
+  }
+
+  /** 代币自身造成的失败；达到阈值即持久化熔断并告警。 */
+  #fault(asset: Address, kind: FaultKind, index: number, operationId: string | null, now: number): void {
+    const reason = this.#store.recordFault(
+      { asset, kind, index, operationId, at: now },
+      { since: now - DAY_MS, threshold: this.#policy.guards.breakerFailures },
+    )
+    if (reason) alert(`token-paused:${asset}`, '代币行为异常，已自动熔断', { asset, reason, id: operationId })
+  }
+
   /** 合约层失败转成 SIMULATION_FAILED；网络错误原样抛出，由调用方重试。 */
   async #read<T>(fn: () => Promise<T>): Promise<T> {
     try {
@@ -398,10 +465,8 @@ export class SignerEngine {
     return topUp
   }
 
-  async #checkRelayerBudget(p: Proposal, topUp: bigint, budget: bigint): Promise<void> {
+  async #checkRelayerBudget(p: Proposal, recent: Operation[], topUp: bigint, budget: bigint): Promise<void> {
     const { limits } = this.#policy
-    const recent = this.#store.operationsSince(Date.now() - DAY_MS).filter((o) => o.id !== p.id)
-    const sum = (list: bigint[]) => list.reduce((a, b) => a + b, 0n)
     const toAddress = sum(recent.filter((o) => o.index === p.index).map((o) => o.topUp))
     if (topUp > 0n && toAddress + topUp > limits.maxTopUpPerAddressDaily) {
       throw new Rejection('BUDGET_EXCEEDED', '该地址 24 小时补 gas 累计超限')
@@ -436,7 +501,7 @@ export class SignerEngine {
     if (result.status === 'pending') {
       if (op.status !== 'open') this.#store.reopen(op)
     } else {
-      this.#store.conclude(id, result.status, result.status === 'settled' ? result.hash : null)
+      this.#store.conclude(id, result.status, result.status === 'settled' ? result.hash : null, await this.#clock.now())
     }
     return result
   }
@@ -452,12 +517,26 @@ export class SignerEngine {
       if (Number(receipt.blockNumber) > final) return { status: 'pending' }
       if (receipt.status === 'success') return (await this.#arrival(op, [sig], receipt)) ?? failed('收款地址没有收到对应金额')
       // relayer 的交易失败，可能是别人抢先提交了同一份授权：钱仍然只会到冷地址
-      return (await this.#authorizationResult(op, signatures, final)) ?? failed('交易执行失败')
+      const authorized = await this.#authorizationResult(op, signatures, final)
+      if (authorized) return authorized
+      await this.#reverted(op, sig, receipt)
+      return failed('交易执行失败')
     }
 
     const mined = await this.#client.getTransactionCount({ address: op.sender, blockNumber: BigInt(final) })
     if (mined > op.nonce) return (await this.#authorizationResult(op, signatures, final)) ?? failed('nonce 被其他交易占用')
     return { status: (await this.#executable(op, signatures)) ? 'pending' : 'suspended' }
+  }
+
+  /** 上链后回滚：预演通过却失败，归因于代币；授权过期例外，那是提案方拖延造成的，不能借此熔断正常代币。 */
+  async #reverted(op: Operation, sig: Signature, receipt: TransactionReceipt): Promise<void> {
+    if (op.asset === 'native' || op.method === 'gas.topUp') return
+    if (op.method === 'erc3009.transferWithAuthorization') {
+      const { args } = decodeFunctionData({ abi: eip3009Abi, data: parseTransaction(sig.raw).data! })
+      const { timestamp } = await this.#client.getBlock({ blockHash: receipt.blockHash })
+      if (timestamp >= (args[4] as bigint)) return
+    }
+    this.#fault(op.asset, 'revert', op.index, op.id, await this.#clock.now())
   }
 
   /**
@@ -501,6 +580,10 @@ export class SignerEngine {
         }
       }
       return { status: 'settled', hash: receipt.transactionHash, blockNumber: Number(receipt.blockNumber), received: sig.amount.toString() }
+    }
+    // 先熔断再给出结论：结论一落盘，这笔敞口就释放了
+    if (op.asset !== 'native' && op.method !== 'gas.topUp') {
+      this.#fault(op.asset, 'shortfall', op.index, op.id, await this.#clock.now())
     }
     alert(`not-received:${op.id}`, '交易成功但收款地址没有收到对应金额', { id: op.id, hash: receipt.transactionHash })
     return null
@@ -614,6 +697,10 @@ function transferCall(token: TokenPolicy, to: Address, amount: bigint): Call {
 
 function sameAddress(a: Address, b: Address): boolean {
   return a.toLowerCase() === b.toLowerCase()
+}
+
+function sum(list: bigint[]): bigint {
+  return list.reduce((a, b) => a + b, 0n)
 }
 
 function maxBigInt(a: bigint, b: bigint): bigint {

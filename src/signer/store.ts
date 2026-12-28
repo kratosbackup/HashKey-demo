@@ -39,7 +39,51 @@ CREATE TABLE IF NOT EXISTS signatures (
   tip TEXT NOT NULL,
   PRIMARY KEY (operation_id, attempt)
 ) STRICT;
+-- Part B 护栏状态。与签名在同一事务里落盘，重启不清零。
+CREATE TABLE IF NOT EXISTS guard_operations (
+  operation_id TEXT PRIMARY KEY REFERENCES operations(id),
+  opened_at INTEGER NOT NULL,
+  fee TEXT NOT NULL,
+  concluded_at INTEGER
+) STRICT;
+CREATE TABLE IF NOT EXISTS guard_proposals (at INTEGER NOT NULL) STRICT;
+CREATE INDEX IF NOT EXISTS guard_proposals_at ON guard_proposals (at);
+CREATE TABLE IF NOT EXISTS guard_faults (
+  id INTEGER PRIMARY KEY,
+  asset TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('simulation', 'revert', 'shortfall')),
+  idx INTEGER NOT NULL,
+  operation_id TEXT,
+  at INTEGER NOT NULL,
+  cleared INTEGER NOT NULL DEFAULT 0
+) STRICT;
+CREATE UNIQUE INDEX IF NOT EXISTS guard_faults_once ON guard_faults (operation_id, kind) WHERE operation_id IS NOT NULL;
+CREATE TABLE IF NOT EXISTS guard_paused (asset TEXT PRIMARY KEY, reason TEXT NOT NULL, at INTEGER NOT NULL) STRICT;
+-- Part C：x402 付款。每份授权先落盘再交出，重启后仍记得付过什么。
+CREATE TABLE IF NOT EXISTS x402_payments (
+  seq INTEGER PRIMARY KEY,
+  id TEXT NOT NULL UNIQUE,
+  resource TEXT NOT NULL,
+  terms TEXT NOT NULL,
+  payload TEXT NOT NULL,
+  amount TEXT NOT NULL,
+  nonce TEXT NOT NULL UNIQUE,
+  salt TEXT NOT NULL,
+  valid_before INTEGER NOT NULL,
+  start_block INTEGER NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('open', 'settled', 'expired')),
+  signed_at INTEGER NOT NULL,
+  concluded_at INTEGER,
+  settled_hash TEXT,
+  delivered INTEGER NOT NULL DEFAULT 0
+) STRICT;
+CREATE UNIQUE INDEX IF NOT EXISTS x402_one_open ON x402_payments (resource) WHERE status = 'open';
 `
+
+/** 仍可能上链的状态：无论多久以前签名，都一直占用预算与敞口。 */
+const LIVE = `('open', 'reorged', 'suspended')`
+
+export type FaultKind = 'simulation' | 'revert' | 'shortfall'
 
 export interface Operation {
   id: string
@@ -60,6 +104,10 @@ export interface Operation {
   budget: bigint
   /** 最近一次签名的时间，日预算按它滚动。 */
   signedAt: number
+  /** 首次签名的时间，冷却期按它计算。 */
+  openedAt: number
+  /** 充值地址自付手续费的最坏值，取全部 attempt 的最大值；relayer 付费的操作为 0。 */
+  fee: bigint
 }
 
 export interface Signature {
@@ -72,6 +120,23 @@ export interface Signature {
   amount: bigint
   maxFeePerGas: bigint
   maxPriorityFeePerGas: bigint
+}
+
+export interface X402Payment {
+  id: string
+  resource: string
+  /** 资源与付款条款的指纹，用于识别同一 id 被挪作他用。 */
+  terms: string
+  payload: string
+  amount: bigint
+  nonce: Hex
+  salt: Hex
+  /** 授权失效时间，链上秒。 */
+  validBefore: number
+  startBlock: number
+  status: 'open' | 'settled' | 'expired'
+  signedAt: number
+  settledHash: Hash | null
 }
 
 export class SignerStore extends Database {
@@ -90,7 +155,7 @@ export class SignerStore extends Database {
   }
 
   operation(id: string): Operation | undefined {
-    const row = this.get('SELECT * FROM operations WHERE id = ?', id)
+    const row = this.get(`${SELECT} WHERE o.id = ?`, id)
     return row && toOperation(row)
   }
 
@@ -112,8 +177,129 @@ export class SignerStore extends Database {
     return row && toOperation(row)
   }
 
-  operationsSince(time: number): Operation[] {
-    return this.all('SELECT * FROM operations WHERE signed_at >= ?', time).map(toOperation)
+  /**
+   * 占用滑动窗口预算的操作：窗口内签过名、窗口内才得出结论，或至今仍可能上链。
+   * 只按签名时间滚动不够：攻击者可以压住昨天的签名不广播，等预算释放后与今天的一起上链。
+   */
+  chargedOperations(since: number): Operation[] {
+    return this.all(
+      `${SELECT} WHERE o.status IN ${LIVE} OR o.signed_at >= ? OR g.concluded_at >= ?`, since, since,
+    ).map(toOperation)
+  }
+
+  liveOperations(): Operation[] {
+    return this.all(`${SELECT} WHERE o.status IN ${LIVE}`).map(toOperation)
+  }
+
+  lastOpenedAt(index: number, asset: Asset, method: Method): number | null {
+    const row = this.get(`SELECT MAX(g.opened_at) AS at FROM operations o JOIN guard_operations g ON g.operation_id = o.id
+      WHERE o.idx = ? AND o.asset = ? AND o.method = ?`, index, asset, method)
+    return row?.at == null ? null : Number(row.at)
+  }
+
+  // ---- 护栏 ----
+
+  /** 返回不早于历史最大值的时间，并持久化。 */
+  advanceClock(reading: number): number {
+    this.run(
+      `INSERT INTO meta (key, value) VALUES ('clock', ?)
+       ON CONFLICT (key) DO UPDATE SET value = excluded.value WHERE CAST(excluded.value AS INTEGER) > CAST(value AS INTEGER)`,
+      String(reading),
+    )
+    return Number(this.get(`SELECT value FROM meta WHERE key = 'clock'`)!.value)
+  }
+
+  /** 登记一次提案；窗口内已满时返回 false 且不写入，洪泛不会撑大数据库。 */
+  admitProposal(now: number, windowMs: number, max: number): boolean {
+    return this.transaction(() => {
+      this.run('DELETE FROM guard_proposals WHERE at <= ?', now - windowMs)
+      if (Number(this.get('SELECT COUNT(*) AS n FROM guard_proposals')!.n) >= max) return false
+      this.run('INSERT INTO guard_proposals (at) VALUES (?)', now)
+      return true
+    })
+  }
+
+  /** 记录代币自身造成的失败；达到阈值时熔断并返回原因。同一操作只计一次，反复查询结算不会重复累计。 */
+  recordFault(
+    fault: { asset: Asset; kind: FaultKind; index: number; operationId: string | null; at: number },
+    window: { since: number; threshold: number },
+  ): string | null {
+    return this.transaction(() => {
+      const added = this.run(
+        'INSERT OR IGNORE INTO guard_faults (asset, kind, idx, operation_id, at) VALUES (?, ?, ?, ?, ?)',
+        fault.asset, fault.kind, fault.index, fault.operationId, fault.at,
+      )
+      if (added === 0 || this.paused(fault.asset)) return null
+      // 按不同地址计数：单个被代币拉黑的地址不应连累整个代币
+      const addresses = Number(this.get(
+        'SELECT COUNT(DISTINCT idx) AS n FROM guard_faults WHERE asset = ? AND cleared = 0 AND at >= ?', fault.asset, window.since,
+      )!.n)
+      const reason = fault.kind === 'shortfall' ? '到账不符' : addresses >= window.threshold ? `${addresses} 个地址归集失败` : null
+      if (reason) this.run('INSERT INTO guard_paused (asset, reason, at) VALUES (?, ?, ?)', fault.asset, reason, fault.at)
+      return reason
+    })
+  }
+
+  paused(asset: Asset): boolean {
+    return this.get('SELECT 1 FROM guard_paused WHERE asset = ?', asset) !== undefined
+  }
+
+  /** 人工排查后恢复；只能在签名机主机上离线执行，协议里没有这个动作。 */
+  resetBreaker(asset: Asset): boolean {
+    return this.transaction(() => {
+      this.run('UPDATE guard_faults SET cleared = 1 WHERE asset = ?', asset)
+      return this.run('DELETE FROM guard_paused WHERE asset = ?', asset) > 0
+    })
+  }
+
+  // ---- x402 ----
+
+  x402Payment(id: string): X402Payment | undefined {
+    const row = this.get('SELECT * FROM x402_payments WHERE id = ?', id)
+    return row && toX402(row)
+  }
+
+  x402Open(): X402Payment[] {
+    return this.all(`SELECT * FROM x402_payments WHERE status = 'open'`).map(toX402)
+  }
+
+  x402Latest(resource: string): X402Payment | undefined {
+    const row = this.get('SELECT * FROM x402_payments WHERE resource = ? ORDER BY seq DESC LIMIT 1', resource)
+    return row && toX402(row)
+  }
+
+  /** 与 chargedOperations 同一规则：未决的一直占用，有结论的再占用一个窗口。过期未用的不提前释放。 */
+  x402Charged(since: number): X402Payment[] {
+    return this.all(`SELECT * FROM x402_payments WHERE status = 'open' OR signed_at >= ? OR concluded_at >= ?`, since, since).map(toX402)
+  }
+
+  /** 最近一次交付之后，已收款却没有交付的次数。 */
+  x402Undelivered(resource: string): number {
+    return Number(this.get(
+      `SELECT COUNT(*) AS n FROM x402_payments WHERE resource = ? AND status = 'settled' AND delivered = 0
+       AND seq > COALESCE((SELECT MAX(seq) FROM x402_payments WHERE resource = ? AND delivered = 1), 0)`, resource, resource,
+    )!.n)
+  }
+
+  addX402Payment(p: X402Payment): void {
+    this.run(
+      `INSERT INTO x402_payments (id, resource, terms, payload, amount, nonce, salt, valid_before, start_block, status, signed_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?)`,
+      p.id, p.resource, p.terms, p.payload, p.amount.toString(), p.nonce, p.salt, p.validBefore, p.startBlock, p.signedAt,
+    )
+  }
+
+  concludeX402(id: string, status: 'settled' | 'expired', hash: Hash | null, at: number): void {
+    this.run(`UPDATE x402_payments SET status = ?, settled_hash = ?, concluded_at = ? WHERE id = ? AND status = 'open'`, status, hash, at, id)
+  }
+
+  x402Delivered(id: string): boolean {
+    return this.run('UPDATE x402_payments SET delivered = 1 WHERE id = ?', id) > 0
+  }
+
+  /** 人工排查后恢复；只能在签名机主机上离线执行。2 表示由人工清除，不冒充已交付。 */
+  resetX402(resource: string): boolean {
+    return this.run(`UPDATE x402_payments SET delivered = 2 WHERE resource = ? AND status = 'settled' AND delivered = 0`, resource) > 0
   }
 
   signatures(id: string): Signature[] {
@@ -150,6 +336,12 @@ export class SignerStore extends Database {
         op.id, op.method, op.index, op.asset, op.amount.toString(), op.sender, op.nonce, op.authNonce, op.startBlock,
         topUp.toString(), budget.toString(), op.signedAt,
       )
+      const fee = existing && existing.fee > op.fee ? existing.fee : op.fee
+      this.run(
+        `INSERT INTO guard_operations (operation_id, opened_at, fee) VALUES (?, ?, ?)
+         ON CONFLICT (operation_id) DO UPDATE SET fee = excluded.fee`,
+        op.id, op.openedAt, fee.toString(),
+      )
       this.run(
         `INSERT INTO signatures (operation_id, attempt, proposal, hash, raw, destination, amount, max_fee, tip)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -159,8 +351,18 @@ export class SignerStore extends Database {
     })
   }
 
-  conclude(id: string, status: Exclude<Operation['status'], 'open' | 'reorged'>, settledHash: Hash | null = null): void {
-    this.run('UPDATE operations SET status = ?, settled_hash = ? WHERE id = ?', status, settledHash, id)
+  /** at 只在从未决变为有结论时记录：反复查询不会延长预算占用。 */
+  conclude(id: string, status: Exclude<Operation['status'], 'open' | 'reorged'>, settledHash: Hash | null, at: number): void {
+    this.transaction(() => {
+      if (status !== 'suspended') {
+        this.run(
+          `UPDATE guard_operations SET concluded_at = ? WHERE operation_id = ?
+           AND EXISTS (SELECT 1 FROM operations WHERE id = ? AND status IN ${LIVE})`,
+          at, id, id,
+        )
+      }
+      this.run('UPDATE operations SET status = ?, settled_hash = ? WHERE id = ?', status, settledHash, id)
+    })
   }
 
   /**
@@ -192,6 +394,8 @@ export class SignerStore extends Database {
   }
 }
 
+const SELECT = 'SELECT o.*, g.fee, g.opened_at FROM operations o LEFT JOIN guard_operations g ON g.operation_id = o.id'
+
 function toOperation(r: Row): Operation {
   return {
     id: String(r.id),
@@ -207,6 +411,25 @@ function toOperation(r: Row): Operation {
     topUp: BigInt(r.top_up!),
     budget: BigInt(r.budget!),
     signedAt: Number(r.signed_at),
+    openedAt: Number(r.opened_at ?? r.signed_at),
+    fee: BigInt(r.fee ?? 0),
+  }
+}
+
+function toX402(r: Row): X402Payment {
+  return {
+    id: String(r.id),
+    resource: String(r.resource),
+    terms: String(r.terms),
+    payload: String(r.payload),
+    amount: BigInt(r.amount!),
+    nonce: r.nonce as Hex,
+    salt: r.salt as Hex,
+    validBefore: Number(r.valid_before),
+    startBlock: Number(r.start_block),
+    status: r.status as X402Payment['status'],
+    signedAt: Number(r.signed_at),
+    settledHash: r.settled_hash as Hash | null,
   }
 }
 
