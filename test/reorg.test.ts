@@ -332,7 +332,7 @@ test('签名机尚未得知重组时收到新提案：仍复用已回滚的 EIP-
 
   // 任何人都可以拿旧授权再提交一次，必须失败
   const replay = await payment(env, env.usd, parseTransaction(old.raw).data)
-  const receipt = await env.chain.getTransactionReceipt({ hash: await replay.send() })
+  const receipt = await env.chain.waitForTransactionReceipt({ hash: await replay.send() })
   assert.equal(receipt.status, 'reverted')
   assert.equal(await env.tokenBalance(env.usd, env.cold.address), USD('250'))
 })
