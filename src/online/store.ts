@@ -10,7 +10,7 @@ CREATE TABLE IF NOT EXISTS addresses (
   idx INTEGER PRIMARY KEY, address TEXT NOT NULL UNIQUE, ref TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL
 ) STRICT;
 CREATE TABLE IF NOT EXISTS blocks (number INTEGER PRIMARY KEY, hash TEXT NOT NULL) STRICT;
--- 充值地址上每一笔真实的资金进出，全部来自链上；余额 = 所有未作废 delta 之和
+-- 充值地址上每一笔真实的资金进出，全部来自链上；accounts.balance = 所有 status = 'final' 的 delta 之和
 CREATE TABLE IF NOT EXISTS movements (
   id INTEGER PRIMARY KEY,
   tx_hash TEXT NOT NULL,
@@ -126,6 +126,7 @@ export interface Attempt {
 }
 
 export const accountKey = (index: number, asset: Asset): string => `${index}:${asset}`
+export const movementKey = (m: Pick<Movement, 'txHash' | 'position' | 'index'>): string => `${m.txHash}:${m.position}:${m.index}`
 
 export class LedgerStore extends Database {
   constructor(path: string) {
@@ -165,10 +166,19 @@ export class LedgerStore extends Database {
     return BigInt(this.get('SELECT balance FROM accounts WHERE idx = ? AND asset = ?', index, asset)?.balance ?? 0)
   }
 
+  /** 该账户尚未通过余额核验、仍处于 held 状态的充值总额。 */
+  heldBalance(index: number, asset: Asset): bigint {
+    return this.all(`SELECT delta FROM movements WHERE idx = ? AND asset = ? AND status = 'held'`, index, asset)
+      .reduce((sum, r) => sum + BigInt(r.delta!), 0n)
+  }
+
   /** 原子提交：区块游标、资金变动、账户余额要么全部生效，要么全部不生效。 */
   commit(blocks: BlockRef[], movements: Movement[], held: ReadonlySet<string>): void {
     this.transaction(() => {
-      for (const m of movements) this.#insert(m, m.kind === 'deposit' && held.has(accountKey(m.index, m.asset)) ? 'held' : 'final')
+      for (const m of movements) {
+        const isHeld = m.kind === 'deposit' && (held.has(accountKey(m.index, m.asset)) || held.has(movementKey(m)))
+        this.#insert(m, isHeld ? 'held' : 'final')
+      }
       crashpoint('online:mid-ledger-commit')
       for (const b of blocks) this.run('INSERT INTO blocks (number, hash) VALUES (?, ?)', b.number, b.hash)
       const last = blocks.at(-1)
@@ -183,11 +193,13 @@ export class LedgerStore extends Database {
       m.txHash, m.index, m.position, m.position,
     )
     if (versions.some((v) => v.status !== 'orphaned')) throw new Error(`重复的资金变动 ${m.txHash} ${m.position}`)
-    const same = versions.find((v) => v.asset === m.asset && v.delta === m.delta.toString() && v.kind === m.kind)
+    const same = versions.find(
+      (v) => v.asset === m.asset && v.delta === m.delta.toString() && v.kind === m.kind && v.counterparty === m.counterparty,
+    )
     if (same) {
       // 重组后同一笔变动进入新区块：幂等键不变，业务侧不会重复入账
       this.run('UPDATE movements SET block_number = ?, block_hash = ?, status = ? WHERE id = ?', m.blockNumber, m.blockHash, status, same.id!)
-      this.#addBalance(m.index, m.asset, m.delta)
+      if (status === 'final') this.#addBalance(m.index, m.asset, m.delta)
       return
     }
     let position = m.position
@@ -201,7 +213,7 @@ export class LedgerStore extends Database {
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       m.txHash, position, m.index, m.asset, m.kind, m.delta.toString(), m.counterparty, m.blockNumber, m.blockHash, status, Date.now(),
     )
-    this.#addBalance(m.index, m.asset, m.delta)
+    if (status === 'final') this.#addBalance(m.index, m.asset, m.delta)
   }
 
   #addBalance(index: number, asset: Asset, delta: bigint): void {
@@ -215,7 +227,9 @@ export class LedgerStore extends Database {
   rollbackTo(ancestor: number): number {
     return this.transaction(() => {
       const rows = this.all(`SELECT * FROM movements WHERE block_number > ? AND status <> 'orphaned'`, ancestor).map(toMovement)
-      for (const m of rows) this.#addBalance(m.index, m.asset, -m.delta)
+      for (const m of rows) {
+        if (m.status === 'final') this.#addBalance(m.index, m.asset, -m.delta)
+      }
       this.run(`UPDATE movements SET status = 'orphaned' WHERE block_number > ?`, ancestor)
       this.run('DELETE FROM blocks WHERE number > ?', ancestor)
       this.run('UPDATE accounts SET next_at = 0')
@@ -230,7 +244,13 @@ export class LedgerStore extends Database {
   }
 
   release(index: number, asset: Asset): void {
-    this.run(`UPDATE movements SET status = 'final' WHERE status = 'held' AND idx = ? AND asset = ?`, index, asset)
+    this.transaction(() => {
+      const rows = this.all(`SELECT delta FROM movements WHERE status = 'held' AND idx = ? AND asset = ?`, index, asset)
+      if (rows.length === 0) return
+      const total = rows.reduce((sum, r) => sum + BigInt(r.delta!), 0n)
+      this.run(`UPDATE movements SET status = 'final' WHERE status = 'held' AND idx = ? AND asset = ?`, index, asset)
+      this.#addBalance(index, asset, total)
+    })
   }
 
   movements(index?: number): StoredMovement[] {
@@ -265,15 +285,16 @@ export class LedgerStore extends Database {
 
   // ---- 归集 ----
 
-  /** 可以归集的账户：有余额、不在退避期、没有待核实的充值、地址上没有未结束的操作。 */
+  /** 可以归集的账户：有已确认余额、不在退避期、地址上没有未结束的操作。 */
   sweepable(now: number): Account[] {
     return this.all(
       `SELECT * FROM accounts a WHERE next_at <= ? AND balance <> '0'
          AND NOT EXISTS (SELECT 1 FROM operations o WHERE o.idx = a.idx AND o.status = 'open')
-         AND NOT EXISTS (SELECT 1 FROM movements m WHERE m.idx = a.idx AND m.asset = a.asset AND m.status = 'held')
        ORDER BY idx, asset = 'native', asset`,
       now,
-    ).map((r) => ({ index: Number(r.idx), asset: r.asset as Asset, balance: BigInt(r.balance!), failures: Number(r.failures) }))
+    )
+      .map((r) => ({ index: Number(r.idx), asset: r.asset as Asset, balance: BigInt(r.balance!), failures: Number(r.failures) }))
+      .filter((a) => a.balance > 0n)
   }
 
   /** 指数退避：30s 起，封顶 1h。 */

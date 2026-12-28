@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { parseArgs } from 'node:util'
 import { recoverTypedDataAddress, zeroAddress, type Hex } from 'viem'
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
@@ -34,10 +34,13 @@ export async function combine(change: DestinationChange, signatures: Hex[]): Pro
 function readKey(path: string): Hex {
   let key: string
   try {
+    // 组和其他用户不得有任何权限
+    if ((statSync(path).mode & 0o077) !== 0) throw new Error('权限过宽')
     key = readFileSync(path, 'utf8').trim()
-  } catch {
+  } catch (err) {
     // 不回显参数：可能有人把私钥本身当成路径填进来
-    throw new Error('无法读取 --key 指定的文件')
+    const reason = (err as NodeJS.ErrnoException).code ?? '权限必须是 0600'
+    throw new Error(`无法读取 --key 指定的文件: ${reason}`)
   }
   if (!/^0x[0-9a-f]{64}$/.test(key)) throw new Error('key 文件内容格式不正确')
   return key as Hex
@@ -78,13 +81,18 @@ async function main(): Promise<void> {
     }
     case 'request': {
       const previous = need('previous')
+      const hours = Number(need('hours'))
+      const ttlSeconds = Math.round(hours * 3600)
+      if (!Number.isFinite(hours) || hours <= 0 || ttlSeconds <= 0) {
+        throw new Error('--hours 必须是大于 0 的有限数字')
+      }
       write(
         destinationChangeSchema.parse({
           deployment: need('deployment'),
           previousDestination: previous === 'none' ? zeroAddress : previous,
           newDestination: need('new'),
           nonce: Number(need('nonce')),
-          expiresAt: Math.floor(Date.now() / 1000) + Math.round(Number(need('hours')) * 3600),
+          expiresAt: Math.floor(Date.now() / 1000) + ttlSeconds,
         }),
       )
       return

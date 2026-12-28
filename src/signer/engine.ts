@@ -109,8 +109,8 @@ export class SignerEngine {
     if (target === this.#keys.relayer.address) throw reject('冷地址不能是 relayer')
     if (this.#policy.tokens.some((t) => t.address === target)) throw reject('冷地址不能是代币合约')
     // 覆盖全部可签名的序号，包括尚未分配给用户的
-    for (let i = 0; i <= this.#policy.maxIndex; i++) {
-      if (this.#keys.depositAddress(i) === target) throw reject('冷地址由热种子派生，等于没有冷存储')
+    if (this.#keys.hasDepositAddress(target, this.#policy.maxIndex)) {
+      throw reject('冷地址由热种子派生，等于没有冷存储')
     }
 
     crashpoint('signer:before-destination-persist')
@@ -130,6 +130,7 @@ export class SignerEngine {
       maxIndex: p.maxIndex,
       finality: p.finality,
       maxFeePerGas: p.limits.maxFeePerGasGwei.toString(),
+      maxPriorityFeePerGas: p.limits.maxPriorityFeePerGasGwei.toString(),
       nativeMinSweep: p.nativeMinSweep.toString(),
       tokens: p.tokens.map((t) => ({ address: t.address, symbol: t.symbol, mode: t.mode, minSweep: t.minSweep.toString() })),
     }
@@ -195,7 +196,9 @@ export class SignerEngine {
     if (method === 'erc20.transfer' && (await this.#client.getBalance({ address: source.address })) < cost) {
       throw new Rejection('NEEDS_GAS', '充值地址的原生币不足以支付手续费')
     }
-    if (relayed) await this.#checkRelayerBudget(p, topUp, cost)
+    const nextTopUp = existing ? maxBigInt(existing.topUp, topUp) : topUp
+    const nextBudget = relayed ? (existing ? maxBigInt(existing.budget, topUp + cost) : topUp + cost) : 0n
+    if (relayed) await this.#checkRelayerBudget(p, nextTopUp, nextBudget)
 
     const raw = await draft.account.signTransaction({
       type: 'eip1559', chainId: LOCAL_CHAIN_ID, nonce, gas, ...draft.call, ...fees,
@@ -208,13 +211,13 @@ export class SignerEngine {
       attempt: p.attempt, proposal: fingerprint, hash: keccak256(raw), raw, destination: recipient, amount: sent, ...fees,
     }
     const operation: Operation = existing
-      ? { ...existing, topUp, budget: relayed ? topUp + cost : 0n, signedAt: Date.now() }
+      ? { ...existing, topUp: nextTopUp, budget: nextBudget, signedAt: Date.now() }
       : {
           id: p.id, method, index: p.index, asset: p.asset, amount, sender, nonce,
           authNonce: draft.authNonce,
           startBlock: Number(await this.#client.getBlockNumber()),
-          status: 'open', topUp,
-          budget: relayed ? topUp + cost : 0n,
+          status: 'open', topUp: nextTopUp,
+          budget: nextBudget,
           signedAt: Date.now(),
         }
     crashpoint('signer:before-persist')
@@ -249,7 +252,7 @@ export class SignerEngine {
   #checkSequence(p: Proposal, method: Method, existing: Operation | undefined, last: Signature | undefined, fees: Fees): void {
     if (!existing) {
       if (p.attempt !== 0) throw new Rejection('ATTEMPT_OUT_OF_ORDER', '首次提案的 attempt 必须是 0')
-      if (this.#store.openOperations().some((o) => o.index === p.index)) throw new Rejection('INDEX_BUSY', '该地址有未结算的操作')
+      if (this.#store.pendingOperations().some((o) => o.index === p.index)) throw new Rejection('INDEX_BUSY', '该地址有未结算的操作')
       return
     }
     if (existing.status !== 'open') throw new Rejection('OPERATION_CLOSED', '操作已结束')
@@ -395,7 +398,7 @@ export class SignerEngine {
     return topUp
   }
 
-  async #checkRelayerBudget(p: Proposal, topUp: bigint, cost: bigint): Promise<void> {
+  async #checkRelayerBudget(p: Proposal, topUp: bigint, budget: bigint): Promise<void> {
     const { limits } = this.#policy
     const recent = this.#store.operationsSince(Date.now() - DAY_MS).filter((o) => o.id !== p.id)
     const sum = (list: bigint[]) => list.reduce((a, b) => a + b, 0n)
@@ -403,18 +406,18 @@ export class SignerEngine {
     if (topUp > 0n && toAddress + topUp > limits.maxTopUpPerAddressDaily) {
       throw new Rejection('BUDGET_EXCEEDED', '该地址 24 小时补 gas 累计超限')
     }
-    if (sum(recent.map((o) => o.budget)) + topUp + cost > limits.relayerDailyBudget) {
+    if (sum(recent.map((o) => o.budget)) + budget > limits.relayerDailyBudget) {
       throw new Rejection('BUDGET_EXCEEDED', 'relayer 24 小时总预算耗尽')
     }
-    const reserved = sum(this.#store.openOperations().filter((o) => o.id !== p.id).map((o) => o.budget))
-    if ((await this.#client.getBalance({ address: this.#keys.relayer.address })) < reserved + topUp + cost) {
+    const reserved = sum(this.#store.pendingOperations().filter((o) => o.id !== p.id).map((o) => o.budget))
+    if ((await this.#client.getBalance({ address: this.#keys.relayer.address })) < reserved + budget) {
       throw new Rejection('RELAYER_UNDERFUNDED', 'relayer 余额不足，请充值')
     }
   }
 
-  /** 最小的可用 nonce：跳过未结算操作占用的，同时能填补空洞。 */
+  /** 最小的可用 nonce：跳过未结算及重组后仍未决的操作占用的，同时能填补空洞。 */
   async #nextNonce(sender: Address): Promise<number> {
-    const taken = new Set(this.#store.openOperations().filter((o) => o.sender === sender).map((o) => o.nonce))
+    const taken = new Set(this.#store.pendingOperations().filter((o) => o.sender === sender).map((o) => o.nonce))
     let nonce = await this.#client.getTransactionCount({ address: sender })
     while (taken.has(nonce)) nonce++
     return nonce
@@ -489,6 +492,14 @@ export class SignerEngine {
   async #arrival(op: Operation, candidates: Signature[], receipt: TransactionReceipt): Promise<Settlement | null> {
     for (const sig of candidates) {
       if (!(await this.#arrived(op, sig, receipt))) continue
+      if (op.method !== 'gas.topUp') {
+        const current = await this.destination()
+        if (!current || !sameAddress(sig.destination, current.address)) {
+          alert(`settled-old-destination:${op.id}`, '操作最终结算到了非当前授权的旧冷地址', {
+            id: op.id, hash: receipt.transactionHash, destination: sig.destination, currentDestination: current?.address ?? null,
+          })
+        }
+      }
       return { status: 'settled', hash: receipt.transactionHash, blockNumber: Number(receipt.blockNumber), received: sig.amount.toString() }
     }
     alert(`not-received:${op.id}`, '交易成功但收款地址没有收到对应金额', { id: op.id, hash: receipt.transactionHash })
@@ -511,10 +522,11 @@ export class SignerEngine {
       let expected = 0n
       let outflow = 0n
       for (const tx of block.transactions) {
-        if (this.#store.signatureByHash(tx.hash)?.destination === target && tx.value > 0n) {
+        const signed = this.#store.signatureByHash(tx.hash)
+        if (signed && sameAddress(signed.destination, target) && tx.value > 0n) {
           if (tx.hash === sig.hash || (await this.#receipt(tx.hash))?.status === 'success') expected += tx.value
         }
-        if (tx.from.toLowerCase() === target.toLowerCase()) {
+        if (sameAddress(tx.from, target)) {
           const r = (await this.#receipt(tx.hash))!
           outflow += r.gasUsed * r.effectiveGasPrice + (r.status === 'success' ? tx.value : 0n)
         }
@@ -524,23 +536,65 @@ export class SignerEngine {
 
     const token = op.asset as Address
     const from = this.#keys.depositAddress(op.index)
-    const moved = parseEventLogs({ abi: erc20Abi, eventName: 'Transfer', logs: receipt.logs }).some(
-      (l) => sameAddress(l.address, token) && sameAddress(l.args.from, from) && sameAddress(l.args.to, target) && l.args.value === sig.amount,
-    )
-    if (!moved) return false
+    const hasTransfer = (logs: TransactionReceipt['logs'], sender: Address, to: Address, amount: bigint) =>
+      parseEventLogs({ abi: erc20Abi, eventName: 'Transfer', logs }).some(
+        (l) => sameAddress(l.address, token) && sameAddress(l.args.from, sender) && sameAddress(l.args.to, to) && l.args.value === amount,
+      )
+    if (!hasTransfer(receipt.logs, from, target, sig.amount)) return false
+
     const balanceAt = (at: bigint) =>
       this.#client.readContract({ address: token, abi: erc20Abi, functionName: 'balanceOf', args: [target], blockNumber: at })
-    const [was, now, logs] = await Promise.all([
+    const [was, now, block, authLogs] = await Promise.all([
       balanceAt(before),
       balanceAt(blockNumber),
-      this.#client.getContractEvents({ address: token, abi: erc20Abi, eventName: 'Transfer', blockHash, strict: true }),
+      this.#client.getBlock({ blockHash, includeTransactions: true }),
+      op.method === 'erc3009.transferWithAuthorization'
+        ? this.#client.getContractEvents({ address: token, abi: eip3009Abi, eventName: 'AuthorizationUsed', blockHash, strict: true })
+        : Promise.resolve([]),
     ])
-    let net = 0n
-    for (const l of logs) {
-      if (sameAddress(l.args.to, target)) net += l.args.value
-      if (sameAddress(l.args.from, target)) net -= l.args.value
+
+    // 参照原生币核验逻辑：仅累计本区块内签名机自身签出并成功的转账额，加回冷地址自身发起的真实转出
+    let expected = sig.amount
+    let outflow = 0n
+    const counted = new Set<Hash>([receipt.transactionHash])
+    for (const tx of block.transactions) {
+      if (!counted.has(tx.hash)) {
+        const own = this.#store.operationByHash(tx.hash)
+        if (own && own.operation.asset === token && sameAddress(own.signature.destination, target)) {
+          const r = await this.#receipt(tx.hash)
+          if (r?.status === 'success' && hasTransfer(r.logs, this.#keys.depositAddress(own.operation.index), target, own.signature.amount)) {
+            expected += own.signature.amount
+            counted.add(tx.hash)
+          }
+        }
+      }
+      if (sameAddress(tx.from, target)) {
+        const r = tx.hash === receipt.transactionHash ? receipt : await this.#receipt(tx.hash)
+        if (r?.status === 'success') {
+          for (const l of parseEventLogs({ abi: erc20Abi, eventName: 'Transfer', logs: r.logs })) {
+            if (sameAddress(l.address, token) && sameAddress(l.args.from, target) && !sameAddress(l.args.to, target)) {
+              outflow += l.args.value
+            }
+          }
+        }
+      }
     }
-    return now - was === net
+    for (const al of authLogs) {
+      if (counted.has(al.transactionHash)) continue
+      const r = await this.#receipt(al.transactionHash)
+      if (r?.status !== 'success') continue
+      for (const other of this.#store.operationsByAuthNonce(token, al.args.nonce)) {
+        const matched = this.#store.signatures(other.id).find(
+          (s) => sameAddress(s.destination, target) && hasTransfer(r.logs, this.#keys.depositAddress(other.index), target, s.amount),
+        )
+        if (matched) {
+          expected += matched.amount
+          counted.add(al.transactionHash)
+          break
+        }
+      }
+    }
+    return now - was + outflow >= expected
   }
 
   async #receipt(hash: Hash): Promise<TransactionReceipt | null> {
@@ -559,4 +613,8 @@ function transferCall(token: TokenPolicy, to: Address, amount: bigint): Call {
 
 function sameAddress(a: Address, b: Address): boolean {
   return a.toLowerCase() === b.toLowerCase()
+}
+
+function maxBigInt(a: bigint, b: bigint): bigint {
+  return a > b ? a : b
 }

@@ -11,7 +11,7 @@
 | `@noble/curves` 1.9.1（经 viem） | secp256k1 签名与公钥恢复 | 签名机签名；离线工具签名；验签 |
 | `@noble/hashes` 1.8.x / 2.5.0（经上述库） | Keccak-256、HMAC-SHA512、PBKDF2 | 两侧 |
 | `viem` 2.58.15（直接） | 交易序列化、EIP-712、ABI 编码、RPC | 两侧 |
-| `node:crypto`（内置 OpenSSL） | 公钥解压缩；测试中的独立参考实现 | 在线服务、测试 |
+| `node:crypto`（内置 OpenSSL） | 公钥解压缩；测试中的独立参考实现 | 两侧、测试 |
 
 ### `@scure/bip39`、`@scure/bip32`
 

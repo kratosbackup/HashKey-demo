@@ -18,7 +18,7 @@ CREATE TABLE IF NOT EXISTS operations (
   nonce INTEGER NOT NULL,
   auth_nonce TEXT,
   start_block INTEGER NOT NULL,
-  status TEXT NOT NULL CHECK (status IN ('open', 'settled', 'failed', 'suspended')),
+  status TEXT NOT NULL CHECK (status IN ('open', 'settled', 'failed', 'suspended', 'reorged')),
   top_up TEXT NOT NULL,
   budget TEXT NOT NULL,
   settled_hash TEXT,
@@ -53,7 +53,7 @@ export interface Operation {
   /** EIP-3009 授权 nonce；其他方法为 null。 */
   authNonce: Hex | null
   startBlock: number
-  status: 'open' | 'settled' | 'failed' | 'suspended'
+  status: 'open' | 'settled' | 'failed' | 'suspended' | 'reorged'
   /** 转给充值地址的 gas（仅 gas.topUp）。 */
   topUp: bigint
   /** 计入 relayer 日预算的最坏支出。结算后也不下调：交易可能被重组后重新上链。 */
@@ -98,6 +98,11 @@ export class SignerStore extends Database {
     return this.all(`SELECT * FROM operations WHERE status = 'open'`).map(toOperation)
   }
 
+  /** 仍在链上竞争的未决操作：包含 open，以及重组回到未决但暂被同地址其他 open 操作挡住的 reorged。 */
+  pendingOperations(): Operation[] {
+    return this.all(`SELECT * FROM operations WHERE status IN ('open', 'reorged')`).map(toOperation)
+  }
+
   /** 该地址该代币最近一次 EIP-3009 操作。 */
   lastRelay(index: number, asset: Asset): Operation | undefined {
     const row = this.get(
@@ -120,15 +125,30 @@ export class SignerStore extends Database {
     return row && toSignature(row)
   }
 
+  operationByHash(hash: Hash): { operation: Operation; signature: Signature } | undefined {
+    const sigRow = this.get('SELECT * FROM signatures WHERE hash = ?', hash)
+    if (!sigRow) return undefined
+    const opRow = this.get('SELECT * FROM operations WHERE id = ?', sigRow.operation_id!)
+    if (!opRow) return undefined
+    return { operation: toOperation(opRow), signature: toSignature(sigRow) }
+  }
+
+  operationsByAuthNonce(asset: Asset, authNonce: Hex): Operation[] {
+    return this.all('SELECT * FROM operations WHERE asset = ? AND auth_nonce = ?', asset, authNonce).map(toOperation)
+  }
+
   /** 操作、预算占用和签名在同一事务里落盘，之后签名才允许离开进程。 */
   recordSignature(op: Operation, sig: Signature): void {
     this.transaction(() => {
+      const existing = this.operation(op.id)
+      const topUp = existing && existing.topUp > op.topUp ? existing.topUp : op.topUp
+      const budget = existing && existing.budget > op.budget ? existing.budget : op.budget
       this.run(
         `INSERT INTO operations (id, method, idx, asset, amount, sender, nonce, auth_nonce, start_block, status, top_up, budget, signed_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?)
-         ON CONFLICT (id) DO UPDATE SET budget = excluded.budget, signed_at = excluded.signed_at`,
+         ON CONFLICT (id) DO UPDATE SET top_up = excluded.top_up, budget = excluded.budget, signed_at = excluded.signed_at`,
         op.id, op.method, op.index, op.asset, op.amount.toString(), op.sender, op.nonce, op.authNonce, op.startBlock,
-        op.topUp.toString(), op.budget.toString(), op.signedAt,
+        topUp.toString(), budget.toString(), op.signedAt,
       )
       this.run(
         `INSERT INTO signatures (operation_id, attempt, proposal, hash, raw, destination, amount, max_fee, tip)
@@ -139,17 +159,27 @@ export class SignerStore extends Database {
     })
   }
 
-  conclude(id: string, status: Exclude<Operation['status'], 'open'>, settledHash: Hash | null = null): void {
+  conclude(id: string, status: Exclude<Operation['status'], 'open' | 'reorged'>, settledHash: Hash | null = null): void {
     this.run('UPDATE operations SET status = ?, settled_hash = ? WHERE id = ?', status, settledHash, id)
   }
 
-  /** 重组后又回到未决状态：地址和 nonce 没被新操作占用时重新打开，以便继续加价替换。 */
-  reopen(op: Operation): void {
-    this.run(
-      `UPDATE operations SET status = 'open', settled_hash = NULL WHERE id = ? AND NOT EXISTS (
-         SELECT 1 FROM operations o WHERE o.status = 'open' AND (o.idx = ? OR (o.sender = ? AND o.nonce = ?)))`,
-      op.id, op.index, op.sender, op.nonce,
-    )
+  /**
+   * 重组后又回到未决状态：地址和 nonce 没被其他 open 操作占用时重新打开，以便继续加价替换；
+   * 若正被其他 open 操作占用，清除陈旧的 settled 状态和 settled_hash 并标记为 reorged，继续保留其 nonce 与预算占用。
+   */
+  reopen(op: Operation): boolean {
+    return this.transaction(() => {
+      const conflict = this.get(
+        `SELECT 1 FROM operations WHERE status = 'open' AND id <> ? AND (idx = ? OR (sender = ? AND nonce = ?))`,
+        op.id, op.index, op.sender, op.nonce,
+      )
+      if (!conflict) {
+        this.run(`UPDATE operations SET status = 'open', settled_hash = NULL WHERE id = ?`, op.id)
+        return true
+      }
+      this.run(`UPDATE operations SET status = 'reorged', settled_hash = NULL WHERE id = ?`, op.id)
+      return false
+    })
   }
 
   /** 该交易是否由其他操作签出，或已被其他操作结算。 */

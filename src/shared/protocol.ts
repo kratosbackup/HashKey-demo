@@ -52,6 +52,7 @@ export interface SignerStatus {
   maxIndex: number
   finality: Finality
   maxFeePerGas: string
+  maxPriorityFeePerGas: string
   nativeMinSweep: string
   tokens: { address: Address; symbol: string; mode: 'eip3009' | 'erc20'; minSweep: string }[]
 }

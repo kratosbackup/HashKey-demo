@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { DatabaseSync } from 'node:sqlite'
 import { test, type TestContext } from 'node:test'
 import { encodeFunctionData, parseEther, parseGwei, parseTransaction, parseUnits, type Address, type Hex } from 'viem'
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
@@ -330,4 +331,103 @@ test('签名机尚未得知重组时收到新提案：仍复用已回滚的 EIP-
   const receipt = await env.chain.getTransactionReceipt({ hash: await replay.send() })
   assert.equal(receipt.status, 'reverted')
   assert.equal(await env.tokenBalance(env.usd, env.cold.address), USD('250'))
+})
+
+test('深重组后已结算操作因同地址被 open 占用无法 reopen：清除 settled_hash 且避免 relayer nonce 冲突', async (t) => {
+  const env = await setup(t, finality(1))
+  const alice = env.user('alice')
+  const bob = env.user('bob')
+  await env.send(env.relayer, parseEther('10'))
+  await env.send(alice.address, parseEther('1'))
+  await env.call(env.usd, 'mint', [alice.address, USD('100')])
+  await env.call(env.usd, 'mint', [bob.address, USD('100')])
+  await env.mine(3)
+  const fork = await env.chain.getBlockNumber()
+
+  const op1Id = randomUUID()
+  const op1 = await env.signer.propose({
+    id: op1Id, attempt: 0, chainId: 31337, method: 'erc3009.transferWithAuthorization', index: alice.index, asset: env.usd,
+    amount: USD('50').toString(), destination: env.cold.address,
+    maxFeePerGas: parseGwei('3').toString(), maxPriorityFeePerGas: parseGwei('1').toString(),
+  })
+  const op1Nonce = parseTransaction(op1.raw).nonce!
+  await env.wait(await env.chain.sendRawTransaction({ serializedTransaction: op1.raw }))
+  await env.mine(2)
+  assert.equal((await env.signer.settle(op1Id)).status, 'settled')
+
+  // op2 在同一地址打开（使用 deposit(alice) 自己的 nonce），占据 idx=0 的 open 锁
+  const op2Id = randomUUID()
+  const op2 = await env.signer.propose({
+    id: op2Id, attempt: 0, chainId: 31337, method: 'native.transfer', index: alice.index, asset: 'native',
+    amount: parseEther('0.5').toString(), destination: env.cold.address,
+    maxFeePerGas: parseGwei('3').toString(), maxPriorityFeePerGas: parseGwei('1').toString(),
+  })
+
+  // 深重组把 op1 回滚出链
+  await env.chain.request({ method: 'anvil_rollback', params: [Number((await env.chain.getBlockNumber()) - fork)] } as never)
+  assert.equal(await env.chain.getTransactionCount({ address: env.relayer }), op1Nonce, '前提：relayer nonce 已回滚')
+  assert.equal((await env.signer.settle(op1Id)).status, 'pending')
+
+  const readOp1 = () => {
+    const db = new DatabaseSync(env.paths.signerDb, { readOnly: true })
+    try {
+      const row = db.prepare('SELECT status, settled_hash FROM operations WHERE id = ?').get(op1Id) as { status: string; settled_hash: string | null }
+      return { status: row.status, settled_hash: row.settled_hash }
+    } finally {
+      db.close()
+    }
+  }
+  assert.deepEqual(readOp1(), { status: 'reorged', settled_hash: null }, '不得保留陈旧的 settled 状态和 settled_hash')
+
+  // 为另一地址 bob 提案 relayer 交易：不得分配已被 op1 占用的 relayer nonce
+  const op3Id = randomUUID()
+  const op3 = await env.signer.propose({
+    id: op3Id, attempt: 0, chainId: 31337, method: 'erc3009.transferWithAuthorization', index: bob.index, asset: env.usd,
+    amount: USD('50').toString(), destination: env.cold.address,
+    maxFeePerGas: parseGwei('3').toString(), maxPriorityFeePerGas: parseGwei('1').toString(),
+  })
+  assert.notEqual(parseTransaction(op3.raw).nonce, op1Nonce, 'relayer nonce 不得与回滚后仍未决的 op1 冲突')
+
+  // op2 上链结算释放 idx=0 后，op1 再次 settle 应正常恢复为 open；随后 op1 与 op3 可无冲突同时上链结算
+  await env.wait(await env.chain.sendRawTransaction({ serializedTransaction: op2.raw }))
+  await env.mine(2)
+  assert.equal((await env.signer.settle(op2Id)).status, 'settled')
+  assert.equal((await env.signer.settle(op1Id)).status, 'pending')
+  assert.deepEqual(readOp1(), { status: 'open', settled_hash: null })
+
+  await env.wait(await env.chain.sendRawTransaction({ serializedTransaction: op1.raw }))
+  await env.wait(await env.chain.sendRawTransaction({ serializedTransaction: op3.raw }))
+  await env.mine(2)
+  assert.equal((await env.signer.settle(op1Id)).status, 'settled')
+  assert.equal((await env.signer.settle(op3Id)).status, 'settled')
+  assert.equal(await env.tokenBalance(env.usd, env.cold.address), USD('100'))
+})
+
+test('重组后同一位置记录若 counterparty 变化，不恢复旧记录而是另立新版本', async (t) => {
+  const env = await setup(t)
+  const alice = env.user('alice')
+  const [senderA, senderB] = [privateKeyToAccount(generatePrivateKey()).address, privateKeyToAccount(generatePrivateKey()).address]
+  const txHash = `0x${'ab'.repeat(32)}` as Hex
+  const blockHash1 = `0x${'11'.repeat(32)}` as Hex
+  const blockHash2 = `0x${'22'.repeat(32)}` as Hex
+  env.store.commit([{ number: 0, hash: `0x${'00'.repeat(32)}` as Hex }], [], new Set())
+  env.store.commit(
+    [{ number: 1, hash: blockHash1 }],
+    [{ txHash, position: 'log:0', index: alice.index, asset: env.plain, kind: 'deposit', delta: 100n, counterparty: senderA, blockNumber: 1, blockHash: blockHash1 }],
+    new Set(),
+  )
+  env.store.rollbackTo(0)
+  env.store.commit(
+    [{ number: 1, hash: blockHash2 }],
+    [{ txHash, position: 'log:0', index: alice.index, asset: env.plain, kind: 'deposit', delta: 100n, counterparty: senderB, blockNumber: 1, blockHash: blockHash2 }],
+    new Set(),
+  )
+  assert.deepEqual(
+    env.store.deposits().map((d) => [d.position, d.counterparty, d.status]),
+    [
+      ['log:0', senderA, 'orphaned'],
+      ['log:0#2', senderB, 'final'],
+    ],
+  )
+  assert.equal(env.store.balance(alice.index, env.plain), 100n)
 })

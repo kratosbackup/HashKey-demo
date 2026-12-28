@@ -3,6 +3,7 @@ import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { statSync } from 'node:fs'
 import { connect } from 'node:net'
+import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import { parseEther, parseGwei, parseTransaction, parseUnits } from 'viem'
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
@@ -120,6 +121,64 @@ test('gas 站：单次上限、单地址日上限', async (t) => {
     await rejectsWith(env.signer.propose(topUp(env, users, 1)), 'BUDGET_EXCEEDED')
     await env.signer.propose(topUp(env, users, 2))
   })
+  await t.test('加价替换时持久化更新更大 top_up，不能绕过单地址日上限', async (t) => {
+    const { env, users } = await attacker(t, { limits: { maxTopUp: '0.005', maxTopUpPerAddressDaily: '0.0012' } })
+    const first = topUp(env, users, 1, '2')
+    const s0 = await env.signer.propose(first)
+    const s1 = await env.signer.propose({
+      ...first, attempt: 1, maxFeePerGas: parseGwei('10').toString(), maxPriorityFeePerGas: parseGwei('2').toString(),
+    })
+    assert.ok(BigInt(s1.amount) > BigInt(s0.amount), '前提：高费率替换的补给额更大')
+    const db = new DatabaseSync(env.paths.signerDb, { readOnly: true })
+    const row = db.prepare('SELECT top_up FROM operations WHERE id = ?').get(first.id) as { top_up: string }
+    db.close()
+    assert.equal(BigInt(row.top_up), BigInt(s1.amount), 'operations.top_up 必须同步更新为更大值')
+    await env.wait(await env.chain.sendRawTransaction({ serializedTransaction: s1.raw }))
+    await env.mine(5)
+    assert.equal((await env.signer.settle(first.id)).status, 'settled')
+    await env.chain.setBalance({ address: users[1]!.address, value: 0n })
+    await rejectsWith(env.signer.propose(topUp(env, users, 1, '5')), 'BUDGET_EXCEEDED')
+  })
+  await t.test('加价替换期间收到少量原生币，不向下覆盖已占用的 budget 和 top_up', async (t) => {
+    const { env, users } = await attacker(t, {
+      limits: { maxTopUp: '0.005', maxTopUpPerAddressDaily: '0.005', relayerDailyBudget: '0.0015' },
+    })
+    const first = topUp(env, users, 1, '10')
+    const s0 = await env.signer.propose(first)
+    const readOp = () => {
+      const db = new DatabaseSync(env.paths.signerDb, { readOnly: true })
+      try {
+        return db.prepare('SELECT top_up, budget FROM operations WHERE id = ?').get(first.id) as { top_up: string; budget: string }
+      } finally {
+        db.close()
+      }
+    }
+    const before = readOp()
+    // 注入接近但不超过 12 gwei 转账手续费的原生币，使 attempt=1 的新计算额低于 attempt=0
+    await env.chain.setBalance({ address: users[1]!.address, value: (BigInt(s0.amount) * 3n) / 5n })
+    const s1 = await env.signer.propose({
+      ...first, attempt: 1, maxFeePerGas: parseGwei('12').toString(), maxPriorityFeePerGas: parseGwei('2').toString(),
+    })
+    assert.ok(BigInt(s1.amount) < BigInt(s0.amount), '前提：attempt=1 的补给额更小')
+    const after = readOp()
+    assert.equal(BigInt(after.top_up), BigInt(before.top_up), 'top_up 不得被向下覆盖')
+    assert.ok(BigInt(after.budget) >= BigInt(before.budget), 'budget 不得被向下覆盖')
+    // 若 budget 被向下覆盖，这笔对 users[2] 的补给会通过并突破 relayerDailyBudget
+    await rejectsWith(env.signer.propose(topUp(env, users, 2, '6')), 'BUDGET_EXCEEDED')
+  })
+})
+
+test('status 暴露 maxPriorityFeePerGas 上限，Sweeper 发起提案时遵守该上限', async (t) => {
+  const env = await setup(t, { limits: { maxFeePerGasGwei: '50', maxPriorityFeePerGasGwei: '0.000001' } })
+  const status = await env.signer.status()
+  assert.equal(status.maxPriorityFeePerGas, parseGwei('0.000001').toString())
+  const alice = env.user('alice')
+  await env.send(alice.address, parseEther('1'))
+  await env.mine(5)
+  const service = await env.online()
+  await service.tick()
+  assert.equal(env.store.deposits().length, 1)
+  assert.equal(env.store.operations().length, 0, '网络小费超过策略 maxPriorityFeePerGas 上限时应暂停发起')
 })
 
 test('relayer 日预算是硬顶，kill -9 重启后依然有效', async (t) => {

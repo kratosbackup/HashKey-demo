@@ -34,7 +34,7 @@ export interface Config {
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const present = Object.fromEntries(Object.entries(env).filter(([, v]) => v !== undefined && v.trim() !== ''))
   // 只报告变量名，不回显值：防止有人把助记词填错地方
-  const forbidden = Object.keys(present).filter((k) => /MNEMONIC|PRIVATE_KEY|SEED/i.test(k))
+  const forbidden = Object.keys(present).filter((k) => /MNEMONIC|PRIVATE_KEY|SEED|XPRV|PRIVKEY|SECRET_KEY/i.test(k))
   if (forbidden.length > 0) throw new Error(`在线服务的环境中不允许出现密钥变量: ${forbidden.join(', ')}`)
 
   const parsed = Env.safeParse(present)

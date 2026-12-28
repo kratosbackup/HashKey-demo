@@ -3,7 +3,7 @@ import { erc20Abi, isTransportError, mapLimit, type Client } from '../shared/cha
 import { alert, errorMessage, log } from '../shared/log.ts'
 import type { Asset, SignerStatus } from '../shared/protocol.ts'
 import type { Config } from './config.ts'
-import { accountKey, type BlockRef, type LedgerStore, type Movement } from './store.ts'
+import { accountKey, movementKey, type BlockRef, type LedgerStore, type Movement } from './store.ts'
 import { SourceDisagreement, type Sources } from './sources.ts'
 
 const BATCH_SIZE = 20
@@ -63,11 +63,11 @@ export class Scanner {
       }
 
       const movements = blocks.flatMap((b) => b.movements)
-      const held = await this.#findDeficits(movements, blocks.at(-1)!.number)
+      const held = await this.#findDeficits(blocks, movements)
       this.#store.commit(blocks, movements, held)
       for (const m of movements) {
         if (m.kind === 'deposit') {
-          const isHeld = held.has(accountKey(m.index, m.asset))
+          const isHeld = held.has(accountKey(m.index, m.asset)) || held.has(movementKey(m))
           log.info(isHeld ? '充值待核实' : '充值入账', { index: m.index, asset: m.asset, amount: m.delta, tx: m.txHash, position: m.position })
         }
       }
@@ -91,24 +91,51 @@ export class Scanner {
     }
   }
 
-  /** 找出“账面 > 实际余额”的账户：对应的充值事件不可信，先挂起。 */
-  async #findDeficits(movements: Movement[], block: number): Promise<Set<string>> {
+  /** 找出“账面 > 实际余额”的账户或区块充值：对应的充值事件不可信，先挂起且不计入可用余额。 */
+  async #findDeficits(blocks: ScannedBlock[], movements: Movement[]): Promise<Set<string>> {
     const held = new Set<string>()
+    if (movements.length === 0) return held
     const addresses = new Map(this.#store.addresses().map((a) => [a.index, a.address]))
     const touched = Map.groupBy(movements, (m) => accountKey(m.index, m.asset))
+    const lastBlock = blocks.at(-1)!.number
     await mapLimit([...touched], RPC_CONCURRENCY, async ([key, list]) => {
       const { index, asset } = list[0]!
       if (!list.some((m) => m.kind === 'deposit')) return
-      const expected = this.#store.balance(index, asset) + list.reduce((sum, m) => sum + m.delta, 0n)
-      const actual = await this.balanceAt(index, asset, addresses.get(index)!, block)
+      const address = addresses.get(index)!
+      const base = this.#store.balance(index, asset)
+      const expected = base + list.reduce((sum, m) => sum + m.delta, 0n)
+      const actual = await this.balanceAt(index, asset, address, lastBlock)
       if (actual !== null && actual >= expected) return
-      held.add(key)
-      alert(`deficit:${key}`, '账面高于链上余额，充值暂不入账', { index, asset, expected, actual })
+      // 同一批跨多个区块时按块核对，避免单块的虚假事件连坐后续区块的真实充值
+      const byBlock = Map.groupBy(list, (m) => m.blockNumber)
+      if (byBlock.size === 1) {
+        held.add(key)
+        alert(`deficit:${key}`, '账面高于链上余额，充值暂不入账', { index, asset, expected, actual })
+        return
+      }
+      let running = base
+      for (const [blockNumber, blockList] of [...byBlock.entries()].sort(([a], [b]) => a - b)) {
+        const delta = blockList.reduce((sum, m) => sum + m.delta, 0n)
+        if (!blockList.some((m) => m.kind === 'deposit')) {
+          running += delta
+          continue
+        }
+        const blockActual = blockNumber === lastBlock ? actual : await this.balanceAt(index, asset, address, blockNumber)
+        if (blockActual !== null && blockActual >= running + delta) {
+          running += delta
+          continue
+        }
+        for (const m of blockList) {
+          if (m.kind === 'deposit') held.add(movementKey(m))
+          else running += m.delta
+        }
+        alert(`deficit:${key}`, '账面高于链上余额，充值暂不入账', { index, asset, expected: running + delta, actual: blockActual })
+      }
     })
     return held
   }
 
-  /** 重新核对被挂起的账户；链上余额对得上后才放行。 */
+  /** 重新核对被挂起的账户；链上余额覆盖已确认余额加待核实金额后才放行。 */
   async releaseHeld(): Promise<void> {
     const cursor = this.#store.cursor()
     const held = this.#store.heldAccounts()
@@ -116,7 +143,8 @@ export class Scanner {
     const addresses = new Map(this.#store.addresses().map((a) => [a.index, a.address]))
     for (const { index, asset } of held) {
       const actual = await this.balanceAt(index, asset, addresses.get(index)!, cursor.number)
-      if (actual === null || actual < this.#store.balance(index, asset)) continue
+      const expected = this.#store.balance(index, asset) + this.#store.heldBalance(index, asset)
+      if (actual === null || actual < expected) continue
       this.#store.release(index, asset)
       log.info('核实通过，挂起的充值已入账', { index, asset })
     }

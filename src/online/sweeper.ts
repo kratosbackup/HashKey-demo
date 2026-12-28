@@ -39,7 +39,7 @@ export class Sweeper {
       await this.#isolated(op, () => this.#track(op, status))
     }
     for (const op of this.#store.operations('reorged')) {
-      await this.#isolated(op, () => this.#recheck(op))
+      await this.#isolated(op, () => this.#recheck(op, status))
     }
     await this.#plan(status)
   }
@@ -59,8 +59,15 @@ export class Sweeper {
     const accounts = this.#store.sweepable(Date.now())
     if (accounts.length === 0) return
     const fees = await currentFees(this.#sources.primary)
-    if (fees.maxFeePerGas > BigInt(status.maxFeePerGas)) {
-      alert('network-fee', '网络费用高于策略上限，暂停归集', { maxFeePerGas: fees.maxFeePerGas })
+    if (
+      fees.maxFeePerGas > BigInt(status.maxFeePerGas) ||
+      fees.maxPriorityFeePerGas > BigInt(status.maxPriorityFeePerGas) ||
+      fees.maxPriorityFeePerGas > fees.maxFeePerGas
+    ) {
+      alert('network-fee', '网络费用高于策略上限，暂停归集', {
+        maxFeePerGas: fees.maxFeePerGas,
+        maxPriorityFeePerGas: fees.maxPriorityFeePerGas,
+      })
       return
     }
     const tokens = new Map(status.tokens.map((t) => [t.address as Asset, t]))
@@ -71,12 +78,12 @@ export class Sweeper {
       if (busy.has(index) || (asset !== 'native' && !token)) continue
       if (balance < BigInt(token?.minSweep ?? status.nativeMinSweep)) continue
       const method: Method = !token ? 'native.transfer' : token.mode === 'eip3009' ? 'erc3009.transferWithAuthorization' : 'erc20.transfer'
-      if (await this.#start(method, index, asset, balance, status.destination!.address, fees)) busy.add(index)
+      if (await this.#start(method, index, asset, balance, status.destination!.address, fees, status)) busy.add(index)
     }
   }
 
   /** 返回该地址是否因此被占用。 */
-  async #start(method: Method, index: number, asset: Asset, amount: bigint, destination: Address, fees: Fees): Promise<boolean> {
+  async #start(method: Method, index: number, asset: Asset, amount: bigint, destination: Address, fees: Fees, status: SignerStatus): Promise<boolean> {
     const proposal: Proposal = {
       id: randomUUID(),
       attempt: 0,
@@ -92,12 +99,12 @@ export class Sweeper {
     this.#store.open(method, proposal)
     crashpoint('online:after-intent')
     const op = this.#store.operations('open').find((o) => o.id === proposal.id)!
-    await this.#isolated(op, () => this.#sign(op, this.#store.attempts(op.id).at(-1)!))
+    await this.#isolated(op, () => this.#sign(op, this.#store.attempts(op.id).at(-1)!, status))
     return this.#store.operations('open').some((o) => o.index === index)
   }
 
   /** 请求签名并广播；同一 attempt 可以安全地重复执行。 */
-  async #sign(op: Operation, attempt: Attempt): Promise<void> {
+  async #sign(op: Operation, attempt: Attempt, status: SignerStatus): Promise<void> {
     const { proposal } = attempt
     try {
       const signed = await this.#signer.propose(proposal)
@@ -105,19 +112,34 @@ export class Sweeper {
       this.#store.saveSignature(op.id, attempt.attempt, signed.hash, signed.raw)
       crashpoint('online:after-store-signature')
       log.info('已取得签名', { id: op.id, attempt: attempt.attempt, method: op.method, index: op.index, asset: op.asset, amount: signed.amount, tx: signed.hash })
-      await this.#broadcast(op)
+      await this.#broadcast(op, status.destination!.address)
       crashpoint('online:after-broadcast')
     } catch (err) {
       if (!(err instanceof Rejection) || err.code === 'INTERNAL') throw err
-      await this.#rejected(op, attempt, err)
+      await this.#rejected(op, attempt, err, status)
     }
   }
 
-  async #rejected(op: Operation, attempt: Attempt, err: Rejection): Promise<void> {
+  async #rejected(op: Operation, attempt: Attempt, err: Rejection, status: SignerStatus): Promise<void> {
     const { proposal } = attempt
     if (err.code === 'DESTINATION_SUPERSEDED') {
-      const { destination } = await this.#signer.status()
-      this.#store.addAttempt({ ...proposal, attempt: attempt.attempt + 1, destination: destination!.address, ...raise(proposal) })
+      const latest = await this.#signer.status()
+      if (!latest.destination) {
+        alert(`moved:${op.id}`, '冷地址已变更且当前无有效冷地址，等待处理', { id: op.id })
+        return
+      }
+      const fees = nextFees(proposal, latest)
+      if (!fees) {
+        alert(`moved:${op.id}`, '冷地址已变更但加价会超过策略上限，等待处理', { id: op.id })
+        return
+      }
+      this.#store.addAttempt({
+        ...proposal,
+        attempt: attempt.attempt + 1,
+        destination: latest.destination.address,
+        maxFeePerGas: fees.maxFeePerGas.toString(),
+        maxPriorityFeePerGas: fees.maxPriorityFeePerGas.toString(),
+      })
       return
     }
     if (attempt.attempt > 0) {
@@ -133,7 +155,7 @@ export class Sweeper {
       await this.#start('gas.topUp', op.index, op.asset, BigInt(proposal.amount), address, {
         maxFeePerGas: BigInt(proposal.maxFeePerGas),
         maxPriorityFeePerGas: BigInt(proposal.maxPriorityFeePerGas),
-      })
+      }, status)
       return
     }
     if (err.code === 'GAS_NOT_NEEDED') return
@@ -148,7 +170,7 @@ export class Sweeper {
   async #track(op: Operation, status: SignerStatus): Promise<void> {
     const attempts = this.#store.attempts(op.id)
     const last = attempts.at(-1)!
-    if (last.raw === null) return this.#sign(op, last)
+    if (last.raw === null) return this.#sign(op, last, status)
 
     const result = await this.#signer.settle(op.id)
     if (result.status === 'settled') {
@@ -172,35 +194,46 @@ export class Sweeper {
       return
     }
 
-    const moved = op.method !== 'gas.topUp' && last.proposal.destination !== status.destination!.address
+    const currentDestination = status.destination!.address
+    const moved = op.method !== 'gas.topUp' && last.proposal.destination.toLowerCase() !== currentDestination.toLowerCase()
     if (moved || Date.now() - last.createdAt >= this.#config.stuckAfterMs) {
       const now = await currentFees(this.#sources.primary)
-      const bumped = raise(last.proposal)
-      const maxFeePerGas = max(now.maxFeePerGas, BigInt(bumped.maxFeePerGas))
-      if (maxFeePerGas <= BigInt(status.maxFeePerGas)) {
+      const fees = nextFees(last.proposal, status, now)
+      if (fees) {
         this.#store.addAttempt({
           ...last.proposal,
           attempt: last.attempt + 1,
-          destination: op.method === 'gas.topUp' ? last.proposal.destination : status.destination!.address,
-          maxFeePerGas: maxFeePerGas.toString(),
-          maxPriorityFeePerGas: max(now.maxPriorityFeePerGas, BigInt(bumped.maxPriorityFeePerGas)).toString(),
+          destination: op.method === 'gas.topUp' ? last.proposal.destination : currentDestination,
+          maxFeePerGas: fees.maxFeePerGas.toString(),
+          maxPriorityFeePerGas: fees.maxPriorityFeePerGas.toString(),
         })
-        await this.#sign(op, this.#store.attempts(op.id).at(-1)!)
+        await this.#sign(op, this.#store.attempts(op.id).at(-1)!, status)
         if (this.#store.attempts(op.id).length > attempts.length) return
+        if (moved) {
+          alert(`moved:${op.id}`, '冷地址已变更且替换交易未成功，停止广播旧签名', { id: op.id })
+          return
+        }
       } else {
-        alert(`stuck:${op.id}`, '交易卡住且加价会超过策略上限，继续等待', { id: op.id })
+        alert(moved ? `moved:${op.id}` : `stuck:${op.id}`, moved ? '冷地址已变更但加价会超过策略上限，停止广播旧签名' : '交易卡住且加价会超过策略上限，继续等待', { id: op.id })
+        if (moved) return
       }
     }
-    await this.#broadcast(op)
+    await this.#broadcast(op, currentDestination)
   }
 
   /** 结论被重组推翻的操作：按新主链重新核实；又变回未决时重新打开，走正常的重播与加价流程。 */
-  async #recheck(op: Operation): Promise<void> {
+  async #recheck(op: Operation, status: SignerStatus): Promise<void> {
     const result = await this.#signer.settle(op.id)
     if (result.status === 'pending') {
       this.#store.reopen(op)
+      const currentDestination = status.destination!.address
+      const last = this.#store.attempts(op.id).findLast((a) => a.raw !== null)
+      if (op.method !== 'gas.topUp' && last && last.proposal.destination.toLowerCase() !== currentDestination.toLowerCase()) {
+        // 目标冷地址已变更：只 reopen 交由替换流程改签新冷地址，不再重播旧签名
+        return
+      }
       // 该地址已有新操作时不重新打开，但仍要重播，避免 relayer 的 nonce 出现空洞
-      await this.#broadcast(op)
+      await this.#broadcast(op, currentDestination)
     } else if (result.status === 'settled' && result.blockNumber <= (this.#store.cursor()?.number ?? -1)) {
       this.#store.settle(op, result.hash, result.blockNumber, BigInt(result.received))
     } else if (result.status === 'failed') {
@@ -208,9 +241,17 @@ export class Sweeper {
     }
   }
 
-  /** 广播最新一份签名。失败不影响状态，下一轮会重播。 */
-  async #broadcast(op: Operation): Promise<void> {
-    const raw = this.#store.attempts(op.id).findLast((a) => a.raw !== null)!.raw!
+  /** 广播最新一份签名。禁止广播指向已过期冷地址的非补 gas 签名；失败不影响状态，下一轮会重播。 */
+  async #broadcast(op: Operation, currentDestination: Address): Promise<void> {
+    const signed = this.#store.attempts(op.id).findLast((a) => a.raw !== null)
+    if (!signed) return
+    if (op.method !== 'gas.topUp' && signed.proposal.destination.toLowerCase() !== currentDestination.toLowerCase()) {
+      alert(`stale-destination:${op.id}`, '签名目标为已过期冷地址，禁止广播', {
+        id: op.id, destination: signed.proposal.destination, currentDestination,
+      })
+      return
+    }
+    const raw = signed.raw!
     for (const client of this.#sources.all) {
       try {
         await client.sendRawTransaction({ serializedTransaction: raw })
@@ -233,6 +274,28 @@ function raise(p: Proposal): Pick<Proposal, 'maxFeePerGas' | 'maxPriorityFeePerG
   return { maxFeePerGas: up(p.maxFeePerGas), maxPriorityFeePerGas: up(p.maxPriorityFeePerGas) }
 }
 
+function nextFees(last: Proposal, status: SignerStatus, now?: Fees): Fees | null {
+  const maxFeeCap = BigInt(status.maxFeePerGas)
+  const maxTipCap = BigInt(status.maxPriorityFeePerGas)
+  if (now && (now.maxFeePerGas > maxFeeCap || now.maxPriorityFeePerGas > maxTipCap)) return null
+  const minBump = (v: string) => (BigInt(v) * 11n + 9n) / 10n
+  const minFee = minBump(last.maxFeePerGas)
+  const minTip = minBump(last.maxPriorityFeePerGas)
+  if (minFee > maxFeeCap || minTip > maxTipCap || minTip > maxFeeCap) return null
+  const bumped = raise(last)
+  const maxFeePerGas = min(max(now?.maxFeePerGas ?? 0n, BigInt(bumped.maxFeePerGas)), maxFeeCap)
+  const maxPriorityFeePerGas = min(
+    max(now?.maxPriorityFeePerGas ?? 0n, BigInt(bumped.maxPriorityFeePerGas)),
+    min(maxTipCap, maxFeePerGas),
+  )
+  if (maxFeePerGas < minFee || maxPriorityFeePerGas < minTip) return null
+  return { maxFeePerGas, maxPriorityFeePerGas }
+}
+
 function max(a: bigint, b: bigint): bigint {
   return a > b ? a : b
+}
+
+function min(a: bigint, b: bigint): bigint {
+  return a < b ? a : b
 }

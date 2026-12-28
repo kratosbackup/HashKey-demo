@@ -93,6 +93,9 @@ test('在线侧拒绝任何私钥材料，且报错不回显内容', () => {
   const env = { DEPOSIT_XPUB: account.publicExtendedKey, RPC_URLS: 'http://127.0.0.1:1', ALLOW_SINGLE_RPC: 'true' }
   refuses(() => loadConfig({ ...env, MNEMONIC: secret }), secret, /MNEMONIC/)
   refuses(() => loadConfig({ ...env, RELAYER_PRIVATE_KEY: secret }), secret, /RELAYER_PRIVATE_KEY/)
+  refuses(() => loadConfig({ ...env, DEPOSIT_XPRV: secret }), secret, /DEPOSIT_XPRV/)
+  refuses(() => loadConfig({ ...env, WALLET_PRIVKEY: secret }), secret, /WALLET_PRIVKEY/)
+  refuses(() => loadConfig({ ...env, SIGNER_SECRET_KEY: secret }), secret, /SIGNER_SECRET_KEY/)
 })
 
 test('在线配置：只允许本机 RPC，默认要求两个独立节点', () => {

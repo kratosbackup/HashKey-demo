@@ -161,6 +161,42 @@ test('代币合约只发事件不转账：挂起；余额真的补齐后才放�
   await env.mine(CONFIRMATIONS + 1)
   await service.tick()
   assert.equal(env.store.deposits()[0]!.status, 'final')
+  assert.equal(env.store.balance(alice.index, env.plain), 100n)
+})
+
+test('先 fakeTransfer 后真实 mint：虚假事件保持 held 不污染余额，后续真实充值正常入账并归集', async (t) => {
+  for (const sameBatch of [false, true]) {
+    await t.test(sameBatch ? '同批次扫描' : '分批次扫描', async (t) => {
+      const env = await setup(t)
+      const alice = env.user('alice')
+      await env.send(env.relayer, parseEther('1'))
+      const service = await env.online()
+
+      await env.call(env.plain, 'fakeTransfer', [alice.address, 100n])
+      if (!sameBatch) {
+        await env.mine(CONFIRMATIONS)
+        await service.tick()
+        assert.deepEqual(env.store.deposits().map((d) => [d.delta, d.status]), [[100n, 'held']])
+        assert.equal(env.store.balance(alice.index, env.plain), 0n)
+        assert.equal(env.store.heldBalance(alice.index, env.plain), 100n)
+      }
+
+      await env.call(env.plain, 'mint', [alice.address, parseEther('50')])
+      await env.mine(CONFIRMATIONS)
+      await drain(service, env)
+
+      assert.equal(await env.tokenBalance(env.plain, env.cold.address), parseEther('50'))
+      assert.deepEqual(
+        env.store.deposits().map((d) => [d.delta, d.status, d.swept]),
+        [
+          [100n, 'held', 0n],
+          [parseEther('50'), 'final', parseEther('50')],
+        ],
+      )
+      assert.equal(env.store.balance(alice.index, env.plain), 0n)
+      assert.equal(env.store.heldBalance(alice.index, env.plain), 100n)
+    })
+  }
 })
 
 test('A1 M-04：扫块范围之外的资金由对账发现，记为来源不明并告警，但仍会归集', async (t) => {

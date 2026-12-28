@@ -1,9 +1,10 @@
+import { ECDH } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { generateMnemonic, mnemonicToSeedSync, validateMnemonic } from '@scure/bip39'
 import { wordlist } from '@scure/bip39/wordlists/english.js'
 import { toHex, type Address, type Hex, type LocalAccount } from 'viem'
-import { generatePrivateKey, HDKey, privateKeyToAccount } from 'viem/accounts'
+import { generatePrivateKey, HDKey, privateKeyToAccount, publicKeyToAddress } from 'viem/accounts'
 
 const SEED_FILE = 'deposit.seed'
 const RELAYER_FILE = 'relayer.key'
@@ -18,20 +19,40 @@ export class Keystore {
   readonly xpub: string
   readonly relayer: LocalAccount
   readonly #account: HDKey
+  readonly #external: HDKey
+  readonly #addressIndex = new Map<string, number>()
+  #indexedUpTo = -1
 
   constructor(mnemonic: string, relayerKey: Hex) {
     if (!validateMnemonic(mnemonic, wordlist)) throw new Error('种子文件内容无效')
     this.#account = HDKey.fromMasterSeed(mnemonicToSeedSync(mnemonic)).derive(DEPOSIT_ACCOUNT_PATH)
+    this.#external = this.#account.deriveChild(0)
     this.xpub = this.#account.publicExtendedKey
     this.relayer = privateKeyToAccount(relayerKey)
   }
 
   deposit(index: number): LocalAccount {
-    return privateKeyToAccount(toHex(this.#account.deriveChild(0).deriveChild(index).privateKey!))
+    return privateKeyToAccount(toHex(this.#external.deriveChild(index).privateKey!))
   }
 
   depositAddress(index: number): Address {
-    return this.deposit(index).address
+    const compressed = this.#external.deriveChild(index).publicKey!
+    const uncompressed = ECDH.convertKey(compressed, 'secp256k1', undefined, 'hex', 'uncompressed') as string
+    return publicKeyToAddress(`0x${uncompressed}` as Hex)
+  }
+
+  /** 判断目标地址是否属于 [0, maxIndex] 内的热种子派生地址；按需缓存地址索引以加速重复查重。 */
+  hasDepositAddress(target: Address, maxIndex: number): boolean {
+    const needle = target.toLowerCase()
+    const cached = this.#addressIndex.get(needle)
+    if (cached !== undefined) return cached <= maxIndex
+    for (let i = this.#indexedUpTo + 1; i <= maxIndex; i++) {
+      const address = this.depositAddress(i).toLowerCase()
+      this.#addressIndex.set(address, i)
+      this.#indexedUpTo = i
+      if (address === needle) return true
+    }
+    return false
   }
 
   static load(dir: string): Keystore {

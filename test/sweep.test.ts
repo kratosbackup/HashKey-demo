@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import { parseEther, parseGwei, parseUnits } from 'viem'
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
 import { OP_GAS_PRICE_ORACLE } from '../src/shared/chain.ts'
-import { artifact, CONFIRMATIONS, drain, Mode, setup, transfersFrom } from './harness.ts'
+import { artifact, CONFIRMATIONS, drain, Mode, setup, tokenAbi, transfersFrom } from './harness.ts'
 
 const USD = (v: string) => parseUnits(v, 6)
 const fund = parseEther('1')
@@ -248,4 +248,35 @@ test('多用户多资产混合：总账守恒，每个地址最多一笔成功�
     assert.equal(env.store.balance(u.index, 'native'), await env.balance(u.address))
   }
   assert.equal(env.store.operations('failed').filter((o) => o.error !== 'NEEDS_GAS').length, 0)
+})
+
+test('同区块夹入无关 fakeTransfer(cold, 1) 时，合法 ERC-20 归集仍正常 settled', async (t) => {
+  const env = await setup(t)
+  const alice = env.user('alice')
+  await env.send(alice.address, parseEther('0.009'))
+  await env.call(env.plain, 'mint', [alice.address, parseEther('50')])
+  await env.mine(CONFIRMATIONS)
+
+  await env.chain.setAutomine(false)
+  const service = await env.online()
+  await service.tick()
+  const [op] = env.store.operations('open')
+  assert.ok(op && op.method === 'erc20.transfer', '前提：ERC-20 归集已广播')
+  const sweepHash = env.store.attempts(op.id)[0]!.hash!
+  const fakeHash = await env.chain.writeContract({
+    address: env.plain, abi: tokenAbi, functionName: 'fakeTransfer', args: [env.cold.address, 1n],
+  })
+  await env.mine(1)
+  await env.chain.setAutomine(true)
+  const [sweepReceipt, fakeReceipt] = await Promise.all([
+    env.chain.getTransactionReceipt({ hash: sweepHash }),
+    env.chain.getTransactionReceipt({ hash: fakeHash }),
+  ])
+  assert.equal(sweepReceipt.blockNumber, fakeReceipt.blockNumber, '前提：fakeTransfer 与归集在同一区块')
+  await env.mine(CONFIRMATIONS)
+  await drain(service, env)
+
+  assert.equal(env.store.operations('settled').filter((o) => o.id === op.id).length, 1)
+  assert.equal(env.store.operations('failed').length, 0)
+  assert.equal(await env.tokenBalance(env.plain, env.cold.address), parseEther('50'))
 })

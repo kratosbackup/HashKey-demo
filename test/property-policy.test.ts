@@ -113,6 +113,20 @@ for (const seed of seeds(3)) {
       }
     }
     assert.equal(count, 0)
+    // 覆盖两种 gas.topUp 替换边界：低费率→高费率加价替换，以及替换前收到少量原生币导致新估算变小
+    const bumpTarget = users[3]!
+    const lowTopUp: Proposal = {
+      id: randomUUID(), attempt: 0, chainId: 31337, method: 'gas.topUp', index: bumpTarget.index, asset: env.plain, amount: amountOf(env.plain),
+      destination: bumpTarget.address, maxFeePerGas: parseGwei('2').toString(), maxPriorityFeePerGas: parseGwei('1').toString(),
+    }
+    count = await submit(lowTopUp, false, count)
+    count = await submit({ ...lowTopUp, attempt: 1, maxFeePerGas: parseGwei('4').toString(), maxPriorityFeePerGas: parseGwei('2').toString() }, false, count)
+    await env.chain.setBalance({ address: bumpTarget.address, value: parseEther('0.0001') })
+    count = await submit({ ...lowTopUp, attempt: 2, maxFeePerGas: parseGwei('5').toString(), maxPriorityFeePerGas: parseGwei('2.5').toString() }, false, count)
+    await env.chain.sendRawTransaction({ serializedTransaction: accepted.at(-1)!.raw }).catch(() => {})
+    await env.mine(4)
+    await env.signer.settle(lowTopUp.id)
+    await env.chain.setBalance({ address: bumpTarget.address, value: 0n })
     // 同一地址反复要补给（每次到账后都被清空），直到撞上单地址日上限；随机序列很难碰巧走到
     const thirsty = users[1]!
     for (let i = 0; i < 12 && !codes.has('BUDGET_EXCEEDED'); i++) {
@@ -129,7 +143,7 @@ for (const seed of seeds(3)) {
     assert.ok(codes.has('BUDGET_EXCEEDED'), 'INV-3：没有触及单地址日补给上限')
     codes.clear()
     for (let step = 0; step < STEPS; step++) {
-      switch (random.weighted({ valid: 30, poison: 30, bump: 10, replay: 8, broadcast: 14, drainGas: 4, kill: 1, rotate: 1 })) {
+      switch (random.weighted({ valid: 30, poison: 30, bump: 10, replay: 8, broadcast: 14, drainGas: 4, partialFund: 2, kill: 1, rotate: 1 })) {
         case 'valid':
           count = await submit(valid(), false, count)
           break
@@ -164,6 +178,9 @@ for (const seed of seeds(3)) {
         }
         case 'drainGas': // 诱导重复补给
           await env.chain.setBalance({ address: random.pick(users.filter((u) => u.index % 2 === 1)).address, value: 0n })
+          break
+        case 'partialFund': // 诱导补给替换时重新估算变小，检验预算不会下调
+          await env.chain.setBalance({ address: random.pick(users.filter((u) => u.index % 2 === 1)).address, value: parseEther('0.00008') })
           break
         case 'kill':
           await env.processes.signer.kill9()
