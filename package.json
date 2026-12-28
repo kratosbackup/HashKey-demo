@@ -11,7 +11,8 @@
     "start": "node --env-file=.env src/cli.ts start",
     "cli": "node --env-file=.env src/cli.ts",
     "typecheck": "tsc --noEmit",
-    "test": "node --test 'test/**/*.test.ts'"
+    "test": "node --test 'test/**/*.test.ts'",
+    "test:poc": "node --test 'test/audit-poc/**/*.poc.ts'"
   },
   "dependencies": {
     "@scure/bip39": "^2.5.0",
