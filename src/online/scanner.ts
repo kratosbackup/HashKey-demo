@@ -1,0 +1,260 @@
+import { getAddress, zeroAddress, type Address, type Hash, type Hex, type TransactionReceipt } from 'viem'
+import { erc20Abi, isTransportError, mapLimit, type Client } from '../shared/chain.ts'
+import { alert, errorMessage, log } from '../shared/log.ts'
+import type { Asset, SignerStatus } from '../shared/protocol.ts'
+import type { Config } from './config.ts'
+import { accountKey, type BlockRef, type LedgerStore, type Movement } from './store.ts'
+import { SourceDisagreement, type Sources } from './sources.ts'
+
+const BATCH_SIZE = 20
+/** 追块时每轮最多扫这么多批，避免归集被长时间饿死。 */
+const MAX_BATCHES = 25
+const RPC_CONCURRENCY = 8
+
+export interface CallFrame {
+  type: string
+  from: Address
+  to?: Address
+  value?: Hex
+  error?: string
+  calls?: CallFrame[]
+}
+
+interface ScannedBlock extends BlockRef {
+  parentHash: Hash
+  movements: Movement[]
+}
+
+/**
+ * 把最终区块里与充值地址有关的每一笔资金进出写进账本，并在入账前与链上余额核对。
+ * 日志与 trace 都按区块哈希查询，节点落后时会报错，而不是返回空结果造成漏单。
+ */
+export class Scanner {
+  readonly #sources: Sources
+  readonly #store: LedgerStore
+  readonly #config: Config
+  readonly #tokens: Address[]
+  readonly #relayer: string
+
+  constructor(sources: Sources, store: LedgerStore, config: Config, signer: SignerStatus) {
+    this.#sources = sources
+    this.#store = store
+    this.#config = config
+    this.#tokens = signer.tokens.map((t) => t.address)
+    this.#relayer = signer.relayer.toLowerCase()
+  }
+
+  /** 从游标扫到 final（含）。 */
+  async scan(final: number): Promise<void> {
+    // 重组后新分叉可能还没长过游标，此时没有新块可扫，也必须先发现并回滚，否则会拿旧账本去比新分叉的余额
+    const known = this.#store.cursor()
+    if (known && (await this.#hashAt(known.number)) !== known.hash) await this.#rollback()
+    let cursor = this.#store.cursor() ?? (await this.#initCursor(final))
+    for (let batch = 0; batch < MAX_BATCHES && cursor.number < final; batch++) {
+      const first = cursor.number + 1
+      const numbers = Array.from({ length: Math.min(BATCH_SIZE, final - cursor.number) }, (_, i) => first + i)
+      const targets = new Map(this.#store.addresses().map((a) => [a.address.toLowerCase(), a.index]))
+      const blocks = await mapLimit(numbers, RPC_CONCURRENCY, (n) =>
+        this.#sources.agree(`区块 ${n}`, (client) => this.#scanBlock(client, n, targets)),
+      )
+      if (blocks[0]!.parentHash !== cursor.hash) return this.#rollback()
+      for (let i = 1; i < blocks.length; i++) {
+        if (blocks[i]!.parentHash !== blocks[i - 1]!.hash) throw new Error('扫描期间发生重组，稍后重试')
+      }
+
+      const movements = blocks.flatMap((b) => b.movements)
+      const held = await this.#findDeficits(movements, blocks.at(-1)!.number)
+      this.#store.commit(blocks, movements, held)
+      for (const m of movements) {
+        if (m.kind === 'deposit') {
+          const isHeld = held.has(accountKey(m.index, m.asset))
+          log.info(isHeld ? '充值待核实' : '充值入账', { index: m.index, asset: m.asset, amount: m.delta, tx: m.txHash, position: m.position })
+        }
+      }
+      cursor = blocks.at(-1)!
+    }
+  }
+
+  /** 链上实际余额；合约层失败返回 null，网络错误与节点分歧照常抛出。 */
+  async balanceAt(index: number, asset: Asset, address: Address, block: number): Promise<bigint | null> {
+    const blockNumber = BigInt(block)
+    try {
+      return await this.#sources.agree(`地址 ${index} 的 ${asset} 余额`, (client) =>
+        asset === 'native'
+          ? client.getBalance({ address, blockNumber })
+          : client.readContract({ address: asset, abi: erc20Abi, functionName: 'balanceOf', args: [address], blockNumber }),
+      )
+    } catch (err) {
+      if (err instanceof SourceDisagreement || isTransportError(err)) throw err
+      alert(`balance:${asset}`, '读取代币余额失败，仅暂停该代币', { asset, error: errorMessage(err) })
+      return null
+    }
+  }
+
+  /** 找出“账面 > 实际余额”的账户：对应的充值事件不可信，先挂起。 */
+  async #findDeficits(movements: Movement[], block: number): Promise<Set<string>> {
+    const held = new Set<string>()
+    const addresses = new Map(this.#store.addresses().map((a) => [a.index, a.address]))
+    const touched = Map.groupBy(movements, (m) => accountKey(m.index, m.asset))
+    await mapLimit([...touched], RPC_CONCURRENCY, async ([key, list]) => {
+      const { index, asset } = list[0]!
+      if (!list.some((m) => m.kind === 'deposit')) return
+      const expected = this.#store.balance(index, asset) + list.reduce((sum, m) => sum + m.delta, 0n)
+      const actual = await this.balanceAt(index, asset, addresses.get(index)!, block)
+      if (actual !== null && actual >= expected) return
+      held.add(key)
+      alert(`deficit:${key}`, '账面高于链上余额，充值暂不入账', { index, asset, expected, actual })
+    })
+    return held
+  }
+
+  /** 重新核对被挂起的账户；链上余额对得上后才放行。 */
+  async releaseHeld(): Promise<void> {
+    const cursor = this.#store.cursor()
+    const held = this.#store.heldAccounts()
+    if (!cursor || held.length === 0) return
+    const addresses = new Map(this.#store.addresses().map((a) => [a.index, a.address]))
+    for (const { index, asset } of held) {
+      const actual = await this.balanceAt(index, asset, addresses.get(index)!, cursor.number)
+      if (actual === null || actual < this.#store.balance(index, asset)) continue
+      this.#store.release(index, asset)
+      log.info('核实通过，挂起的充值已入账', { index, asset })
+    }
+  }
+
+  /** 全量对账：逐账户隔离错误。多出来的钱记为 unattributed 并告警，照常归集但不自动入账给用户。返回是否已执行。 */
+  async reconcile(): Promise<boolean> {
+    const cursor = this.#store.cursor()
+    if (!cursor) return false
+    await mapLimit(this.#store.addresses(), RPC_CONCURRENCY, async ({ index, address }) => {
+      for (const asset of ['native', ...this.#tokens] as Asset[]) {
+        const actual = await this.balanceAt(index, asset, address, cursor.number)
+        if (actual === null) continue
+        const expected = this.#store.balance(index, asset)
+        if (actual < expected) {
+          alert(`deficit:${accountKey(index, asset)}`, '账面高于链上余额，需要人工核查', { index, asset, expected, actual })
+        } else if (actual > expected) {
+          alert(`unattributed:${accountKey(index, asset)}`, '发现来源不明的资金，等待人工认领', { index, asset, amount: actual - expected })
+          this.#store.commit([], [{
+            txHash: cursor.hash, position: `reconcile:${asset}`, index, asset, kind: 'unattributed', delta: actual - expected,
+            counterparty: zeroAddress, blockNumber: cursor.number, blockHash: cursor.hash,
+          }], new Set())
+        }
+      }
+    })
+    return true
+  }
+
+  /** 区块不存在时抛错：可能只是节点落后，等它追上，不能当作重组。 */
+  #hashAt(number: number): Promise<Hash> {
+    return this.#sources.agree(`区块 ${number}`, async (c) => (await c.getBlock({ blockNumber: BigInt(number) })).hash)
+  }
+
+  async #initCursor(final: number): Promise<BlockRef> {
+    const number = this.#config.startBlock === undefined ? final : Math.min(final, Math.max(this.#config.startBlock - 1, 0))
+    const hash = await this.#hashAt(number)
+    this.#store.commit([{ number, hash }], [], new Set())
+    log.info('初始化扫块游标', { block: number })
+    return { number, hash }
+  }
+
+  async #rollback(): Promise<void> {
+    for (const known of this.#store.recentBlocks()) {
+      if ((await this.#hashAt(known.number)) !== known.hash) continue
+      const orphaned = this.#store.rollbackTo(known.number)
+      alert('reorg', '重组越过了最终性边界，已回滚', { ancestor: known.number, orphanedDeposits: orphaned })
+      return
+    }
+    throw new Error('重组深度超过本地保留的区块历史，需要人工处理')
+  }
+
+  async #scanBlock(client: Client, number: number, targets: Map<string, number>): Promise<ScannedBlock> {
+    const block = await client.getBlock({ blockNumber: BigInt(number), includeTransactions: true })
+    const movements: Movement[] = []
+    const result = { number, hash: block.hash, parentHash: block.parentHash, movements }
+    if (targets.size === 0 || block.transactions.length === 0) return result
+
+    const receipts = new Map<Hash, TransactionReceipt>()
+    const receiptOf = async (hash: Hash): Promise<TransactionReceipt> => {
+      const receipt = receipts.get(hash) ?? (await client.getTransactionReceipt({ hash }))
+      if (receipt.blockHash !== block.hash) throw new Error('扫描期间发生重组，稍后重试')
+      receipts.set(hash, receipt)
+      return receipt
+    }
+    /** 一次转账两端都可能是充值地址，分别记账。 */
+    const record = (txHash: Hash, position: string, asset: Asset, from: string, to: string, amount: bigint) => {
+      const at = { txHash, position, asset, blockNumber: number, blockHash: block.hash }
+      const incoming = targets.get(to)
+      const outgoing = targets.get(from)
+      if (incoming !== undefined && incoming === outgoing) return
+      if (incoming !== undefined) {
+        const kind = asset === 'native' && from === this.#relayer ? 'topup' : 'deposit'
+        movements.push({ ...at, index: incoming, kind, delta: amount, counterparty: getAddress(from) })
+      }
+      if (outgoing !== undefined) movements.push({ ...at, index: outgoing, kind: 'out', delta: -amount, counterparty: getAddress(to) })
+    }
+
+    const traces = await traceBlock(client, block.hash)
+    if (traces.length !== block.transactions.length) throw new Error(`区块 ${number} 的 trace 数量与交易数不一致`)
+    for (const [i, tx] of block.transactions.entries()) {
+      for (const t of nativeTransfers(traces[i]!)) record(tx.hash, t.position, 'native', t.from, t.to, t.value)
+      const sender = targets.get(tx.from.toLowerCase())
+      if (sender !== undefined) {
+        const receipt = await receiptOf(tx.hash)
+        const fee = receipt.gasUsed * receipt.effectiveGasPrice + BigInt((receipt as { l1Fee?: Hex }).l1Fee ?? 0)
+        movements.push({
+          txHash: tx.hash, position: 'fee', index: sender, asset: 'native', kind: 'fee', delta: -fee,
+          counterparty: zeroAddress, blockNumber: number, blockHash: block.hash,
+        })
+      }
+    }
+
+    // address: [] 会匹配所有合约，没有配置代币时必须跳过
+    if (this.#tokens.length > 0) {
+      const logs = await client.getContractEvents({ abi: erc20Abi, eventName: 'Transfer', address: this.#tokens, blockHash: block.hash, strict: true })
+      for (const l of logs) {
+        const [from, to] = [l.args.from.toLowerCase(), l.args.to.toLowerCase()]
+        if (l.args.value === 0n || !(targets.has(from) || targets.has(to))) continue
+        // logIndex 是区块级序号，重组后会变；换算成回执内序号
+        const ordinal = (await receiptOf(l.transactionHash)).logs.findIndex((x) => x.logIndex === l.logIndex)
+        if (ordinal < 0) throw new Error('日志与回执不一致')
+        record(l.transactionHash, `log:${ordinal}`, getAddress(l.address), from, to, l.args.value)
+      }
+    }
+    return result
+  }
+}
+
+async function traceBlock(client: Client, hash: Hash): Promise<CallFrame[]> {
+  const request = client.request as unknown as (args: {
+    method: 'debug_traceBlockByHash'
+    params: [Hash, { tracer: 'callTracer' }]
+  }) => Promise<{ result?: CallFrame; error?: string }[]>
+  const results = await request({ method: 'debug_traceBlockByHash', params: [hash, { tracer: 'callTracer' }] })
+  return results.map((r) => {
+    if (!r.result) throw new Error(`trace 失败: ${r.error ?? '空结果'}`)
+    return r.result
+  })
+}
+
+/** 启动前确认节点支持 trace；不支持就拒绝启动，而不是悄悄漏记合约内部转账。 */
+export async function assertTraceSupport(client: Client): Promise<void> {
+  const { hash } = await client.getBlock({ blockTag: 'latest' })
+  try {
+    await traceBlock(client, hash)
+  } catch (err) {
+    throw new Error(`节点不支持 debug_traceBlockByHash，无法识别合约内部转账: ${errorMessage(err)}`)
+  }
+}
+
+/** 展开调用树中所有真正生效的原生币转账；失败的调用连同其子调用一起忽略。 */
+export function nativeTransfers(frame: CallFrame, path = '0'): { position: string; from: string; to: string; value: bigint }[] {
+  if (frame.error) return []
+  const out = []
+  // DELEGATECALL/CALLCODE 的 value 不代表转给 to；CREATE 的 to 是新合约，不可能是充值地址
+  if ((frame.type === 'CALL' || frame.type === 'SELFDESTRUCT') && frame.to && frame.value && BigInt(frame.value) > 0n) {
+    out.push({ position: `call:${path}`, from: frame.from.toLowerCase(), to: frame.to.toLowerCase(), value: BigInt(frame.value) })
+  }
+  frame.calls?.forEach((call, i) => out.push(...nativeTransfers(call, `${path}.${i}`)))
+  return out
+}

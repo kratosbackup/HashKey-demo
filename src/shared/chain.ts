@@ -1,0 +1,136 @@
+import {
+  BaseError,
+  createPublicClient,
+  defineChain,
+  http,
+  HttpRequestError,
+  LimitExceededRpcError,
+  parseAbi,
+  ResourceUnavailableRpcError,
+  serializeTransaction,
+  TimeoutError,
+  type Address,
+  type Hex,
+} from 'viem'
+import { z } from 'zod'
+
+/** 本原型只允许在本地 Anvil 上运行；签名机和在线服务都强制检查。 */
+export const LOCAL_CHAIN_ID = 31337
+
+export const localRpcUrl = z
+  .url({ protocol: /^http$/ })
+  .refine((v) => ['127.0.0.1', 'localhost', '[::1]'].includes(new URL(v).hostname), 'RPC 只允许本机回环地址')
+
+export const erc20Abi = parseAbi([
+  'event Transfer(address indexed from, address indexed to, uint256 value)',
+  'function balanceOf(address) view returns (uint256)',
+  'function transfer(address to, uint256 value) returns (bool)',
+])
+
+export const eip3009Abi = parseAbi([
+  'event AuthorizationUsed(address indexed authorizer, bytes32 indexed nonce)',
+  'function authorizationState(address authorizer, bytes32 nonce) view returns (bool)',
+  'function transferWithAuthorization(address from, address to, uint256 value, uint256 validAfter, uint256 validBefore, bytes32 nonce, uint8 v, bytes32 r, bytes32 s)',
+])
+
+export function connect(rpcUrl: string) {
+  const chain = defineChain({
+    id: LOCAL_CHAIN_ID,
+    name: 'local',
+    nativeCurrency: { name: 'Ether', symbol: 'ETH', decimals: 18 },
+    rpcUrls: { default: { http: [rpcUrl] } },
+  })
+  return createPublicClient({ chain, transport: http(rpcUrl, { retryCount: 2, timeout: 20_000 }), cacheTime: 0 })
+}
+
+export type Client = ReturnType<typeof connect>
+
+export async function assertLocalChain(client: Client): Promise<void> {
+  const id = await client.getChainId()
+  if (id !== LOCAL_CHAIN_ID) throw new Error(`只允许本地测试链 ${LOCAL_CHAIN_ID}，RPC 返回 ${id}`)
+}
+
+export const finalitySchema = z.strictObject({
+  /** finalized / safe：以节点标签为准，且仍需满足 confirmations；latest：只看确认数，仅限本地链。 */
+  tag: z.enum(['finalized', 'safe', 'latest']),
+  confirmations: z.int().min(1),
+})
+export type Finality = z.infer<typeof finalitySchema>
+
+/** 已最终确定的最高区块；链太短时返回 -1。 */
+export async function finalHeight(client: Client, finality: Finality): Promise<number> {
+  const head = Number(await client.getBlockNumber())
+  const confirmed = head - finality.confirmations
+  if (finality.tag === 'latest') return Math.max(confirmed, -1)
+  const tagged = await client.getBlock({ blockTag: finality.tag })
+  return Math.max(Math.min(confirmed, Number(tagged.number)), -1)
+}
+
+export interface Fees {
+  maxFeePerGas: bigint
+  maxPriorityFeePerGas: bigint
+}
+
+/** 预留 50% base fee 上涨空间。 */
+export async function currentFees(client: Client): Promise<Fees> {
+  const [block, tip] = await Promise.all([client.getBlock({ blockTag: 'latest' }), client.estimateMaxPriorityFeePerGas()])
+  if (block.baseFeePerGas === null) throw new Error('该链不支持 EIP-1559')
+  return { maxFeePerGas: (block.baseFeePerGas * 3n) / 2n + tip, maxPriorityFeePerGas: tip }
+}
+
+export const OP_GAS_PRICE_ORACLE: Address = '0x420000000000000000000000000000000000000F'
+
+const opOracleAbi = parseAbi([
+  'function getL1Fee(bytes) view returns (uint256)',
+  'function getOperatorFee(uint256) view returns (uint256)',
+])
+
+/** OP Stack 在 gas * price 之外收取的 L1 数据费与 operator fee，含 50% 余量；其他链为 0。 */
+export async function rollupFee(
+  client: Client,
+  tx: { nonce: number; to: Address; value: bigint; data: Hex; gas: bigint } & Fees,
+): Promise<bigint> {
+  const code = await client.getCode({ address: OP_GAS_PRICE_ORACLE })
+  if (code === undefined || code === '0x') return 0n
+  const oracle = { address: OP_GAS_PRICE_ORACLE, abi: opOracleAbi } as const
+  const [l1Fee, operatorFee] = await Promise.all([
+    client.readContract({
+      ...oracle,
+      functionName: 'getL1Fee',
+      args: [serializeTransaction({ type: 'eip1559', chainId: LOCAL_CHAIN_ID, ...tx })],
+    }),
+    // Isthmus 升级之前没有该方法
+    client.readContract({ ...oracle, functionName: 'getOperatorFee', args: [tx.gas] }).catch((err: unknown) => {
+      if (isTransportError(err)) throw err
+      return 0n
+    }),
+  ])
+  return ((l1Fee + operatorFee) * 3n) / 2n
+}
+
+/** 节点或网络层面的失败（应重试），区别于合约执行失败。 */
+export function isTransportError(err: unknown): boolean {
+  return (
+    err instanceof BaseError &&
+    err.walk(
+      (e) =>
+        e instanceof HttpRequestError ||
+        e instanceof TimeoutError ||
+        e instanceof LimitExceededRpcError ||
+        e instanceof ResourceUnavailableRpcError,
+    ) !== null
+  )
+}
+
+export async function mapLimit<T, R>(items: readonly T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+  const results = new Array<R>(items.length)
+  let next = 0
+  const worker = async () => {
+    while (next < items.length) {
+      const i = next++
+      results[i] = await fn(items[i]!)
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker))
+  return results
+}

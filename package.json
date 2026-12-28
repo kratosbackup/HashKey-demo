@@ -1,18 +1,22 @@
 {
-  "name": "hashkey-demo-collector",
-  "version": "0.1.0",
+  "name": "collector-a2",
+  "version": "0.2.0",
   "private": true,
-  "description": "EVM HD wallet deposit collector: derive, watch, sweep to cold storage",
+  "description": "Self-custody EVM deposit collector prototype: xpub-only online service + isolated policy signer (local Anvil only)",
   "type": "module",
   "engines": {
     "node": ">=24"
   },
   "scripts": {
-    "start": "node --env-file=.env src/cli.ts start",
-    "cli": "node --env-file=.env src/cli.ts",
+    "demo": "node scripts/demo.ts",
+    "signer": "node src/signer/main.ts",
+    "online": "node --env-file=.env src/online/main.ts",
+    "authorize": "node src/offline/authorize.ts",
     "typecheck": "tsc --noEmit",
     "test": "node --test 'test/**/*.test.ts'",
-    "test:poc": "node --test 'test/audit-poc/**/*.poc.ts'"
+    "test:crash": "node --test test/crash.test.ts",
+    "test:reorg": "node --test test/reorg.test.ts",
+    "test:property": "node --test 'test/property-*.test.ts'"
   },
   "dependencies": {
     "@scure/bip39": "^2.5.0",

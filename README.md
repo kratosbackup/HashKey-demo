@@ -1,59 +1,44 @@
-# EVM HD 钱包归集服务
+# 自托管 EVM 归集系统原型（A2）
 
-从一份助记词派生充值地址，监听原生币和 ERC-20 充值，自动归集到一个冷地址。
+从单一种子为用户派生充值地址，识别原生币与 ERC-20 充值，达到最终性后归集到离线授权的冷地址。
 
-需要 Node.js ≥ 24（直接运行 TypeScript，使用内置 SQLite，无需构建）。跑测试还需要 [Foundry](https://getfoundry.sh) 的 `anvil`。
+**只能在本地 Anvil 上运行**：链 ID 固定为 31337，RPC 必须是本机回环地址，两个进程都会强制检查。未经第三方审计，不要用于真实资金。
 
-## 使用
-
-```bash
-npm install
-cp .env.example .env            # 填写 RPC、助记词、冷地址、代币
-npm run cli -- gas-station      # 显示 gas 站地址，先往里充一些原生币
-npm run cli -- address user-42  # 为用户分配充值地址（幂等）
-npm start                       # 启动监听与归集
-npm run cli -- deposits user-42 # 查询充值记录
-npm run cli -- status           # 游标、队列、在途交易
+```
+离线：3 名保管人 ──2-of-3 EIP-712 授权──┐
+                                        ▼
+在线服务（只有 xpub）──Unix socket 提案──▶ Policy Signer（唯一持有私钥）
+  扫块 / 账本 / 地址分配 / 广播  ◀──签名──   策略校验 / 签名 / 核验到账
 ```
 
-服务运行时可以随时用 CLI 分配地址，下一轮扫块就会生效。
+## 运行
 
-## 工作方式
-
-| 用途 | 派生路径 |
-| --- | --- |
-| 充值地址 | `m/44'/60'/0'/0/{index}` |
-| gas 站 | `m/44'/60'/1'/0/0` |
-
-每轮依次执行：
-
-1. **扫块**（`src/scanner.ts`）：只处理达到 `CONFIRMATIONS` 的区块，按区块哈希取日志。游标、充值和归集队列在同一个数据库事务里提交。重组超过确认数时回滚到共同祖先，相关充值标为 `orphaned`。
-2. **跟踪在途交易**（`src/sweeper.ts`）：确认、重播，或以相同 nonce 加价重发。
-3. **对账**（`src/service.ts`）：定期检查所有地址余额，兜底扫块没识别到的资金。
-4. **归集**：代币先走，gas 不足时由 gas 站补给；原生币最后走。金额以链上余额为准，不是逐笔充值。
-
-交易签名先落盘再广播，崩溃重启后重播同一份签名，不会重复转账。
-
-## 入账须知
-
-- `deposits` 表里 `status = 'confirmed'` 的记录可以用来给用户入账，`(tx_hash, position)` 是幂等键。已入账的记录变成 `orphaned` 时需要业务侧冲正。
-- `toplevel` 模式识别不到合约内部转账（部分交易所和多签的提币方式）。这类资金会由对账归集走，但**没有充值记录**。需要给这类充值入账就用 `NATIVE_DETECTION=trace`。
-- 转账收税或自动调整余额（rebase）的代币，到账余额可能与 `Transfer` 事件金额不同，不建议加入 `TOKENS`。
-
-## 上线前
-
-- 助记词能动用所有未归集的资金和 gas 站余额。用 `MNEMONIC_FILE` 从密钥管理系统挂载，不要放进镜像或仓库；冷地址的私钥不要出现在这台机器上。更高要求的场景应把 `HdWallet.account()` 换成 KMS/HSM 签名。
-- 冷地址先用小额充值走通一遍再放量。
-- `minSweep` 应明显高于一次归集的手续费，否则有人可以用小额充值消耗 gas 站。gas 站只放够用的余额。
-- 对 `level = "error"` 的日志告警（gas 站余额不足、代币拒绝转账、深度重组、nonce 被占用）。
-- 备份数据库。丢失后可用相同顺序重新分配地址恢复派生关系，但 ref 与地址的对应关系只在库里。
-- 一个数据库只对应一条链和一份助记词；同一助记词不要同时在同一条链上跑两个库，否则会争用 nonce。
-
-## 测试
+需要 Node.js ≥ 24、`make` 和 [Foundry](https://getfoundry.sh) 的 `anvil`。npm 依赖会自动安装。
 
 ```bash
-npm test
-npm run typecheck
+make demo   # 一次性随机密钥，自动跑完充值到归集
+make test   # typecheck，加单测、kill -9 崩溃、重组、property/fuzz 全部测试
 ```
 
-集成测试为每个用例启动独立的本地 anvil 链，不访问外网。
+只跑其中一类：`npm run test:crash`、`npm run test:reorg`、`npm run test:property`。
+
+复现 A1 原始代码 PoC 请 `git checkout a282221 && npm run test:poc`。
+
+手动部署的顺序：
+
+1. `npm run signer -- init --keys data/signer/keys`：生成测试密钥，只打印 xpub、relayer 地址和 deployment。
+2. 保管人和冷钱包各自离线执行 `npm run authorize -- keygen --out <文件>`。
+3. 参照 `policy.example.json` 写策略文件（填入保管人地址和代币），再执行
+   `npm run signer -- start --keys data/signer/keys --policy policy.json --db data/signer/signer.db --socket data/signer/signer.sock`。
+4. 离线依次执行 `authorize request`、`sign`（两名保管人加新冷地址）、`combine`，然后
+   `npm run signer -- authorize --socket data/signer/signer.sock --authorization auth.json`。
+5. 复制 `.env.example` 为 `.env` 并填写，执行 `npm run online -- start`；用 `npm run online -- address <用户 ID>` 分配地址。
+
+业务侧入账：只认 `npm run online -- deposits` 里 `status = "final"` 的记录，幂等键是 `(txHash, position, index)`；`held` 表示账面与链上余额不符，`orphaned` 需要冲正。
+
+## 文档
+
+- [THREAT_MODEL.md](THREAT_MODEL.md)：资产、信任边界、攻击者能力、安全不变量与对应的属性测试
+- [AUDIT.md](AUDIT.md)：第一版代码的安全审计报告（A1）
+- [docs/DESIGN.md](docs/DESIGN.md)：信任边界、免 gas 方案论证、崩溃安全、需求与测试对照、A1 缺陷根治对照、已知局限
+- [docs/DEPENDENCIES.md](docs/DEPENDENCIES.md)：密码学依赖的选型理由

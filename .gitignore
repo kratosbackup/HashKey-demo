@@ -7,3 +7,8 @@ data/
 *.db-*
 *.lock.db
 mnemonic.txt
+keys/
+*.key
+*.seed
+*.sock
+.mut/

@@ -1,0 +1,53 @@
+{
+  "chainId": 31337,
+  "rpcUrl": "http://127.0.0.1:8545",
+  "finality": {
+    "tag": "finalized",
+    "confirmations": 12
+  },
+  "guardians": [
+    "0x0000000000000000000000000000000000000001",
+    "0x0000000000000000000000000000000000000002",
+    "0x0000000000000000000000000000000000000003"
+  ],
+  "maxIndex": 9999,
+  "nativeMinSweep": "0.01",
+  "tokens": [
+    {
+      "symbol": "mUSD",
+      "address": "0x0000000000000000000000000000000000000011",
+      "decimals": 6,
+      "mode": "eip3009",
+      "domain": {
+        "name": "Mock USD",
+        "version": "1"
+      },
+      "minSweep": "10",
+      "nativePerToken": "0.0003"
+    },
+    {
+      "symbol": "PLAIN",
+      "address": "0x0000000000000000000000000000000000000012",
+      "decimals": 18,
+      "mode": "erc20",
+      "minSweep": "10",
+      "nativePerToken": "0.0003"
+    }
+  ],
+  "limits": {
+    "maxFeePerGasGwei": "50",
+    "maxPriorityFeePerGasGwei": "5",
+    "gas": {
+      "native": 60000,
+      "erc20": 120000,
+      "eip3009": 160000,
+      "topUp": 60000
+    },
+    "maxCostPerTx": "0.005",
+    "minValueToCost": 5,
+    "maxTopUp": "0.005",
+    "maxTopUpPerAddressDaily": "0.01",
+    "relayerDailyBudget": "0.2"
+  },
+  "authorizationTtlSeconds": 1800
+}
