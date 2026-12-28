@@ -22,8 +22,9 @@ CREATE TABLE IF NOT EXISTS movements (
   counterparty TEXT NOT NULL,
   block_number INTEGER NOT NULL,
   block_hash TEXT NOT NULL,
-  -- held：账面与链上余额对不上，暂不入账；orphaned：所在区块被重组
+  -- held：账面与链上余额对不上或余额暂不可查，暂不入账；orphaned：所在区块被重组
   status TEXT NOT NULL CHECK (status IN ('final', 'held', 'orphaned')),
+  hold_reason TEXT CHECK (hold_reason IN ('deficit', 'unavailable')),
   created_at INTEGER NOT NULL,
   UNIQUE (tx_hash, position, idx)
 ) STRICT;
@@ -88,9 +89,12 @@ export interface Movement {
   blockHash: Hash
 }
 
+export type HoldReason = 'deficit' | 'unavailable'
+
 export interface StoredMovement extends Movement {
   id: number
   status: 'final' | 'held' | 'orphaned'
+  holdReason: HoldReason | null
 }
 
 export interface Deposit extends StoredMovement {
@@ -166,18 +170,42 @@ export class LedgerStore extends Database {
     return BigInt(this.get('SELECT balance FROM accounts WHERE idx = ? AND asset = ?', index, asset)?.balance ?? 0)
   }
 
-  /** 该账户尚未通过余额核验、仍处于 held 状态的充值总额。 */
-  heldBalance(index: number, asset: Asset): bigint {
-    return this.all(`SELECT delta FROM movements WHERE idx = ? AND asset = ? AND status = 'held'`, index, asset)
-      .reduce((sum, r) => sum + BigInt(r.delta!), 0n)
+  /** 该账户尚未通过余额核验、仍处于 held 状态的充值总额；可按挂起原因筛选。 */
+  heldBalance(index: number, asset: Asset, reason?: HoldReason): bigint {
+    const rows = reason === undefined
+      ? this.all(`SELECT delta FROM movements WHERE idx = ? AND asset = ? AND status = 'held'`, index, asset)
+      : this.all(`SELECT delta FROM movements WHERE idx = ? AND asset = ? AND status = 'held' AND hold_reason = ?`, index, asset, reason)
+    return rows.reduce((sum, r) => sum + BigInt(r.delta!), 0n)
+  }
+
+  /** 该账户已确认缺口（hold_reason = 'deficit'）中最高的区块号；没有则返回 null。 */
+  latestDeficitBlock(index: number, asset: Asset): number | null {
+    const row = this.get(
+      `SELECT MAX(block_number) AS block_number FROM movements WHERE idx = ? AND asset = ? AND status = 'held' AND hold_reason = 'deficit'`,
+      index, asset,
+    )
+    return row?.block_number === null || row?.block_number === undefined ? null : Number(row.block_number)
+  }
+
+  /** 截至指定区块（含）的已确认（final）净变动之和。 */
+  finalBalanceUpTo(index: number, asset: Asset, blockNumber: number): bigint {
+    return this.all(
+      `SELECT delta FROM movements WHERE idx = ? AND asset = ? AND status = 'final' AND block_number <= ?`,
+      index, asset, blockNumber,
+    ).reduce((sum, r) => sum + BigInt(r.delta!), 0n)
   }
 
   /** 原子提交：区块游标、资金变动、账户余额要么全部生效，要么全部不生效。 */
-  commit(blocks: BlockRef[], movements: Movement[], held: ReadonlySet<string>): void {
+  commit(blocks: BlockRef[], movements: Movement[], held: ReadonlyMap<string, HoldReason> | ReadonlySet<string>): void {
+    const reasonOf = (m: Movement): HoldReason | null => {
+      if (m.kind !== 'deposit') return null
+      if (held instanceof Map) return held.get(movementKey(m)) ?? held.get(accountKey(m.index, m.asset)) ?? null
+      return held.has(movementKey(m)) || held.has(accountKey(m.index, m.asset)) ? 'deficit' : null
+    }
     this.transaction(() => {
       for (const m of movements) {
-        const isHeld = m.kind === 'deposit' && (held.has(accountKey(m.index, m.asset)) || held.has(movementKey(m)))
-        this.#insert(m, isHeld ? 'held' : 'final')
+        const reason = reasonOf(m)
+        this.#insert(m, reason ? 'held' : 'final', reason)
       }
       crashpoint('online:mid-ledger-commit')
       for (const b of blocks) this.run('INSERT INTO blocks (number, hash) VALUES (?, ?)', b.number, b.hash)
@@ -186,7 +214,7 @@ export class LedgerStore extends Database {
     })
   }
 
-  #insert(m: Movement, status: 'final' | 'held'): void {
+  #insert(m: Movement, status: 'final' | 'held', holdReason: HoldReason | null): void {
     // 同一位置的历史版本：position、position#2、position#3……
     const versions = this.all(
       `SELECT * FROM movements WHERE tx_hash = ? AND idx = ? AND (position = ? OR position GLOB ? || '#*') ORDER BY id`,
@@ -198,7 +226,10 @@ export class LedgerStore extends Database {
     )
     if (same) {
       // 重组后同一笔变动进入新区块：幂等键不变，业务侧不会重复入账
-      this.run('UPDATE movements SET block_number = ?, block_hash = ?, status = ? WHERE id = ?', m.blockNumber, m.blockHash, status, same.id!)
+      this.run(
+        'UPDATE movements SET block_number = ?, block_hash = ?, status = ?, hold_reason = ? WHERE id = ?',
+        m.blockNumber, m.blockHash, status, holdReason, same.id!,
+      )
       if (status === 'final') this.#addBalance(m.index, m.asset, m.delta)
       return
     }
@@ -209,9 +240,9 @@ export class LedgerStore extends Database {
       alert(`movement-changed:${m.txHash}`, '重组后同一位置的资金变动内容改变，已另立新记录', { tx: m.txHash, position })
     }
     this.run(
-      `INSERT INTO movements (tx_hash, position, idx, asset, kind, delta, counterparty, block_number, block_hash, status, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      m.txHash, position, m.index, m.asset, m.kind, m.delta.toString(), m.counterparty, m.blockNumber, m.blockHash, status, Date.now(),
+      `INSERT INTO movements (tx_hash, position, idx, asset, kind, delta, counterparty, block_number, block_hash, status, hold_reason, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      m.txHash, position, m.index, m.asset, m.kind, m.delta.toString(), m.counterparty, m.blockNumber, m.blockHash, status, holdReason, Date.now(),
     )
     if (status === 'final') this.#addBalance(m.index, m.asset, m.delta)
   }
@@ -230,7 +261,7 @@ export class LedgerStore extends Database {
       for (const m of rows) {
         if (m.status === 'final') this.#addBalance(m.index, m.asset, -m.delta)
       }
-      this.run(`UPDATE movements SET status = 'orphaned' WHERE block_number > ?`, ancestor)
+      this.run(`UPDATE movements SET status = 'orphaned', hold_reason = NULL WHERE block_number > ?`, ancestor)
       this.run('DELETE FROM blocks WHERE number > ?', ancestor)
       this.run('UPDATE accounts SET next_at = 0')
       this.run(`UPDATE operations SET status = 'reorged' WHERE status IN ('settled', 'failed') AND block_number > ?`, ancestor)
@@ -243,14 +274,28 @@ export class LedgerStore extends Database {
     return this.all(`SELECT DISTINCT idx, asset FROM movements WHERE status = 'held'`).map((r) => ({ index: Number(r.idx), asset: r.asset as Asset }))
   }
 
-  release(index: number, asset: Asset): void {
+  release(index: number, asset: Asset, reason?: HoldReason): void {
     this.transaction(() => {
-      const rows = this.all(`SELECT delta FROM movements WHERE status = 'held' AND idx = ? AND asset = ?`, index, asset)
+      const rows = reason === undefined
+        ? this.all(`SELECT delta FROM movements WHERE status = 'held' AND idx = ? AND asset = ?`, index, asset)
+        : this.all(`SELECT delta FROM movements WHERE status = 'held' AND hold_reason = ? AND idx = ? AND asset = ?`, reason, index, asset)
       if (rows.length === 0) return
       const total = rows.reduce((sum, r) => sum + BigInt(r.delta!), 0n)
-      this.run(`UPDATE movements SET status = 'final' WHERE status = 'held' AND idx = ? AND asset = ?`, index, asset)
+      if (reason === undefined) {
+        this.run(`UPDATE movements SET status = 'final', hold_reason = NULL WHERE status = 'held' AND idx = ? AND asset = ?`, index, asset)
+      } else {
+        this.run(`UPDATE movements SET status = 'final', hold_reason = NULL WHERE status = 'held' AND hold_reason = ? AND idx = ? AND asset = ?`, reason, index, asset)
+      }
       this.#addBalance(index, asset, total)
     })
+  }
+
+  /** balanceOf 恢复后仍无法覆盖因查询失败而挂起的金额时，转为已确认缺口，避免污染后续核验。 */
+  markHeldDeficit(index: number, asset: Asset): void {
+    this.run(
+      `UPDATE movements SET hold_reason = 'deficit' WHERE status = 'held' AND hold_reason = 'unavailable' AND idx = ? AND asset = ?`,
+      index, asset,
+    )
   }
 
   movements(index?: number): StoredMovement[] {
@@ -407,5 +452,6 @@ function toMovement(r: Row): StoredMovement {
     blockNumber: Number(r.block_number),
     blockHash: r.block_hash as Hash,
     status: r.status as StoredMovement['status'],
+    holdReason: (r.hold_reason as HoldReason | null) ?? null,
   }
 }

@@ -4,7 +4,7 @@ import { test, type TestContext } from 'node:test'
 import { encodeAbiParameters, encodeEventTopics, encodeFunctionData, keccak256, pad, parseEther, parseGwei, parseUnits, toHex, type Hex } from 'viem'
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
 import { nativeTransfers } from '../src/online/scanner.ts'
-import { CONFIRMATIONS, disperserAbi, drain, setup, tokenAbi } from './harness.ts'
+import { CONFIRMATIONS, disperserAbi, drain, Mode, setup, tokenAbi } from './harness.ts'
 
 const USD = (v: string) => parseUnits(v, 6)
 
@@ -197,6 +197,94 @@ test('先 fakeTransfer 后真实 mint：虚假事件保持 held 不污染余额�
       assert.equal(env.store.heldBalance(alice.index, env.plain), 100n)
     })
   }
+})
+
+test('同区块夹带 fakeTransfer 与真实 mint：reconcile 不得将真实充值误转为 unattributed 并归集走', async (t) => {
+  const env = await setup(t)
+  const alice = env.user('alice')
+  await env.send(env.relayer, parseEther('1'))
+  const service = await env.online({ reconcileIntervalMs: 1 })
+
+  await env.chain.setAutomine(false)
+  const fakeHash = await env.chain.writeContract({ address: env.plain, abi: tokenAbi, functionName: 'fakeTransfer', args: [alice.address, 10n] })
+  const mintHash = await env.chain.writeContract({ address: env.plain, abi: tokenAbi, functionName: 'mint', args: [alice.address, parseEther('50')] })
+  await env.mine(1)
+  await env.chain.setAutomine(true)
+  const [fakeReceipt, mintReceipt] = await Promise.all([
+    env.chain.getTransactionReceipt({ hash: fakeHash }),
+    env.chain.getTransactionReceipt({ hash: mintHash }),
+  ])
+  assert.equal(fakeReceipt.blockNumber, mintReceipt.blockNumber, '前提：fakeTransfer 与真实 mint 在同一区块')
+
+  await env.mine(CONFIRMATIONS)
+  for (let i = 0; i < 4; i++) {
+    await service.tick()
+    await env.mine(1)
+  }
+
+  assert.equal(env.store.movements().filter((m) => m.kind === 'unattributed').length, 0, '存在 held 时不得产生 unattributed')
+  assert.equal(await env.tokenBalance(env.plain, env.cold.address), 0n, '不得把挂起隔离中的真实充值当作来源不明资金归集走')
+  assert.equal(await env.tokenBalance(env.plain, alice.address), parseEther('50'))
+  assert.deepEqual(
+    env.store.deposits().map((d) => [d.delta, d.status, d.holdReason]),
+    [
+      [10n, 'held', 'deficit'],
+      [parseEther('50'), 'held', 'deficit'],
+    ],
+  )
+
+  // 安全边界：随后若发生 BalanceReverts 并在期间混入假 fakeTransfer(20)，恢复后不得借用先前同区块遗留的 50 盈余错误放行
+  await env.call(env.plain, 'setMode', [Mode.BalanceReverts])
+  await env.call(env.plain, 'fakeTransfer', [alice.address, 20n])
+  await env.mine(CONFIRMATIONS)
+  await service.tick()
+  assert.equal(env.store.deposits().at(-1)!.holdReason, 'unavailable')
+  await env.call(env.plain, 'setMode', [Mode.Normal])
+  await env.mine(CONFIRMATIONS)
+  await service.tick()
+  assert.equal(env.store.deposits().at(-1)!.status, 'held')
+  assert.equal(env.store.deposits().at(-1)!.holdReason, 'deficit')
+  assert.equal(env.store.movements().filter((m) => m.kind === 'unattributed').length, 0)
+  assert.equal(await env.tokenBalance(env.plain, env.cold.address), 0n)
+})
+
+test('先 fakeTransfer 后短暂 BalanceReverts 期间真实 mint：恢复后自动放行真实充值并归集，不误转 unattributed', async (t) => {
+  const env = await setup(t)
+  const alice = env.user('alice')
+  await env.send(env.relayer, parseEther('1'))
+  const service = await env.online({ reconcileIntervalMs: 1 })
+
+  await env.call(env.plain, 'fakeTransfer', [alice.address, 10n])
+  await env.mine(CONFIRMATIONS)
+  await service.tick()
+  assert.deepEqual(env.store.deposits().map((d) => [d.delta, d.status, d.holdReason]), [[10n, 'held', 'deficit']])
+
+  await env.call(env.plain, 'setMode', [Mode.BalanceReverts])
+  await env.call(env.plain, 'mint', [alice.address, parseEther('50')])
+  await env.mine(CONFIRMATIONS)
+  await service.tick()
+  assert.deepEqual(
+    env.store.deposits().map((d) => [d.delta, d.status, d.holdReason]),
+    [
+      [10n, 'held', 'deficit'],
+      [parseEther('50'), 'held', 'unavailable'],
+    ],
+  )
+
+  await env.call(env.plain, 'setMode', [Mode.Normal])
+  await env.mine(CONFIRMATIONS)
+  await drain(service, env)
+
+  assert.equal(env.store.movements().filter((m) => m.kind === 'unattributed').length, 0, '不得误转为 unattributed')
+  assert.equal(await env.tokenBalance(env.plain, env.cold.address), parseEther('50'))
+  assert.deepEqual(
+    env.store.deposits().map((d) => [d.delta, d.status, d.holdReason, d.swept]),
+    [
+      [10n, 'held', 'deficit', 0n],
+      [parseEther('50'), 'final', null, parseEther('50')],
+    ],
+  )
+  assert.equal(env.store.balance(alice.index, env.plain), 0n)
 })
 
 test('A1 M-04：扫块范围之外的资金由对账发现，记为来源不明并告警，但仍会归集', async (t) => {

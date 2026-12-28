@@ -3,7 +3,7 @@ import { erc20Abi, isTransportError, mapLimit, type Client } from '../shared/cha
 import { alert, errorMessage, log } from '../shared/log.ts'
 import type { Asset, SignerStatus } from '../shared/protocol.ts'
 import type { Config } from './config.ts'
-import { accountKey, movementKey, type BlockRef, type LedgerStore, type Movement } from './store.ts'
+import { accountKey, movementKey, type BlockRef, type HoldReason, type LedgerStore, type Movement } from './store.ts'
 import { SourceDisagreement, type Sources } from './sources.ts'
 
 const BATCH_SIZE = 20
@@ -91,9 +91,9 @@ export class Scanner {
     }
   }
 
-  /** 找出“账面 > 实际余额”的账户或区块充值：对应的充值事件不可信，先挂起且不计入可用余额。 */
-  async #findDeficits(blocks: ScannedBlock[], movements: Movement[]): Promise<Set<string>> {
-    const held = new Set<string>()
+  /** 找出“账面 > 实际余额”或余额暂不可查的充值：区分 deficit 与 unavailable，先挂起且不计入可用余额。 */
+  async #findDeficits(blocks: ScannedBlock[], movements: Movement[]): Promise<Map<string, HoldReason>> {
+    const held = new Map<string, HoldReason>()
     if (movements.length === 0) return held
     const addresses = new Map(this.#store.addresses().map((a) => [a.index, a.address]))
     const touched = Map.groupBy(movements, (m) => accountKey(m.index, m.asset))
@@ -106,10 +106,10 @@ export class Scanner {
       const expected = base + list.reduce((sum, m) => sum + m.delta, 0n)
       const actual = await this.balanceAt(index, asset, address, lastBlock)
       if (actual !== null && actual >= expected) return
-      // 同一批跨多个区块时按块核对，避免单块的虚假事件连坐后续区块的真实充值
+      // 同一批跨多个区块时按块核对，避免单块的虚假事件或短暂 balanceOf 故障连坐其他区块的真实充值
       const byBlock = Map.groupBy(list, (m) => m.blockNumber)
       if (byBlock.size === 1) {
-        held.add(key)
+        held.set(key, actual === null ? 'unavailable' : 'deficit')
         alert(`deficit:${key}`, '账面高于链上余额，充值暂不入账', { index, asset, expected, actual })
         return
       }
@@ -125,8 +125,9 @@ export class Scanner {
           running += delta
           continue
         }
+        const reason: HoldReason = blockActual === null ? 'unavailable' : 'deficit'
         for (const m of blockList) {
-          if (m.kind === 'deposit') held.add(movementKey(m))
+          if (m.kind === 'deposit') held.set(movementKey(m), reason)
           else running += m.delta
         }
         alert(`deficit:${key}`, '账面高于链上余额，充值暂不入账', { index, asset, expected: running + delta, actual: blockActual })
@@ -135,22 +136,51 @@ export class Scanner {
     return held
   }
 
-  /** 重新核对被挂起的账户；链上余额覆盖已确认余额加待核实金额后才放行。 */
+  /**
+   * 重新核对被挂起的账户：
+   * - 链上余额覆盖全部 held 时全部放行；
+   * - 否则若存在仅因余额查询失败暂挂的 unavailable 充值，结合最近一次 deficit 区块处的基线盈余核验真实净增，
+   *   放行确实到账的 unavailable 充值，不被历史虚假事件阻断；无法覆盖的 unavailable 转为 deficit 隔离。
+   */
   async releaseHeld(): Promise<void> {
     const cursor = this.#store.cursor()
     const held = this.#store.heldAccounts()
     if (!cursor || held.length === 0) return
     const addresses = new Map(this.#store.addresses().map((a) => [a.index, a.address]))
     for (const { index, asset } of held) {
-      const actual = await this.balanceAt(index, asset, addresses.get(index)!, cursor.number)
-      const expected = this.#store.balance(index, asset) + this.#store.heldBalance(index, asset)
-      if (actual === null || actual < expected) continue
-      this.#store.release(index, asset)
-      log.info('核实通过，挂起的充值已入账', { index, asset })
+      const address = addresses.get(index)!
+      const actual = await this.balanceAt(index, asset, address, cursor.number)
+      if (actual === null) continue
+      const confirmed = this.#store.balance(index, asset)
+      const totalHeld = this.#store.heldBalance(index, asset)
+      if (actual >= confirmed + totalHeld) {
+        this.#store.release(index, asset)
+        log.info('核实通过，挂起的充值已入账', { index, asset })
+        continue
+      }
+      const unavailable = this.#store.heldBalance(index, asset, 'unavailable')
+      if (unavailable === 0n) continue
+      const deficitBlock = this.#store.latestDeficitBlock(index, asset)
+      let priorSurplus = 0n
+      if (deficitBlock !== null) {
+        const baseline = await this.balanceAt(index, asset, address, deficitBlock)
+        if (baseline === null) continue
+        const confirmedAtBaseline = this.#store.finalBalanceUpTo(index, asset, deficitBlock)
+        if (baseline > confirmedAtBaseline) priorSurplus = baseline - confirmedAtBaseline
+      }
+      if (actual >= confirmed + priorSurplus + unavailable) {
+        this.#store.release(index, asset, 'unavailable')
+        log.info('余额查询恢复，暂挂充值核实通过并入账', { index, asset })
+      } else {
+        this.#store.markHeldDeficit(index, asset)
+        alert(`deficit:${accountKey(index, asset)}`, '余额查询恢复后仍低于待核实金额，转为缺口隔离', {
+          index, asset, expected: confirmed + priorSurplus + unavailable, actual,
+        })
+      }
     }
   }
 
-  /** 全量对账：逐账户隔离错误。多出来的钱记为 unattributed 并告警，照常归集但不自动入账给用户。返回是否已执行。 */
+  /** 全量对账：逐账户隔离错误。账户存在未核实 held 充值时不把差额误记为 unattributed；无 held 时多出来的钱记为 unattributed 并告警。 */
   async reconcile(): Promise<boolean> {
     const cursor = this.#store.cursor()
     if (!cursor) return false
@@ -159,14 +189,21 @@ export class Scanner {
         const actual = await this.balanceAt(index, asset, address, cursor.number)
         if (actual === null) continue
         const expected = this.#store.balance(index, asset)
+        const held = this.#store.heldBalance(index, asset)
         if (actual < expected) {
           alert(`deficit:${accountKey(index, asset)}`, '账面高于链上余额，需要人工核查', { index, asset, expected, actual })
         } else if (actual > expected) {
+          if (held > 0n) {
+            alert(`held-reconcile:${accountKey(index, asset)}`, '账户存在未核实充值，暂不将差额记为来源不明', {
+              index, asset, expected, held, actual,
+            })
+            continue
+          }
           alert(`unattributed:${accountKey(index, asset)}`, '发现来源不明的资金，等待人工认领', { index, asset, amount: actual - expected })
           this.#store.commit([], [{
             txHash: cursor.hash, position: `reconcile:${asset}`, index, asset, kind: 'unattributed', delta: actual - expected,
             counterparty: zeroAddress, blockNumber: cursor.number, blockHash: cursor.hash,
-          }], new Set())
+          }], new Map())
         }
       }
     })

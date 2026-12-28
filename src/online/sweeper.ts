@@ -38,18 +38,25 @@ export class Sweeper {
     for (const op of this.#store.operations('open')) {
       await this.#isolated(op, () => this.#track(op, status))
     }
+    let recheckFailed = false
     for (const op of this.#store.operations('reorged')) {
-      await this.#isolated(op, () => this.#recheck(op, status))
+      if (!(await this.#isolated(op, () => this.#recheck(op, status)))) recheckFailed = true
+    }
+    if (recheckFailed) {
+      alert('recheck-failed', '重组操作核实未全部完成，暂停发起新归集以避免 nonce 冲突')
+      return
     }
     await this.#plan(status)
   }
 
-  /** 单个操作出错不影响其他操作。 */
-  async #isolated(op: Pick<Operation, 'id'>, fn: () => Promise<void>): Promise<void> {
+  /** 单个操作出错不影响其他操作；返回本操作是否执行成功。 */
+  async #isolated(op: Pick<Operation, 'id'>, fn: () => Promise<void>): Promise<boolean> {
     try {
       await fn()
+      return true
     } catch (err) {
       log.warn('操作处理失败，稍后重试', { id: op.id, error: errorMessage(err) })
+      return false
     }
   }
 

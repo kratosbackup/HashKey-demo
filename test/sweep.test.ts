@@ -1,8 +1,12 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { parseEther, parseGwei, parseUnits } from 'viem'
+import { parseEther, parseGwei, parseUnits, toHex, type Address, type Hex } from 'viem'
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
-import { OP_GAS_PRICE_ORACLE } from '../src/shared/chain.ts'
+import { connect, OP_GAS_PRICE_ORACLE } from '../src/shared/chain.ts'
+import { SignerEngine } from '../src/signer/engine.ts'
+import { Keystore } from '../src/signer/keystore.ts'
+import { loadPolicy } from '../src/signer/policy.ts'
+import { SignerStore } from '../src/signer/store.ts'
 import { artifact, CONFIRMATIONS, drain, Mode, setup, tokenAbi, transfersFrom } from './harness.ts'
 
 const USD = (v: string) => parseUnits(v, 6)
@@ -279,4 +283,65 @@ test('同区块夹入无关 fakeTransfer(cold, 1) 时，合法 ERC-20 归集仍�
   assert.equal(env.store.operations('settled').filter((o) => o.id === op.id).length, 1)
   assert.equal(env.store.operations('failed').length, 0)
   assert.equal(await env.tokenBalance(env.plain, env.cold.address), parseEther('50'))
+})
+
+test('原生币到账核验 #arrived 的 outflow 计入 OP Stack l1Fee', async (t) => {
+  const env = await setup(t)
+  const alice = env.user('alice')
+  await env.send(alice.address, parseEther('1'))
+  await env.send(env.cold.address, parseEther('1'))
+  await env.mine(CONFIRMATIONS)
+
+  await env.chain.setAutomine(false)
+  const service = await env.online()
+  await service.tick()
+  const [op] = env.store.operations('open')
+  assert.ok(op && op.method === 'native.transfer')
+  const sweepHash = env.store.attempts(op.id)[0]!.hash!
+
+  // 同区块内冷地址主动转出一笔原生币，并在回执上模拟 OP Stack l1Fee 扣款
+  const outRaw = await env.cold.signTransaction({
+    type: 'eip1559', chainId: 31337, nonce: 0, to: privateKeyToAccount(generatePrivateKey()).address,
+    value: parseEther('0.1'), gas: 21_000n, maxFeePerGas: parseGwei('30'), maxPriorityFeePerGas: parseGwei('1'),
+  })
+  const coldOutHash = await env.chain.sendRawTransaction({ serializedTransaction: outRaw })
+  await env.mine(1)
+  await env.chain.setAutomine(true)
+  const [sweepReceipt, coldOutReceipt] = await Promise.all([
+    env.chain.getTransactionReceipt({ hash: sweepHash }),
+    env.chain.getTransactionReceipt({ hash: coldOutHash }),
+  ])
+  assert.equal(sweepReceipt.blockNumber, coldOutReceipt.blockNumber, '前提：冷地址转出与归集在同一区块')
+  await env.mine(CONFIRMATIONS)
+
+  // 关闭独立签名机进程以直接用包装后的 RPC 客户端测试 #arrived 的 l1Fee 口径
+  await env.processes.signer.kill9()
+  const simulatedL1Fee = parseEther('0.01')
+  const baseClient = connect(env.rpcUrl)
+  const wrappedClient = new Proxy(baseClient, {
+    get(target, prop, receiver) {
+      if (prop === 'getTransactionReceipt') {
+        return async (args: { hash: Hex }) => {
+          const r = await target.getTransactionReceipt(args)
+          return args.hash.toLowerCase() === coldOutHash.toLowerCase() ? { ...r, l1Fee: toHex(simulatedL1Fee) } : r
+        }
+      }
+      if (prop === 'getBalance') {
+        return async (args: { address: Address; blockNumber?: bigint }) => {
+          const bal = await target.getBalance(args as never)
+          if (args.address.toLowerCase() === env.cold.address.toLowerCase() && args.blockNumber === sweepReceipt.blockNumber) {
+            return bal - simulatedL1Fee
+          }
+          return bal
+        }
+      }
+      return Reflect.get(target, prop, receiver)
+    },
+  })
+
+  const signerStore = new SignerStore(env.paths.signerDb)
+  t.after(() => signerStore.close())
+  const engine = new SignerEngine(wrappedClient, signerStore, loadPolicy(env.paths.policy), Keystore.load(env.paths.keys))
+  const settled = await engine.settle(op.id)
+  assert.equal(settled.status, 'settled', '计入冷地址转出交易的 l1Fee 后应正常核验为 settled')
 })

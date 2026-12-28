@@ -47,7 +47,7 @@
 | INV-1 收款方 | 签名机签出的每笔交易，最终收款方只能是签名时已授权的冷地址；补 gas 只能付给提案序号对应的充值地址；冷地址变更后在线侧禁止重播旧冷地址签名，若旧交易仍最终结算到旧地址则显式告警 | `property-policy`、`property-system`、`destination` |
 | INV-2 方法 | 签出的交易只有四种形态：原生币转账、`transfer`、`transferWithAuthorization`、补 gas。`approve`、`permit`、任意 calldata、白名单外代币必被拒绝 | `property-policy`、`property-system` |
 | INV-3 预算 | 单笔手续费、单次补给、单地址日累计、relayer 日总支出，任何时刻都不超过策略上限，包括已签名但未上链及加价替换各 attempt 的单调最大最坏支出；重启不清零 | `property-policy`、`policy` |
-| INV-4 守恒 | 在账本游标处，每个账户的已确认账面（不含 `held`）等于链上真实余额；全部有效充值加补给 = 地址余额 + 冷地址实收 + 手续费；单笔虚假 `Transfer` 事件隔离为 `held` 且不阻断同地址后续真实充值 | `property-ledger`、`property-system`、`deposits` |
+| INV-4 守恒 | 在账本游标处，每个账户的已确认账面（不含 `held`）等于链上真实余额；全部有效充值加补给 = 地址余额 + 冷地址实收 + 手续费；存在 `held` 充值时对账不得将差额误转为 `unattributed` 归集，短暂停查恢复后仅放行经基线净增核实的 `unavailable` 充值 | `property-ledger`、`property-system`、`deposits` |
 | INV-5 不重不漏 | 任意崩溃与重组后，主链上每笔充值恰好入账一次，已消失的充值不计；每笔资金恰好归集一次；同区块无关虚假 `Transfer` 日志不导致合法归集误判失败 | `property-ledger`、`property-system`、`sweep` |
 | INV-6 签名互斥 | 同一 `(id, attempt)` 永远得到同一份签名；同一操作的所有替换交易共用一个账户 nonce（EIP-3009 还共用授权 nonce），最多一笔生效；深重组回到未决但暂被同地址 `open` 操作阻挡的 `reorged` 操作继续占用 nonce，避免 relayer nonce 冲突 | `property-policy`、`property-system`、`reorg` |
 | INV-7 冷地址 | 冷地址只在至少两名不同保管人签名、新地址证明持钥、nonce 恰好加一时改变；其他任何输入都不改变它 | `property-destination` |

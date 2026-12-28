@@ -4,6 +4,10 @@ import { test, type TestContext } from 'node:test'
 import { encodeFunctionData, parseEther, parseGwei, parseTransaction, parseUnits, type Address, type Hex } from 'viem'
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
 import type { OnlineService } from '../src/online/service.ts'
+import { Scanner } from '../src/online/scanner.ts'
+import { Sources } from '../src/online/sources.ts'
+import { Sweeper } from '../src/online/sweeper.ts'
+import { SignerUnavailable, type SignerClient } from '../src/shared/protocol.ts'
 import { randomUUID } from 'node:crypto'
 import { signed } from './signatures.ts'
 import { drain, setup, tokenAbi, transfersFrom, type Env } from './harness.ts'
@@ -430,4 +434,63 @@ test('重组后同一位置记录若 counterparty 变化，不恢复旧记录而
     ],
   )
   assert.equal(env.store.balance(alice.index, env.plain), 100n)
+})
+
+test('Sweeper.run 中 #recheck 暂时失败时跳过本轮 #plan，避免分配冲突的 relayer nonce', async (t) => {
+  const env = await setup(t, finality(1))
+  const alice = env.user('alice')
+  const bob = env.user('bob')
+  await env.send(env.relayer, parseEther('10'))
+  await env.call(env.usd, 'mint', [alice.address, USD('10')])
+  await env.mine(5)
+  const fork = await env.chain.getBlockNumber()
+
+  const service = await env.online()
+  await drain(service, env)
+  const [op1] = env.store.operations('settled')
+  assert.ok(op1 && op1.method === 'erc3009.transferWithAuthorization')
+  const op1Nonce = signed(env)[0]!.nonce
+
+  // 深重组回滚 op1，随后给另一地址 bob 充值并让新分叉长过原游标
+  const depth = Number((await env.chain.getBlockNumber()) - fork)
+  await env.chain.request({ method: 'anvil_rollback', params: [depth] } as never)
+  await env.call(env.usd, 'mint', [bob.address, USD('10')])
+  await env.mine(depth + 2)
+
+  const sources = new Sources([env.rpcUrl])
+  const status = await env.signer.status()
+  const scanner = new Scanner(sources, env.store, env.config, status)
+  await scanner.scan(await sources.finalHeight(status.finality))
+  await scanner.scan(await sources.finalHeight(status.finality))
+  assert.equal(env.store.operations('reorged').length, 1, '前提：op1 已在账本标记为 reorged')
+  assert.equal(env.store.balance(bob.index, env.usd), USD('10'), '前提：bob 新充值已入账可归集')
+
+  // 模拟本轮 #recheck(op1) 遇到签名机临时通信异常
+  let failOnce = true
+  const flakySigner = {
+    status: () => env.signer.status(),
+    propose: (p: Parameters<SignerClient['propose']>[0]) => env.signer.propose(p),
+    authorizeDestination: (a: Parameters<SignerClient['authorizeDestination']>[0]) => env.signer.authorizeDestination(a),
+    settle: async (id: string) => {
+      if (failOnce && id === op1.id) {
+        failOnce = false
+        throw new SignerUnavailable('simulated transient socket error')
+      }
+      return env.signer.settle(id)
+    },
+  } as unknown as SignerClient
+  const sweeper = new Sweeper(sources, env.store, env.config, flakySigner)
+
+  await sweeper.run()
+  assert.equal(env.store.operations('open').length, 0, '#recheck 失败时必须跳过本轮 #plan，不得为 bob 发起新提案')
+  assert.ok(signed(env).every((s) => s.index === alice.index), '签名机不应在同步前把回滚的 relayer nonce 分配给 bob')
+
+  // 下一轮通信恢复：先同步重开 op1（占住 nonce 0），再为 bob 分配不冲突的新 nonce
+  await sweeper.run()
+  const bobSigned = signed(env).find((s) => s.index === bob.index)
+  assert.ok(bobSigned, '恢复后应正常为 bob 发起归集')
+  assert.notEqual(bobSigned.nonce, op1Nonce, 'bob 的 relayer nonce 不得与 op1 冲突')
+
+  await drain(service, env)
+  assert.equal(await env.tokenBalance(env.usd, env.cold.address), USD('20'))
 })

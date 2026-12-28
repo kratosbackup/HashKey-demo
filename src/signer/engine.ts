@@ -528,7 +528,8 @@ export class SignerEngine {
         }
         if (sameAddress(tx.from, target)) {
           const r = (await this.#receipt(tx.hash))!
-          outflow += r.gasUsed * r.effectiveGasPrice + (r.status === 'success' ? tx.value : 0n)
+          const l1Fee = BigInt((r as { l1Fee?: Hex }).l1Fee ?? 0)
+          outflow += r.gasUsed * r.effectiveGasPrice + l1Fee + (r.status === 'success' ? tx.value : 0n)
         }
       }
       return now - was + outflow >= expected
