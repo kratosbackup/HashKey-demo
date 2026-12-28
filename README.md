@@ -94,3 +94,4 @@ make redteam ATTACKER_PROMPT_FILE=prompt.txt
 - [AUDIT.md](AUDIT.md)：第一版代码的安全审计报告（A1）
 - [docs/DESIGN.md](docs/DESIGN.md)：信任边界、免 gas 方案论证、崩溃安全、需求与测试对照、A1 缺陷根治对照、已知局限
 - [docs/DEPENDENCIES.md](docs/DEPENDENCIES.md)：密码学依赖的选型理由
+- [AI_LOG.md](AI_LOG.md) 与 [ai-log/](ai-log/)：一页 AI 协作总结与全部 5 条会话的完整未删改对话／工具调用轨迹（含 [MANIFEST.json](ai-log/MANIFEST.json) SHA-256 清单）
