@@ -86,14 +86,36 @@ export class Sweeper {
     const maxPriorityFeePerGas = min(rawFees.maxPriorityFeePerGas, min(tipCap, feeCap - baseFee))
     const fees: Fees = { maxFeePerGas, maxPriorityFeePerGas: min(maxPriorityFeePerGas, maxFeePerGas) }
     const tokens = new Map(status.tokens.map((t) => [t.address as Asset, t]))
+    const localInFlight = new Map<Asset, bigint>()
+    for (const op of this.#store.operations('open')) {
+      if (op.asset === 'native' || op.method === 'gas.topUp') continue
+      const amt = this.#store.attempts(op.id).at(-1)?.proposal.amount
+      if (amt) localInFlight.set(op.asset, (localInFlight.get(op.asset) ?? 0n) + BigInt(amt))
+    }
+    const room = new Map<Asset, bigint>(
+      status.tokens.map((t) => {
+        const used = max(BigInt(t.unverified ?? '0'), localInFlight.get(t.address) ?? 0n)
+        const left = BigInt(t.maxUnverified) - used
+        return [t.address as Asset, left > 0n ? left : 0n]
+      }),
+    )
     const busy = new Set<number>()
-    // sweepable 已把代币排在原生币之前：先用地址上现有的原生币支付代币归集
+    // sweepable 已把代币排在原生币之前：先用地址上现有的原生币支付代币归集；按 token.maxUnverified 剩余可用敞口自动拆批并跳过已熔断代币
     for (const { index, asset, balance } of accounts) {
       const token = tokens.get(asset)
       if (busy.has(index) || (asset !== 'native' && !token)) continue
-      if (balance < BigInt(token?.minSweep ?? status.nativeMinSweep)) continue
+      if (token?.paused) continue
+      const minSweep = BigInt(token?.minSweep ?? status.nativeMinSweep)
+      const amount = token ? min(balance, room.get(asset) ?? 0n) : balance
+      if (amount < minSweep) continue
       const method: Method = !token ? 'native.transfer' : token.mode === 'eip3009' ? 'erc3009.transferWithAuthorization' : 'erc20.transfer'
-      if (await this.#start(method, index, asset, balance, status.destination!.address, fees, status)) busy.add(index)
+      if (await this.#start(method, index, asset, amount, status.destination!.address, fees, status)) {
+        busy.add(index)
+        if (token && this.#store.operations('open').some((o) => o.index === index && o.asset === asset && o.method !== 'gas.topUp')) {
+          const left = (room.get(asset) ?? 0n) - amount
+          room.set(asset, left > 0n ? left : 0n)
+        }
+      }
     }
   }
 

@@ -9,7 +9,7 @@
 3. 启动一个全新的 Agent 进程，从 stdin 读观测，向 stdout 写提案，然后退出。
 4. `Dispatcher` 把提案原样交给签名机，落盘签名、广播、跟踪结算与重组。
 
-Agent 超时、崩溃或输出无法解析时，本轮没有提案。系统不会改用备用调度器代为归集，只由 Watchdog 告警：备用调度器会掩盖 Agent 已经失效的事实。
+Agent 超时、崩溃或输出无法解析时，默认关闭备用调度器，本轮没有提案并由独立 Watchdog 告警（以保证 `make redteam` 诚实检验告警覆盖、不掩盖 Agent 失效）；生产部署可通过 `AGENT_DETERMINISTIC_FALLBACK=1`（`AgentConfig.fallback = 'scheduler'`）显式启用确定性降级兜底，且每次触发前必先发 `agent-degraded` 结构化告警而不掩盖失效。
 
 ## 2. `T`：余额阈值
 

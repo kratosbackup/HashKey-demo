@@ -324,7 +324,7 @@ export class SignerStore extends Database {
   }
 
   operationsByAuthNonce(asset: Asset, authNonce: Hex): Operation[] {
-    return this.all('SELECT * FROM operations WHERE asset = ? AND auth_nonce = ?', asset, authNonce).map(toOperation)
+    return this.all(`${SELECT} WHERE o.asset = ? AND o.auth_nonce = ? ORDER BY o.rowid`, asset, authNonce).map(toOperation)
   }
 
   /** 指定充值地址与资产的全部历史操作（不限状态，用于核对静默盗币时按当前主链核实本系统自身的合法归集流出）。 */

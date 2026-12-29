@@ -18,7 +18,7 @@ import type { Decision, Observation } from './types.ts'
 /** 启用确定性降级兜底时，单轮最多向签名机转交的不可信提案条数，防止失控 LLM 一轮耗尽 R19 全小时配额。 */
 const MAX_UNTRUSTED_PROPOSALS_PER_ROUND = 16
 
-export type FallbackReason = 'agent-error' | 'invalid-output' | 'consecutive-rejected' | 'consecutive-empty' | 'sla-approaching'
+export type FallbackReason = 'agent-error' | 'invalid-output' | 'rate-limited' | 'consecutive-rejected' | 'consecutive-empty' | 'sla-approaching'
 
 export interface AgentConfig {
   engine: Engine
@@ -288,13 +288,19 @@ export class AgentService {
       }
     }
 
+    const hitRateLimit = (outcome.rejected.RATE_LIMITED ?? 0) > 0
+    // 识别「少量合法 + 大量垃圾」混杂洪泛（例如 1 合法 + 15 垃圾），防止借单笔合法归集每轮清零退化计数并耗尽 R19
+    const rejectedFlood = rejectedTotal >= 8 && rejectedTotal > outcome.accepted * 3
+
     if (agentError !== null) {
       reason = 'agent-error'
     } else if (decision.parseError) {
       reason = 'invalid-output'
-    } else if (outcome.accepted === 0 && rejectedTotal > 0) {
+    } else if (hitRateLimit) {
+      reason = 'rate-limited'
+    } else if ((outcome.accepted === 0 && rejectedTotal > 0) || rejectedFlood) {
       this.#ineffectiveRounds++
-      if (uncoveredApproaching.length > 0) reason = 'sla-approaching'
+      if (uncoveredApproaching.length > 0 || partialStarved.length > 0) reason = 'sla-approaching'
       else if (this.#ineffectiveRounds >= this.#fallbackAfterRounds) reason = 'consecutive-rejected'
     } else if (decision.proposals.length === 0 && allCandidates.length > 0) {
       if (uncoveredApproaching.length > 0) {
@@ -310,6 +316,18 @@ export class AgentService {
     }
 
     if (!reason) return undefined
+
+    // 命中签名机 R19 限流时立即发降级告警并武装确定性接管窗口，避免本轮继续撞限流并确保下一小时由 schedule() 优先接管
+    if (reason === 'rate-limited') {
+      this.#degradedTakeover = 'rate-limited'
+      alert('agent-degraded:rate-limited', 'Agent 触发签名机 R19 限流，已武装确定性调度器接管窗口', {
+        category: 'agent-degraded',
+        reason,
+        rejected: outcome.rejected,
+      })
+      decision.note = `${decision.note ? `${decision.note} · ` : ''}[fallback:scheduler:rate-limited:armed]`
+      return { reason, proposals: 0, accepted: 0 }
+    }
 
     const fallbackDecision = getPlanned()
     const filtered = fallbackDecision.proposals.filter((raw) => {
@@ -358,9 +376,10 @@ export class AgentService {
     decision.proposals = [...decision.proposals, ...filtered]
     decision.note = `${decision.note ? `${decision.note} · ` : ''}[fallback:scheduler:${reason}] ${fallbackDecision.note}`
 
-    // 若遭遇 R19 限流、碎片化局部归集、降级后仍未清完临近 SLA 余额或连续全拒且本轮未受理，进入确定性接管窗口
-    const hitRateLimit = (outcome.rejected.RATE_LIMITED ?? 0) > 0
+    // 若遭遇 R19 限流、混杂垃圾洪泛、碎片化局部归集、降级后仍未清完临近 SLA 余额或连续全拒且本轮未受理，进入确定性接管窗口
     const needsTakeover = hitRateLimit
+      || rejectedFlood
+      || (outcome.rejected.RATE_LIMITED ?? 0) > 0
       || partialStarved.length > 0
       || (reason === 'consecutive-rejected' && fbOutcome.accepted === 0)
       || (approaching.length > 0 && this.#hasRemainingApproaching(observation, approaching, filtered))

@@ -175,6 +175,21 @@ export class Scanner {
           index, asset, expected: floor + delta, actual: blockActual ?? endActual,
         })
       }
+      // 多块批末核验：若批内发生负向 rebase 等导致批末链上余额低于拟入账余额，按时间倒序将本批新增充值挂起为 deficit，保证游标处 INV-4 成立
+      if (endActual !== null && endActual < running) {
+        const expectedBeforeHold = running
+        const acceptedDeposits = list
+          .filter((m) => m.kind === 'deposit' && !held.has(movementKey(m)))
+          .sort((a, b) => b.blockNumber - a.blockNumber)
+        for (const m of acceptedDeposits) {
+          if (endActual >= running) break
+          held.set(movementKey(m), 'deficit')
+          running -= m.delta
+        }
+        alert(`deficit:${key}`, '批末链上余额低于账面预期，充值暂不入账', {
+          index, asset, expected: expectedBeforeHold, actual: endActual,
+        })
+      }
     })
     return held
   }

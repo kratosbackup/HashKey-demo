@@ -76,6 +76,8 @@ export interface SignerStatus {
     minSweep: string
     /** 单代币「已签名、尚未核实到账」的总量上限；大额余额需要分批。 */
     maxUnverified: string
+    /** 当前已占用且尚未核实到账的在途总量（含 open / reorged / suspended）。 */
+    unverified?: string
     /** 已被熔断，只能由运维在签名机主机上恢复。 */
     paused: boolean
   }[]

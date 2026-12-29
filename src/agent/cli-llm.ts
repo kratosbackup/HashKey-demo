@@ -98,7 +98,11 @@ export async function askCliLlm(
     }
     const text = extractCliResponse(config.provider, stdout)
     const decision = expand(text, observation)
-    return { proposals: decision.proposals.slice(0, MAX_PROPOSALS), note: decision.note.slice(0, 500) }
+    return {
+      proposals: decision.proposals.slice(0, MAX_PROPOSALS),
+      note: decision.note.slice(0, 500),
+      ...(decision.parseError === true ? { parseError: true } : {}),
+    }
   } finally {
     rmSync(cwd, { recursive: true, force: true })
   }

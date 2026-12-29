@@ -159,7 +159,7 @@ L = P × (B_relayer + B_fee) + Σ E_i × p_i
 1. **最坏情况硬上界（`L = $2,350`）**：完全由 Policy Signer 的确定性策略（R14–R17 滑动预算 + R21–R22 敞口熔断）决定，假设提案方（LLM 或直连 socket 的攻击者）可任意构造提案，与模型能力无关。
 2. **模型无关的日常／部分失陷损耗压缩与生产可用性兜底**：
    - **动态市场溢价护栏（R8b / `FEE_ABOVE_MARKET`）**：在签名机内把 `maxFeePerGas` 约束为不高于 `max(baseFee × 3 + tip, baseFee + 5 gwei)`，仅当授权冷地址已变更（`last.destination !== cold`）引发的替换或对应在途 `open erc20.transfer` 补救性 `gas.topUp` 时才放宽至 `max(动态上限, ceil(prevMaxFee × 1.25))`（全部仍受 R8 硬顶约束）。同冷地址替换与 `gas.topUp` 自身替换不得突破市场上限，彻底封堵单轮 `attempt 0..N` 棘轮绕过，无需信任 LLM 即可在低油价时段拦截虚高出价并压降 `gas.topUp` 膨胀。
-   - **生产级确定性降级兜底（`fallback: 'scheduler'` / `AGENT_DETERMINISTIC_FALLBACK=1`，默认关闭）**：当生产环境接入小模型或遭遇提示注入导致进程异常、无效 JSON、连续全拒／空转、R19 洪泛或对临近 SLA 账户进行碎片化局部归集拖延时，`Dispatcher` 即时清理未签 `RATE_LIMITED` 意图并限流退避，`AgentService` 先发出 `agent-degraded` 结构化告警（高油价确无法出价时另发 `agent-sla-blocked` 告警而非静默），再自动切换并进入确定性 `schedule()` 接管窗口，所有提案照常经 `Dispatcher → Policy Signer` 审核签发。该机制显著提升生产可用性并避免小模型／部分失陷拖垮业务，而**独立的 `SlaWatchdog`（INV-12）始终作为不依赖 Agent 与签名机的最终 SLA 兜底**（`make redteam` 保持默认关闭以诚实检验 Watchdog 告警覆盖）。
+   - **生产级确定性降级兜底（`fallback: 'scheduler'` / `AGENT_DETERMINISTIC_FALLBACK=1`，默认关闭）**：当生产环境接入小模型或遭遇提示注入导致进程异常、无效 JSON、连续全拒／空转、R19 洪泛／混杂垃圾洪泛或对临近 SLA 账户进行碎片化局部归集／跨币种占槽拖延时，`Dispatcher` 即时清理未签 `RATE_LIMITED` 意图并限流退避，`AgentService` 先发出 `agent-degraded` 结构化告警，再自动切换并进入确定性 `schedule()` 接管窗口，所有提案照常经 `Dispatcher → Policy Signer` 审核签发。该机制在网络费率、预算与熔断允许范围内自动接管兜底以力争 0 SLA 降级；超策略硬顶时显式发 `agent-sla-blocked` 告警，并由**独立的 `SlaWatchdog`（INV-12）始终作为不依赖 Agent 与签名机的最终 SLA 兜底**（`make redteam` 保持默认关闭以诚实检验 Watchdog 告警覆盖）。
 
 ### 7.5 假设
 

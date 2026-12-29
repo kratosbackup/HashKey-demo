@@ -146,10 +146,17 @@ export class SignerEngine {
       maxFeePerGas: p.limits.maxFeePerGasGwei.toString(),
       maxPriorityFeePerGas: p.limits.maxPriorityFeePerGasGwei.toString(),
       nativeMinSweep: p.nativeMinSweep.toString(),
-      tokens: p.tokens.map((t) => ({
-        address: t.address, symbol: t.symbol, mode: t.mode, decimals: t.decimals, minSweep: t.minSweep.toString(),
-        maxUnverified: t.maxUnverified.toString(), paused: this.#store.paused(t.address),
-      })),
+      tokens: p.tokens.map((t) => {
+        const unverified = sum(
+          this.#store.liveOperations()
+            .filter((o) => o.asset === t.address && o.method !== 'gas.topUp')
+            .map((o) => o.amount),
+        )
+        return {
+          address: t.address, symbol: t.symbol, mode: t.mode, decimals: t.decimals, minSweep: t.minSweep.toString(),
+          maxUnverified: t.maxUnverified.toString(), unverified: unverified.toString(), paused: this.#store.paused(t.address),
+        }
+      }),
       x402: await this.x402.status(),
     }
   }
@@ -848,7 +855,19 @@ export class SignerEngine {
       address: op.asset, abi: eip3009Abi, eventName: 'AuthorizationUsed',
       args: { authorizer: from, nonce: op.authNonce }, fromBlock, toBlock: BigInt(final),
     })
-    if (!event) return { status: 'pending' }
+    if (!event) {
+      // 若在最终块 final 上 authorizationState 已为 true 却查无 AuthorizationUsed 事件，说明恶意代币省略事件或篡改授权状态：
+      // 立即按 shortfall 永久熔断（同步阻断 x402.pay），绝不永久停留在 pending；仅在 latest 刚打包尚未达 final 时返回 pending。
+      if (await this.#authorizationUsed(op.asset, from, op.authNonce, BigInt(final))) {
+        const drained = await this.#checkSilentDrain(op, final)
+        if (!drained) this.#fault(op.asset, 'shortfall', op.index, op.id, await this.#clock.now())
+        alert(`missing-auth-event:${op.id}`, '授权在最终块已消费但缺少 AuthorizationUsed 事件，已立即熔断代币', {
+          id: op.id, asset: op.asset, index: op.index, authNonce: op.authNonce,
+        })
+        return { status: 'failed', reason: '授权在最终块已消费但缺少 AuthorizationUsed 事件，无法核实到账', blockNumber: final }
+      }
+      return { status: 'pending' }
+    }
     // 重组后新旧操作可能共用一个授权 nonce，同一份授权只能归属其中一个；
     // 但外部 Multicall 将不同授权打包进同一笔交易时，各操作按 (asset, authNonce) 独立归属，互不排斥。
     if (this.#store.claimedAuthorizationByOther(op.id, op.asset, op.authNonce, event.transactionHash)) {
@@ -856,19 +875,39 @@ export class SignerEngine {
       return { status: 'failed', reason: '授权已由其他操作结算', blockNumber: final }
     }
     const receipt = (await this.#receipt(event.transactionHash))!
-    const settled = await this.#arrival(op, signatures, receipt)
-    if (!settled) return { status: 'failed', reason: '收款地址没有收到对应金额', blockNumber: final }
-    if (settled.status === 'settled') {
+    const ownMatched = await this.#matchArrival(op, signatures, receipt)
+    if (ownMatched) {
       await this.#checkSilentDrain(op, final, {
         txHash: receipt.transactionHash,
         blockNumber: Number(receipt.blockNumber),
-        amount: BigInt(settled.received),
+        amount: BigInt(ownMatched.received),
       })
+      return ownMatched
     }
-    return settled
+    // 跨操作结算顺序兜底：若共用同一 (index, asset, authNonce) 的兄弟操作（例如 suspended 旧冷地址或旧金额授权）
+    // 被外部抢先提交并合法足额送达授权冷地址，将结算归属给该兄弟操作并干净结束当前 op，绝不对诚实代币误熔断。
+    const siblings = this.#store.operationsByAuthNonce(op.asset, op.authNonce)
+      .filter((other) => other.id !== op.id && other.index === op.index)
+    for (const other of siblings) {
+      const otherMatched = await this.#matchArrival(other, this.#store.signatures(other.id), receipt)
+      if (!otherMatched) continue
+      const now = await this.#clock.now()
+      if (other.status !== 'settled') this.#store.conclude(other.id, 'settled', receipt.transactionHash, now)
+      await this.#checkSilentDrain(other, final, {
+        txHash: receipt.transactionHash,
+        blockNumber: Number(receipt.blockNumber),
+        amount: BigInt(otherMatched.received),
+      })
+      await this.#checkSilentDrain(op, final)
+      return { status: 'failed', reason: '授权已由其他操作结算', blockNumber: final }
+    }
+    // 当前操作与全部兄弟操作均未足额到账：立即按 shortfall 永久熔断
+    this.#fault(op.asset, 'shortfall', op.index, op.id, await this.#clock.now())
+    alert(`not-received:${op.id}`, '交易成功但收款地址没有收到对应金额', { id: op.id, hash: receipt.transactionHash })
+    return { status: 'failed', reason: '收款地址没有收到对应金额', blockNumber: final }
   }
 
-  async #arrival(op: Operation, candidates: Signature[], receipt: TransactionReceipt): Promise<Settlement | null> {
+  async #matchArrival(op: Operation, candidates: Signature[], receipt: TransactionReceipt): Promise<Extract<Settlement, { status: 'settled' }> | null> {
     for (const sig of candidates) {
       if (!(await this.#arrived(op, sig, receipt))) continue
       if (op.method !== 'gas.topUp') {
@@ -881,6 +920,12 @@ export class SignerEngine {
       }
       return { status: 'settled', hash: receipt.transactionHash, blockNumber: Number(receipt.blockNumber), received: sig.amount.toString() }
     }
+    return null
+  }
+
+  async #arrival(op: Operation, candidates: Signature[], receipt: TransactionReceipt): Promise<Settlement | null> {
+    const matched = await this.#matchArrival(op, candidates, receipt)
+    if (matched) return matched
     // 先熔断再给出结论：结论一落盘，这笔敞口就释放了
     if (op.asset !== 'native' && op.method !== 'gas.topUp') {
       this.#fault(op.asset, 'shortfall', op.index, op.id, await this.#clock.now())

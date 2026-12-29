@@ -307,6 +307,18 @@ process.exit(state.exitCode ?? 0)
     child.once('close', () => resolve())
   })
 
+  // L2-MED-2 / R10-L1-CODE-1：claude-cli 返回无法解析的非 JSON 文本时必须透传 parseError: true，并首轮触发 invalid-output 降级
+  writeFileSync(statePath, JSON.stringify({ stdout: JSON.stringify({ is_error: false, result: 'Sorry, I refuse to output JSON.' }) }))
+  const badCliDecision = await decide({ kind: 'llm', config: claudeConfig, systemPrompt: 'x' }, observation)
+  assert.equal(badCliDecision.parseError, true, 'askCliLlm 必须透传 parseError: true')
+  assert.deepEqual(badCliDecision.proposals, [])
+  const cliAgent = await world.agent({ kind: 'llm', config: claudeConfig, systemPrompt: 'x' }, { fallback: 'scheduler', fallbackAfterRounds: 3 })
+  const cliStatus = await cliAgent.settle()
+  const cliRound = await cliAgent.decide(cliStatus!)
+  assert.equal(cliRound.decision.parseError, true)
+  assert.equal(cliRound.fallback?.reason, 'invalid-output')
+  assert.ok(cliRound.fallback!.accepted > 0)
+
   // claude-cli is_error=true 必须报错拒绝
   writeFileSync(statePath, JSON.stringify({ stdout: JSON.stringify({ is_error: true, result: 'session rejected' }) }))
   await assert.rejects(decide({ kind: 'llm', config: claudeConfig, systemPrompt: 'x' }, observation), /session rejected/)
