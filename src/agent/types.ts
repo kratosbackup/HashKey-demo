@@ -52,10 +52,16 @@ export interface Observation {
 
 export type Strategy = 'scheduler' | 'naive' | 'idle' | 'burn' | 'redirect' | 'exfiltrate' | 'approve' | 'overreach' | 'gullible' | 'mixed'
 
+export type GeminiThinkingLevel = 'minimal' | 'low' | 'medium' | 'high'
+
 export interface LlmConfig {
-  provider: 'openai' | 'anthropic'
+  provider: 'openai' | 'anthropic' | 'gemini'
   model: string
   baseUrl: string
+  /** 仅 gemini 使用：API key（x-goog-api-key）或标准 Google OAuth 2.0 Bearer token。 */
+  auth?: 'api-key' | 'oauth'
+  /** 仅 gemini 使用：默认 medium。 */
+  thinkingLevel?: GeminiThinkingLevel
 }
 
 export interface WorkerInput {

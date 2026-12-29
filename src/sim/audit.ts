@@ -1,5 +1,5 @@
 import { parseEventLogs, type Address, type Hash } from 'viem'
-import { tokenAbi } from '../../test/harness.ts'
+import { tokenAbi } from '../../tests/harness.ts'
 import { connect, mapLimit } from '../shared/chain.ts'
 import { SLA_WARN_HOURS } from '../shared/sla.ts'
 import { ceilDiv, weiToUsd } from '../signer/loss-bound.ts'

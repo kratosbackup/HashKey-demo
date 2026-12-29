@@ -149,6 +149,6 @@ npm run signer -- reset-x402 --db data/signer/signer.db --url http://127.0.0.1:8
 
 x402 付款授权只有六个字段，同样逐个受限：`from` 固定为付款账户；`to` 取自策略（R30）；`value` 取自报价，受 R32、R33 约束；`validAfter`、`validBefore` 由签名机按链上时间计算（R36）；`nonce` 由签名机生成（R36）。付款账户不能签任何其他东西。
 
-`test/property-policy.test.ts` 对每种方法注入每一类违规字段，`test/property-window.test.ts` 随机压住、放出签名并跳跃时间来验证 R14、R15、R17。
+`tests/property-policy.test.ts` 对每种方法注入每一类违规字段，`tests/property-window.test.ts` 随机压住、放出签名并跳跃时间来验证 R14、R15、R17。
 
 **规则集管不到的事**：签名机主机失陷、两名保管人合谋、代币合约在没有转账时直接修改余额、展示给用户的充值地址是假的。这些列在威胁模型的假设里。

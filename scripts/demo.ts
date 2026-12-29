@@ -2,7 +2,7 @@
 import type { TestContext } from 'node:test'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { formatEther, formatUnits, parseEther, parseUnits } from 'viem'
-import { CONFIRMATIONS, setup } from '../test/harness.ts'
+import { CONFIRMATIONS, setup } from '../tests/harness.ts'
 
 const cleanups: (() => void)[] = []
 const context = { after: (fn: () => void) => void cleanups.unshift(fn) } as unknown as TestContext

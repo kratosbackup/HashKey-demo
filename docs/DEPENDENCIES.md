@@ -17,7 +17,7 @@
 
 - **审计**：两者的 1.0.x 版本由 Cure53 于 2022 年 1 月独立审计，由以太坊基金会资助（[报告](https://cure53.de/pentest-report_hashing-libs.pdf)）；2.2.0 为作者自审。来源：[scure-bip39](https://github.com/paulmillr/scure-bip39#security)、[scure-bip32](https://github.com/paulmillr/scure-bip32#security)。
 - **选型**：最初为以太坊的 `js-ethereum-cryptography` 开发，除同作者的 noble/scure 外没有其他运行时依赖。常见替代 `bip39` / `bip32`（bitcoinjs 系）依赖更多，且会引入第二套曲线与哈希实现。
-- **注意**：锁定版本晚于独立审计的版本，不能说“当前版本已审计”。为此测试里用 `node:crypto` 按规范重写了一遍派生，对 1,000 个地址逐一比对（`test/derivation.test.ts`）。
+- **注意**：锁定版本晚于独立审计的版本，不能说“当前版本已审计”。为此测试里用 `node:crypto` 按规范重写了一遍派生，对 1,000 个地址逐一比对（`tests/derivation.test.ts`）。
 
 ### `@noble/curves`
 

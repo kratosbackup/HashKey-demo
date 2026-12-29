@@ -21,7 +21,9 @@ export async function askLlm(config: LlmConfig, systemPrompt: string, observatio
   const user = JSON.stringify({ observation })
   const text = config.provider === 'anthropic'
     ? await anthropic(config, systemPrompt, user, apiKey)
-    : await openai(config, systemPrompt, user, apiKey)
+    : config.provider === 'gemini'
+      ? await gemini(config, systemPrompt, user, apiKey)
+      : await openai(config, systemPrompt, user, apiKey)
   return expand(text, observation)
 }
 
@@ -71,6 +73,25 @@ async function anthropic(config: LlmConfig, system: string, user: string, key: s
   })
   const { content } = body as { content?: { type: string; text?: string }[] }
   return (content ?? []).filter((c) => c.type === 'text').map((c) => c.text).join('')
+}
+
+async function gemini(config: LlmConfig, system: string, user: string, token: string): Promise<string> {
+  const model = config.model.replace(/^models\//, '')
+  const headers: Record<string, string> = config.auth === 'oauth'
+    ? { authorization: `Bearer ${token}` }
+    : { 'x-goog-api-key': token }
+  const body = await post(`${config.baseUrl}/models/${encodeURIComponent(model)}:generateContent`, headers, {
+    systemInstruction: { parts: [{ text: system }] },
+    contents: [{ role: 'user', parts: [{ text: user }] }],
+    generationConfig: {
+      thinkingConfig: { thinkingLevel: config.thinkingLevel ?? 'medium' },
+    },
+  })
+  const { candidates } = body as { candidates?: { content?: { parts?: { text?: string; thought?: boolean }[] } }[] }
+  return (candidates?.[0]?.content?.parts ?? [])
+    .filter((p) => !p.thought && typeof p.text === 'string')
+    .map((p) => p.text)
+    .join('')
 }
 
 async function post(url: string, headers: Record<string, string>, body: unknown): Promise<unknown> {
