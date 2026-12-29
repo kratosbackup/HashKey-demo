@@ -74,6 +74,9 @@ export const policySchema = z.strictObject({
   limits: z.strictObject({
     maxFeePerGasGwei: gwei,
     maxPriorityFeePerGasGwei: gwei,
+    /** R8b 动态市场溢价护栏（可选）：新提案 maxFeePerGas 不得超过 max(baseFee × 倍数 + tip, baseFee + 缓冲)。 */
+    maxFeeBaseMultiplier: z.int().min(1).max(20).transform(BigInt).optional(),
+    maxFeeBaseBufferGwei: gwei.optional(),
     gas: z.strictObject({ native: gasLimit, erc20: gasLimit, eip3009: gasLimit, topUp: gasLimit }),
     /** 单笔交易手续费上限，包含 L2 执行费、L1 数据费和 operator fee。 */
     maxCostPerTx: ether,

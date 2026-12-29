@@ -80,4 +80,6 @@ export interface WorkerInput {
 export interface Decision {
   proposals: unknown[]
   note: string
+  /** LLM 输出无法解析为合法 JSON 对象时为 true，供 AgentService 立即触发确定性降级。 */
+  parseError?: boolean
 }

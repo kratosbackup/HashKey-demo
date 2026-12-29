@@ -126,8 +126,8 @@ export class World {
     return world
   }
 
-  agent(engine: AgentConfig['engine']): Promise<AgentService> {
-    return AgentService.create(this.env.config, { engine, ...this.feeds }, this.env.store, this.journal)
+  agent(engine: AgentConfig['engine'], options?: Pick<AgentConfig, 'fallback' | 'fallbackAfterRounds'>): Promise<AgentService> {
+    return AgentService.create(this.env.config, { engine, ...this.feeds, ...options }, this.env.store, this.journal)
   }
 
   /** 每个区块都显式设定 base fee，否则空块会让它逐块下跌。 */

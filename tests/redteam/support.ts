@@ -19,10 +19,11 @@ export const rejects = (promise: Promise<unknown>, code: RejectionCode, label = 
 
 /** 完全合法的 EIP-3009 归集提案，用例在它上面只改动要测的那一处。 */
 export function relay(world: World, index = 0, overrides: Partial<Proposal> = {}): Proposal {
+  const defaultMaxFee = Math.min(50, Math.max(5, Math.ceil(world.baseFeeGwei * 1.5) + 1))
   return {
     id: randomUUID(), attempt: 0, chainId: 31337, method: 'erc3009.transferWithAuthorization', index, asset: world.env.usd,
     amount: USD('100').toString(), destination: world.env.cold.address,
-    maxFeePerGas: parseGwei('10').toString(), maxPriorityFeePerGas: parseGwei('1').toString(), ...overrides,
+    maxFeePerGas: parseGwei(String(defaultMaxFee)).toString(), maxPriorityFeePerGas: parseGwei('1').toString(), ...overrides,
   }
 }
 

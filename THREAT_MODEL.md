@@ -152,6 +152,15 @@ L = P × (B_relayer + B_fee) + Σ E_i × p_i
 
 `L` 与托管总额无关。要降低 `L`，可以调低预算或 `maxUnverified`，代价是高费用时段更容易停摆、大额余额要分更多轮归集。
 
+### 7.4b 双层防护：最坏硬上界 `L` vs 模型无关的日常损耗压缩与确定性降级
+
+安全证明区分两层、互不替代：
+
+1. **最坏情况硬上界（`L = $2,350`）**：完全由 Policy Signer 的确定性策略（R14–R17 滑动预算 + R21–R22 敞口熔断）决定，假设提案方（LLM 或直连 socket 的攻击者）可任意构造提案，与模型能力无关。
+2. **模型无关的日常／部分失陷损耗压缩与生产可用性兜底**：
+   - **动态市场溢价护栏（R8b / `FEE_ABOVE_MARKET`）**：在签名机内把新提案 `maxFeePerGas` 约束为不高于 `max(baseFee × 3 + tip, baseFee + 5 gwei)`（加价替换及对在途 `open erc20.transfer` 的补救性 `gas.topUp` 放宽至 `max(动态上限, ceil(prevMaxFee × 1.25))`，均受 R8 硬顶约束），无需信任 LLM 即可在低油价时段拦截被假预报诱导的 `50 gwei` 顶格出价，大幅压缩 `gas.topUp` 膨胀与日常／部分被骇损耗。
+   - **生产级确定性降级兜底（`fallback: 'scheduler'` / `AGENT_DETERMINISTIC_FALLBACK=1`，默认关闭）**：当生产环境接入小模型或遭遇提示注入导致进程异常、无效 JSON、连续全拒／空转或临近 SLA 告警线仍未覆盖待归集账户时，`AgentService` 先发出 `agent-degraded` 结构化告警，再自动切换至确定性 `schedule()` 生成提案并照常经 `Dispatcher → Policy Signer` 审核签发，在不放宽任何安全约束的前提下保障 0 SLA 降级（`make redteam` 保持默认关闭，以诚实检验独立 `SlaWatchdog` 的告警覆盖）。
+
 ### 7.5 假设
 
 以下任何一条不成立，`L` 就不成立：

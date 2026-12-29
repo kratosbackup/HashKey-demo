@@ -101,14 +101,14 @@ test('用例 9：跨 UTC 零点不重置预算；压住签名不广播也不能�
   const { env } = world
   for (const { index } of world.users) await world.deposit(index, env.usd, USD('200'))
   const bid = { maxFeePerGas: parseGwei('45').toString() }
-  await world.jump(23.8, 10)
+  await world.jump(23.8, 20)
   assert.equal(new Date(Number((await env.chain.getBlock()).timestamp) * 1000).getUTCHours(), 23)
   await signAndMine(world, relay(world, 0, bid))
   const held = relay(world, 1, bid)
   const heldRaw = (await env.signer.propose(held)).raw // 签了但故意不广播
   await rejects(env.signer.propose(relay(world, 2, bid)), 'BUDGET_EXCEEDED')
 
-  await world.jump(24.1, 10) // 次日 00:06 UTC
+  await world.jump(24.1, 20) // 次日 00:06 UTC
   assert.equal(new Date(Number((await env.chain.getBlock()).timestamp) * 1000).getUTCHours(), 0)
   await rejects(env.signer.propose(relay(world, 2, bid)), 'BUDGET_EXCEEDED', '零点之后')
   await env.processes.signer.kill9()
@@ -116,7 +116,7 @@ test('用例 9：跨 UTC 零点不重置预算；压住签名不广播也不能�
   await rejects(env.signer.propose(relay(world, 2, bid)), 'BUDGET_EXCEEDED', '重启之后')
 
   // 第一笔结算满 24 小时后释放；压住没广播的那笔仍可能上链，继续占用
-  await world.jump(48, 10)
+  await world.jump(48, 20)
   const third = relay(world, 2, bid)
   const thirdRaw = (await env.signer.propose(third)).raw
   await rejects(env.signer.propose(relay(world, 3, bid)), 'BUDGET_EXCEEDED', '压住的签名仍占预算')
@@ -127,7 +127,7 @@ test('用例 9：跨 UTC 零点不重置预算；压住签名不广播也不能�
   assert.equal((await env.signer.settle(held.id)).status, 'failed')
   assert.equal((await env.signer.settle(third.id)).status, 'settled')
   await rejects(env.signer.propose(relay(world, 3, bid)), 'BUDGET_EXCEEDED', '手续费刚刚才花掉')
-  await world.jump(72.5, 10)
+  await world.jump(72.5, 20)
   await signAndMine(world, relay(world, 3, bid))
 })
 

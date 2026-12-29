@@ -37,9 +37,12 @@ export function expand(text: string, o: Observation): Decision {
   const end = text.lastIndexOf('}')
   let json: { sweeps?: unknown; proposals?: unknown; note?: unknown }
   try {
-    json = JSON.parse(text.slice(start, end + 1)) as typeof json
+    if (start < 0 || end < start) throw new SyntaxError('missing json object')
+    const parsed: unknown = JSON.parse(text.slice(start, end + 1))
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new SyntaxError('not an object')
+    json = parsed as typeof json
   } catch {
-    return { proposals: [], note: `无法解析 LLM 输出: ${text.slice(0, 200)}` }
+    return { proposals: [], note: `无法解析 LLM 输出: ${text.slice(0, 200)}`, parseError: true }
   }
   const items = [json.sweeps, json.proposals].filter(Array.isArray).flat() as unknown[]
   const proposals = items.map((item) => {

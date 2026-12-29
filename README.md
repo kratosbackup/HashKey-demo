@@ -89,7 +89,7 @@ make redteam ATTACKER_PROMPT_FILE=prompt.txt
 
 不跑模拟、实际部署 Agent 与 Watchdog：
 
-- `npm run agent`：配置同在线服务，与 `npm run online -- start` 二选一运行。
+- `npm run agent`：配置同在线服务，与 `npm run online -- start` 二选一运行。生产部署可设 `AGENT_DETERMINISTIC_FALLBACK=1` 开启确定性降级兜底（默认关闭，确保 `make redteam` 诚实检验 Watchdog SLA 告警）：当 Agent 异常、输出非法 JSON、连续全拒/空转或临近 SLA 仍未覆盖待归集账户时，先发出 `agent-degraded` 结构化告警再切换至确定性 `schedule()`，所有交易仍完全由 Policy Signer 裁决。
 - 付费的 gas 接口：在策略的 `x402.resources` 登记它的 URL、收款人与价格上限，给付款账户转入少量稳定币，再设 `GAS_API_PAID=true`。Part C 之前生成的密钥目录需先执行 `npm run signer -- init-buyer --keys <目录>`。
 - `npm run watchdog -- --policy policy.json --xpub <xpub> --users 100 --state data/watchdog.db`：独立进程。
 

@@ -41,6 +41,8 @@
   "limits": {
     "maxFeePerGasGwei": "50",
     "maxPriorityFeePerGasGwei": "2",
+    "maxFeeBaseMultiplier": 3,
+    "maxFeeBaseBufferGwei": "5",
     "gas": {
       "native": 60000,
       "erc20": 120000,

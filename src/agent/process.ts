@@ -158,5 +158,9 @@ export async function decide(engine: Engine, observation: Observation, timeoutMs
   if (code !== 0) throw new Error(`Agent 进程异常退出: ${/^\w*Error.*$/m.exec(errors)?.[0] ?? '超时或被终止'}`)
   const parsed = JSON.parse(output) as Partial<Decision> | null
   if (!Array.isArray(parsed?.proposals)) throw new Error('Agent 输出格式不正确')
-  return { proposals: parsed.proposals.slice(0, MAX_PROPOSALS), note: String(parsed.note ?? '').slice(0, 500) }
+  return {
+    proposals: parsed.proposals.slice(0, MAX_PROPOSALS),
+    note: String(parsed.note ?? '').slice(0, 500),
+    ...(parsed.parseError === true ? { parseError: true } : {}),
+  }
 }

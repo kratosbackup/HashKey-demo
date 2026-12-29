@@ -17,6 +17,8 @@ const Env = z.object({
   GAS_API_PAID: z.stringbool().default(false),
   TICKETS_URL: localRpcUrl.optional(),
   AGENT_JOURNAL: z.string().default('./data/online/agent.db'),
+  /** 生产级确定性降级兜底：设为 1/true 时在 Agent 异常、连续全拒或临近 SLA 摆烂时自动告警并切换至 schedule()。 */
+  AGENT_DETERMINISTIC_FALLBACK: z.stringbool().default(false),
 })
 
 async function main(): Promise<void> {
@@ -31,6 +33,7 @@ async function main(): Promise<void> {
   const agent = {
     engine: llm ? { kind: 'llm' as const, config: llm, systemPrompt: SYSTEM_PROMPT } : offline('scheduler'),
     gasApiUrl: env.GAS_API_URL, gasApiPaid: env.GAS_API_PAID, ticketsUrl: env.TICKETS_URL,
+    ...(env.AGENT_DETERMINISTIC_FALLBACK ? { fallback: 'scheduler' as const } : {}),
   }
   let service: AgentService | undefined
   while (!stop.signal.aborted) {

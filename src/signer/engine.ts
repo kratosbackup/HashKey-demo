@@ -228,7 +228,10 @@ export class SignerEngine {
 
     // 低于当前 base fee 的交易上不了链，却会占住 relayer 的 nonce，堵死后面所有归集
     const { baseFeePerGas } = await this.#client.getBlock({ blockTag: 'latest' })
-    if (fees.maxFeePerGas < (baseFeePerGas ?? 0n)) throw new Rejection('FEE_TOO_LOW', 'maxFeePerGas 低于当前 base fee')
+    const baseFee = baseFeePerGas ?? 0n
+    if (fees.maxFeePerGas < baseFee) throw new Rejection('FEE_TOO_LOW', 'maxFeePerGas 低于当前 base fee')
+    // R8b：相对当前链上 baseFee 的动态市场溢价护栏，防止低油价时被诱导开出顶格天价并膨胀 gas.topUp 与预算占用
+    this.#checkMarketFee(p, method, existing, signatures.at(-1), fees, baseFee)
 
     const draft = await this.#draft(method, token, source, recipient, amount, existing, p)
     if (draft.call.data !== '0x') this.#checkExposure(p, token!)
@@ -341,6 +344,42 @@ export class SignerEngine {
     const enough = (next: bigint, prev: bigint) => (prev === 0n ? next > 0n : next * 10n >= prev * 11n)
     if (!enough(fees.maxFeePerGas, last!.maxFeePerGas) || !enough(fees.maxPriorityFeePerGas, last!.maxPriorityFeePerGas)) {
       throw new Rejection('FEE_BUMP_TOO_SMALL', '替换交易至少加价 10%')
+    }
+  }
+
+  /**
+   * R8b 动态市场溢价护栏：
+   * - 新操作（attempt=0）：maxFeePerGas 不得超过 max(baseFee × 倍数 + tip, baseFee + 缓冲)；
+   * - 加价替换（attempt>0）：放宽为 max(动态上限, ceil(prevMaxFee × 1.25))，绝不与 R26（≥10%）或冷地址轮换冲突；
+   * - 针对在途 open erc20.transfer 的补救性 gas.topUp（R6-HIGH-1）：同样允许对齐该在途操作下一版合法替换费率 ceil(prev × 1.25)。
+   * 全部仍受 R8 静态 maxFeePerGasGwei 硬顶约束。
+   */
+  #checkMarketFee(
+    p: Proposal,
+    method: Method,
+    existing: Operation | undefined,
+    last: Signature | undefined,
+    fees: Fees,
+    baseFee: bigint,
+  ): void {
+    const { maxFeeBaseMultiplier, maxFeeBaseBufferGwei } = this.#policy.limits
+    if (maxFeeBaseMultiplier === undefined && maxFeeBaseBufferGwei === undefined) return
+    const multCap = maxFeeBaseMultiplier !== undefined ? baseFee * maxFeeBaseMultiplier + fees.maxPriorityFeePerGas : 0n
+    const bufCap = maxFeeBaseBufferGwei !== undefined ? baseFee + maxFeeBaseBufferGwei : 0n
+    let ceiling = maxBigInt(multCap, bufCap)
+    if (existing && last) {
+      ceiling = maxBigInt(ceiling, (last.maxFeePerGas * 5n + 3n) / 4n)
+    } else if (!existing && method === 'gas.topUp') {
+      const openErc20 = this.#store.pendingOperations().find(
+        (o) => o.index === p.index && o.status === 'open' && o.method === 'erc20.transfer' && o.asset === p.asset,
+      )
+      const lastErc20 = openErc20 ? this.#store.signatures(openErc20.id).at(-1) : undefined
+      if (lastErc20) {
+        ceiling = maxBigInt(ceiling, (lastErc20.maxFeePerGas * 5n + 3n) / 4n)
+      }
+    }
+    if (fees.maxFeePerGas > ceiling) {
+      throw new Rejection('FEE_ABOVE_MARKET', `maxFeePerGas 超过当前市场动态上限 ${ceiling}`)
     }
   }
 

@@ -13,8 +13,8 @@ policy   = chainId rpcUrl finality guardians maxIndex nativeMinSweep { token } l
 finality = ( "finalized" | "safe" | "latest" ) confirmations ;
 token    = symbol address decimals mode [ domain ] minSweep nativePerToken maxUnverified usdCeiling ;
 mode     = "eip3009" | "erc20" ;
-limits   = maxFeePerGasGwei maxPriorityFeePerGasGwei gas maxCostPerTx minValueToCost
-           maxTopUp maxTopUpPerAddressDaily relayerDailyBudget ;
+limits   = maxFeePerGasGwei maxPriorityFeePerGasGwei [ maxFeeBaseMultiplier ] [ maxFeeBaseBufferGwei ]
+           gas maxCostPerTx minValueToCost maxTopUp maxTopUpPerAddressDaily relayerDailyBudget ;
 gas      = native erc20 eip3009 topUp ;
 guards   = clock sweepFeeDailyBudget cooldownSeconds maxProposalsPerHour breakerFailures ethUsdCeiling ;
 clock    = "system" | "chain" ;
@@ -58,7 +58,8 @@ method   = "native.transfer" | "erc20.transfer" | "erc3009.transferWithAuthoriza
 
 | 编号 | 规则 | 数值 | 错误码 | 防什么 | 去掉它会怎样 |
 | --- | --- | --- | --- | --- | --- |
-| R8 | 单价上限 | 50 / 2 gwei | `FEE_TOO_HIGH` | 假 gas 报价诱导的极端出价 | 一笔交易就能花光日预算 |
+| R8 | 静态单价硬顶 | 50 / 2 gwei | `FEE_TOO_HIGH` | 假 gas 报价诱导的极端出价 | 一笔交易就能花光日预算 |
+| R8b | 相对链上 `baseFee` 的动态市场溢价护栏（可选）：新操作（`attempt=0`）`maxFeePerGas` 不超过 `max(baseFee × 3 + tip, baseFee + 5 gwei)`；加价替换（`attempt>0`）及对在途 `open erc20.transfer` 的补救性 `gas.topUp` 放宽至 `max(动态上限, ceil(prevMaxFee × 1.25))`（仍受 R8 硬顶约束） | 3× / +5 gwei | `FEE_ABOVE_MARKET` | 低油价时（如 `2 gwei`）被假预报或部分失陷 LLM 诱导报出 `50 gwei` 天价，导致 `gas.topUp` 与预算占用膨胀 10 倍以上 | 虽仍不破最坏上界 `L`，但低油价时的日常/部分被骇损耗与预算锁定会被放大数倍 |
 | R9 | 单价不低于当前 base fee | — | `FEE_TOO_LOW` | 用上不了链的低价交易占住 relayer 的 nonce | 不损失资金，但后面所有归集都被堵住 |
 | R10 | gas 用量上限 | 60k–160k | `GAS_LIMIT_EXCEEDED` | 耗尽 gas 的代币 | 单笔手续费由代币合约决定 |
 | R11 | 单笔总手续费上限，含 L1 费用 | 0.006 ETH | `COST_TOO_HIGH` | L2 上 L1 数据费暴涨 | R8 与 R10 都管不到 L1 费用 |
@@ -137,7 +138,7 @@ npm run signer -- reset-x402 --db data/signer/signer.db --url http://127.0.0.1:8
 | `value` | 原生币归集：余额减手续费；补 gas：签名机计算；其余为 0 | R5、R12、R16 |
 | `nonce` | 签名机分配 | R24–R27 |
 | `gasLimit` | 签名机估算 | R10 |
-| `maxFeePerGas`、`maxPriorityFeePerGas` | **提案方出价** | R8、R9、R11、R13 |
+| `maxFeePerGas`、`maxPriorityFeePerGas` | **提案方出价** | R8、R8b、R9、R11、R13 |
 
 提案方真正能选择的只剩下四件事：归集哪个地址的哪种资产、归集多少、出什么价、什么时候提。对应的滥用方式也只有三类：
 
@@ -153,4 +154,8 @@ x402 付款授权只有六个字段，同样逐个受限：`from` 固定为付�
 
 **规则集管不到的事**：签名机主机失陷、两名保管人合谋、代币合约在没有转账时直接修改余额、展示给用户的充值地址是假的。这些列在威胁模型的假设里。
 
-**部署隔离说明**：Node `--permission --allow-net` 会放行同 UID 下对本地 Unix domain socket 的连接，因此生产环境须将签名机与 `signer.sock`（`0600`）置于独立操作系统 UID 或独立主机下，使 Agent 子进程在 OS 层无法直连签名机；即便在单账号演示环境里 Agent 绕过 `Dispatcher` 直连 `signer.sock`，上述 R1–R36、IPC 队列/限流与上界 `L` 依然在签名机内强制成立。
+**部署隔离说明**：Node `--permission --allow-net` 会放行同 UID 下对本地 Unix domain socket 的连接，因此生产环境须将签名机与 `signer.sock`（`0600`）置于独立操作系统 UID 或独立主机下，使 Agent 子进程在 OS 层无法直连签名机；即便在单账号演示环境里 Agent 绕过 `Dispatcher` 直连 `signer.sock`，上述 R1–R36（含 R8b）、IPC 队列/限流与上界 `L` 依然在签名机内强制成立。
+
+**双层防护定位（最坏硬上界 vs 日常损耗压缩与确定性降级）**：
+- **最坏硬上界 `L = $2,350`**：由 R14–R17 与 R21–R22 在完全失控假设下给出数学硬顶，与是否使用 LLM、使用哪家模型无关。
+- **日常／部分失陷损耗压缩与生产兜底**：R8b（动态市场溢价护栏）在签名机内纯确定性地压缩低油价下的虚高出价与 `gas.topUp` 膨胀；在线侧另提供默认关闭的生产级确定性降级开关（`AgentConfig.fallback = 'scheduler'` / `AGENT_DETERMINISTIC_FALLBACK=1`），在 Agent 进程异常、输出非法 JSON、连续全拒/空转或临近 SLA 仍未覆盖待归集账户时先发 `agent-degraded` 告警再切换至确定性 `schedule()`（`make redteam` 默认关闭以诚实考驗 `SlaWatchdog`）。

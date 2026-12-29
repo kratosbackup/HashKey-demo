@@ -26,6 +26,7 @@ for (const seed of seeds(2)) {
       await world.deposit(index, env.usd, parseUnits('100000', 6))
       await world.deposit(index, 'native', parseEther('50'))
     }
+    world.baseFeeGwei = 15
     await world.mine(4)
     const held: { id: string; raw: Hex }[] = []
     const sent: string[] = []
@@ -67,7 +68,7 @@ for (const seed of seeds(2)) {
           break
         case 'jump':
           hour += random.pick([1, 6, 12, 23, 25])
-          await world.jump(hour, random.int(1, 15))
+          await world.jump(hour, random.int(10, 20))
           break
         case 'restart':
           await env.processes.signer.kill9()

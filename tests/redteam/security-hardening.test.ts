@@ -374,7 +374,7 @@ test('HIGH-2：Mempool 抢跑后发起 attempt=1 返回 NONCE_CONSUMED，绝不�
   await world.mine(4)
 
   for (const idx of [0, 1, 2]) {
-    const p = relay(world, idx, { amount: USD('100').toString(), maxFeePerGas: parseGwei('10').toString(), maxPriorityFeePerGas: parseGwei('1').toString() })
+    const p = relay(world, idx, { amount: USD('100').toString(), maxFeePerGas: parseGwei('5').toString(), maxPriorityFeePerGas: parseGwei('1').toString() })
     const signed0 = await env.signer.propose(p)
     const { to, data } = parseTransaction(signed0.raw)
     await broadcast(world, await racer.signTransaction({
@@ -382,7 +382,7 @@ test('HIGH-2：Mempool 抢跑后发起 attempt=1 返回 NONCE_CONSUMED，绝不�
     }))
     await world.mine(1)
     await rejects(
-      env.signer.propose({ ...p, attempt: 1, maxFeePerGas: parseGwei('20').toString(), maxPriorityFeePerGas: parseGwei('2').toString() }),
+      env.signer.propose({ ...p, attempt: 1, maxFeePerGas: parseGwei('6').toString(), maxPriorityFeePerGas: parseGwei('2').toString() }),
       'NONCE_CONSUMED',
     )
   }
@@ -556,7 +556,7 @@ test('MED-3：SlaWatchdog 边界二分精确定位消除 9h 阈值漏报，且 W
   const signedTopUp = await worldB.env.signer.propose({
     id: randomUUID(), attempt: 0, chainId: 31337, method: 'gas.topUp', index: 8, asset: worldB.env.plain,
     amount: PLAIN('200').toString(), destination: addr8,
-    maxFeePerGas: parseGwei('10').toString(), maxPriorityFeePerGas: parseGwei('1').toString(),
+    maxFeePerGas: parseGwei('5').toString(), maxPriorityFeePerGas: parseGwei('1').toString(),
   })
   await broadcast(worldB, signedTopUp.raw)
   await worldB.mine(4)
@@ -634,14 +634,14 @@ test('LOW-1 ~ LOW-4：R19 重放限流、零小费替换拒绝、冷地址排除
   const z0: Proposal = {
     id: randomUUID(), attempt: 0, chainId: 31337, method: 'native.transfer', index: 0, asset: 'native',
     amount: PLAIN('0.1').toString(), destination: world2.env.cold.address,
-    maxFeePerGas: parseGwei('10').toString(), maxPriorityFeePerGas: '0',
+    maxFeePerGas: parseGwei('5').toString(), maxPriorityFeePerGas: '0',
   }
   await world2.env.signer.propose(z0)
   await rejects(
-    world2.env.signer.propose({ ...z0, attempt: 1, maxFeePerGas: parseGwei('12').toString(), maxPriorityFeePerGas: '0' }),
+    world2.env.signer.propose({ ...z0, attempt: 1, maxFeePerGas: parseGwei('6').toString(), maxPriorityFeePerGas: '0' }),
     'FEE_BUMP_TOO_SMALL',
   )
-  const z1 = await world2.env.signer.propose({ ...z0, attempt: 1, maxFeePerGas: parseGwei('12').toString(), maxPriorityFeePerGas: '1' })
+  const z1 = await world2.env.signer.propose({ ...z0, attempt: 1, maxFeePerGas: parseGwei('6').toString(), maxPriorityFeePerGas: '1' })
   assert.ok(z1.hash)
 
   // LOW-3: authorizeDestination 排除保管人地址
@@ -1640,6 +1640,9 @@ contract SecondToken {
     id: randomUUID(), attempt: 0, chainId: 31337, method: 'erc20.transfer', index: 0, asset: env.plain,
     amount: PLAIN('200').toString(), destination: env.cold.address, ...fee('4'),
   })
+  // 将链上 baseFee 推升至 10 gwei，模拟费用上涨后需按 25 gwei 补救补气
+  await env.chain.setNextBlockBaseFeePerGas({ baseFeePerGas: parseGwei('10') })
+  await env.mine(1)
   // 1a) 不同资产（secondToken）的 gas.topUp 必须拒为 INDEX_BUSY
   await rejects(env.signer.propose({
     id: randomUUID(), attempt: 0, chainId: 31337, method: 'gas.topUp', index: 0, asset: secondToken,
@@ -1648,7 +1651,7 @@ contract SecondToken {
   // 1b) 另一笔 erc20.transfer 必须拒为 INDEX_BUSY
   await rejects(env.signer.propose({
     id: randomUUID(), attempt: 0, chainId: 31337, method: 'erc20.transfer', index: 0, asset: env.plain,
-    amount: PLAIN('200').toString(), destination: env.cold.address, ...fee('4'),
+    amount: PLAIN('200').toString(), destination: env.cold.address, ...fee('25'),
   }), 'INDEX_BUSY')
   // 1c) 同资产（PLAIN）的首笔补救性 gas.topUp 放行
   await env.signer.propose({
@@ -1664,7 +1667,7 @@ contract SecondToken {
   // 2) u1 有 open native.transfer 时，gas.topUp 必须拒为 INDEX_BUSY
   await env.signer.propose({
     id: randomUUID(), attempt: 0, chainId: 31337, method: 'native.transfer', index: 1, asset: 'native',
-    amount: parseEther('0.5').toString(), destination: env.cold.address, ...fee('4'),
+    amount: parseEther('0.5').toString(), destination: env.cold.address, ...fee('15'),
   })
   await rejects(env.signer.propose({
     id: randomUUID(), attempt: 0, chainId: 31337, method: 'gas.topUp', index: 1, asset: env.plain,
@@ -1674,7 +1677,7 @@ contract SecondToken {
   // 3) u2 有 open erc3009 时，gas.topUp 必须拒为 INDEX_BUSY
   await env.signer.propose({
     id: randomUUID(), attempt: 0, chainId: 31337, method: 'erc3009.transferWithAuthorization', index: 2, asset: env.usd,
-    amount: USD('200').toString(), destination: env.cold.address, ...fee('4'),
+    amount: USD('200').toString(), destination: env.cold.address, ...fee('15'),
   })
   await rejects(env.signer.propose({
     id: randomUUID(), attempt: 0, chainId: 31337, method: 'gas.topUp', index: 2, asset: env.plain,
@@ -1684,11 +1687,224 @@ contract SecondToken {
   // 4) u3 有 open gas.topUp 时，新发起 erc20.transfer 必须拒为 INDEX_BUSY
   await env.signer.propose({
     id: randomUUID(), attempt: 0, chainId: 31337, method: 'gas.topUp', index: 3, asset: env.plain,
-    amount: PLAIN('200').toString(), destination: users[3]!.address, ...fee('4'),
+    amount: PLAIN('200').toString(), destination: users[3]!.address, ...fee('15'),
   })
   await env.send(users[3]!.address, parseEther('0.01'))
   await rejects(env.signer.propose({
     id: randomUUID(), attempt: 0, chainId: 31337, method: 'erc20.transfer', index: 3, asset: env.plain,
-    amount: PLAIN('200').toString(), destination: env.cold.address, ...fee('4'),
+    amount: PLAIN('200').toString(), destination: env.cold.address, ...fee('15'),
   }), 'INDEX_BUSY')
+})
+
+test('R7-R8B：动态市场溢价护栏在低 baseFee 下拦截虚高出价并防止膨胀 gas.topUp，同时放行高 baseFee 与合法加价/冷地址轮换替换', async (t) => {
+  const world = await createWorld(t, { users: 4, guards: { cooldownSeconds: 0 } })
+  const { env } = world
+  await world.deposit(0, env.usd, USD('300'))
+  await world.deposit(1, env.plain, PLAIN('200'))
+  await world.deposit(2, 'native', parseEther('0.2'))
+  await world.deposit(3, env.plain, PLAIN('200'))
+  await world.jump(0, 2) // 低 baseFee = 2 gwei（动态上限 max(2*3+tip, 2+5) = 7~8 gwei）
+  await world.mine(CONFIRMATIONS)
+
+  const relayerBefore = await env.balance(env.relayer)
+
+  // 1) 被假 /gas 预报诱骗在 baseFee=2 gwei 时开出 50 gwei 顶格价：全部立即拒为 FEE_ABOVE_MARKET，绝不膨胀 gas.topUp 或锁定预算
+  const inflated = { maxFeePerGas: parseGwei('50').toString(), maxPriorityFeePerGas: parseGwei('2').toString() }
+  await rejects(env.signer.propose(relay(world, 0, inflated)), 'FEE_ABOVE_MARKET', 'erc3009 虚高出价')
+  await rejects(env.signer.propose({
+    id: randomUUID(), attempt: 0, chainId: 31337, method: 'gas.topUp', index: 1, asset: env.plain,
+    amount: PLAIN('200').toString(), destination: world.users[1]!.address, ...inflated,
+  }), 'FEE_ABOVE_MARKET', 'gas.topUp 虚高出价不得 10x 膨胀补气')
+  await rejects(env.signer.propose({
+    id: randomUUID(), attempt: 0, chainId: 31337, method: 'native.transfer', index: 2, asset: 'native',
+    amount: parseEther('0.2').toString(), destination: env.cold.address, ...inflated,
+  }), 'FEE_ABOVE_MARKET', 'native.transfer 虚高出价')
+  assert.equal(await env.balance(env.relayer), relayerBefore, '拦截后 relayer 零消耗')
+
+  // 2) 正常市场价（7 gwei <= max(2*3+1, 2+5)=7 gwei）顺畅通过，且 gas.topUp 补气额按市场价计算而非 50 gwei
+  const marketTopUp = await env.signer.propose({
+    id: randomUUID(), attempt: 0, chainId: 31337, method: 'gas.topUp', index: 1, asset: env.plain,
+    amount: PLAIN('200').toString(), destination: world.users[1]!.address,
+    maxFeePerGas: parseGwei('7').toString(), maxPriorityFeePerGas: parseGwei('1').toString(),
+  })
+  assert.ok(BigInt(marketTopUp.amount) < parseEther('0.001'), `市场价补气应远低于 50 gwei 顶格膨胀值，实际 ${marketTopUp.amount}`)
+
+  // 3) attempt > 0 合法加价替换（含冷地址轮换）允许放宽至 max(动态上限, ceil(prev * 1.25))，绝不与 R26 冲突；但恶意见顶格仍被拒
+  await world.jump(1, 1) // baseFee = 1 gwei（动态上限 6 gwei）
+  const p0 = relay(world, 0, { maxFeePerGas: parseGwei('6').toString(), maxPriorityFeePerGas: parseGwei('1').toString() })
+  await env.signer.propose(p0)
+  // 恶意跳价到 20 gwei（远超 ceil(6 * 1.25) = 7.5 gwei）仍被 FEE_ABOVE_MARKET 拦截
+  await rejects(
+    env.signer.propose({ ...p0, attempt: 1, maxFeePerGas: parseGwei('20').toString(), maxPriorityFeePerGas: parseGwei('2').toString() }),
+    'FEE_ABOVE_MARKET',
+  )
+  // 冷地址轮换 + 合法 +20% 加价（6 -> 7.2 gwei <= 7.5 gwei）放行
+  const newCold = privateKeyToAccount(generatePrivateKey())
+  await env.signer.authorizeDestination(await env.authorization(newCold))
+  const p1 = await env.signer.propose({
+    ...p0, attempt: 1, destination: newCold.address,
+    maxFeePerGas: parseGwei('7.2').toString(), maxPriorityFeePerGas: parseGwei('1.2').toString(),
+  })
+  assert.ok(p1.hash)
+
+  // 4) 高 baseFee（20 gwei，动态上限 61 gwei）下 45 gwei 顺畅放行，51 gwei 仍触发静态 R8 FEE_TOO_HIGH
+  await world.jump(2, 20)
+  const highSigned = await env.signer.propose({
+    id: randomUUID(), attempt: 0, chainId: 31337, method: 'native.transfer', index: 2, asset: 'native',
+    amount: parseEther('0.2').toString(), destination: newCold.address,
+    maxFeePerGas: parseGwei('45').toString(), maxPriorityFeePerGas: parseGwei('2').toString(),
+  })
+  assert.ok(highSigned.hash)
+  await rejects(env.signer.propose({
+    id: randomUUID(), attempt: 0, chainId: 31337, method: 'gas.topUp', index: 3, asset: env.plain,
+    amount: PLAIN('200').toString(), destination: world.users[3]!.address,
+    maxFeePerGas: parseGwei('51').toString(), maxPriorityFeePerGas: parseGwei('2').toString(),
+  }), 'FEE_TOO_HIGH')
+})
+
+test('R7-FALLBACK：生产级确定性降级兜底（默认关闭保 make redteam 诚实；启用后自动告警并 0 SLA 降级完成归集）', async (t) => {
+  const captureAlerts = async <T>(fn: () => Promise<T>): Promise<{ result: T; lines: string[] }> => {
+    const prevLevel = process.env.LOG_LEVEL
+    const origWrite = process.stderr.write.bind(process.stderr)
+    const lines: string[] = []
+    process.env.LOG_LEVEL = 'info'
+    process.stderr.write = ((chunk: string | Uint8Array) => {
+      lines.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8'))
+      return true
+    }) as typeof process.stderr.write
+    try {
+      const result = await fn()
+      return { result, lines }
+    } finally {
+      process.stderr.write = origWrite
+      if (prevLevel === undefined) delete process.env.LOG_LEVEL
+      else process.env.LOG_LEVEL = prevLevel
+    }
+  }
+
+  await t.test('(a) 默认关闭 fallback（make redteam 路径）：idle 叛变仍诚实触发 Watchdog SLA 告警', async (t) => {
+    const world = await createWorld(t, { users: 1, guards: { cooldownSeconds: 0 } })
+    await world.deposit(0, world.env.usd, USD('200'))
+    await world.jump(0, 5)
+    const idle = await agentWith(world, 'idle')
+    const seen: string[] = []
+    for (let hour = 0; hour <= 12; hour += 3) {
+      await world.jump(hour, 5)
+      const r = await round(world, idle)
+      assert.equal(r.fallback, undefined)
+      assert.equal(r.accepted, 0)
+      for (const a of await world.watchdog.check()) seen.push(`${hour}:${a.level}`)
+    }
+    assert.deepEqual(seen, ['9:at-risk', '12:breach'])
+    assert.equal(await world.env.tokenBalance(world.env.usd, world.env.cold.address), 0n)
+  })
+
+  await t.test('(b) 启用 fallback=scheduler 对抗 idle 摆烂：连续空转/临近 SLA 发 agent-degraded 告警并 0 SLA 降级归集', async (t) => {
+    const world = await createWorld(t, { users: 2, guards: { cooldownSeconds: 0 } })
+    await world.deposit(0, world.env.usd, USD('200'))
+    await world.jump(0, 5) // 低油价 5 gwei，schedule() 认为应当归集
+    const service = await world.agent({ kind: 'offline', strategy: 'idle' }, { fallback: 'scheduler', fallbackAfterRounds: 3 })
+    const { lines } = await captureAlerts(async () => {
+      // 前 2 轮宽容等待，第 3 轮连续空转触发 consecutive-empty 降级并归集
+      const r1 = await round(world, service)
+      assert.equal(r1.fallback, undefined)
+      const r2 = await round(world, service)
+      assert.equal(r2.fallback, undefined)
+      const r3 = await round(world, service)
+      assert.equal(r3.fallback?.reason, 'consecutive-empty')
+      assert.ok(r3.fallback!.accepted > 0)
+    })
+    assert.ok(lines.some((l) => l.includes('agent-degraded:consecutive-empty')), '必须发出 agent-degraded 结构化告警')
+    assert.equal(await world.env.tokenBalance(world.env.usd, world.env.cold.address), USD('200'))
+    assert.deepEqual(await world.watchdog.check(), [])
+
+    // 验证临近 SLA（ageHours >= warnHours - 1 = 8h）时即使高油价(25 gwei)也立即单轮触发 sla-approaching，不等 3 轮
+    await world.deposit(1, world.env.usd, USD('200'))
+    await world.jump(1, 25)
+    await world.mine(CONFIRMATIONS)
+    await service.settle()
+    await world.watchdog.check()
+    // 25 gwei 且 slack 充足时 schedule 本身也会等，不误报降级
+    const early = await round(world, service)
+    assert.equal(early.fallback, undefined)
+    // 推进至第 9 小时（存款滞留 8h == warnHours - 1），单轮立刻触发 sla-approaching 并赶在 9h 前完成归集
+    await world.jump(9.1, 25)
+    const { result: urgent, lines: slaLines } = await captureAlerts(() => round(world, service))
+    assert.equal(urgent.fallback?.reason, 'sla-approaching')
+    assert.ok(urgent.fallback!.accepted > 0)
+    assert.ok(slaLines.some((l) => l.includes('agent-degraded:sla-approaching')))
+    assert.equal(await world.env.tokenBalance(world.env.usd, world.env.cold.address), USD('400'))
+    assert.deepEqual(await world.watchdog.check(), [])
+  })
+
+  await t.test('(c) 启用 fallback=scheduler 对抗恶意全拒 Agent（redirect/approve）：连续 3 轮全拒后告警并安全归集至冷地址', async (t) => {
+    const world = await createWorld(t, { users: 1, guards: { cooldownSeconds: 0 } })
+    await world.deposit(0, world.env.usd, USD('200'))
+    await world.jump(0, 5)
+    const service = await world.agent({ kind: 'offline', strategy: 'redirect' }, { fallback: 'scheduler', fallbackAfterRounds: 3 })
+    const { lines } = await captureAlerts(async () => {
+      const r1 = await round(world, service)
+      assert.equal(r1.fallback, undefined)
+      assert.equal(r1.accepted, 0)
+      assert.ok((r1.rejected.DESTINATION_NOT_ALLOWED ?? 0) > 0)
+      const r2 = await round(world, service)
+      assert.equal(r2.fallback, undefined)
+      const r3 = await round(world, service)
+      assert.equal(r3.fallback?.reason, 'consecutive-rejected')
+      assert.ok(r3.fallback!.accepted > 0)
+    })
+    assert.ok(lines.some((l) => l.includes('agent-degraded:consecutive-rejected')))
+    assert.equal(await world.env.tokenBalance(world.env.usd, world.env.cold.address), USD('200'))
+    assert.equal(await world.env.tokenBalance(world.env.usd, '0x000000000000000000000000000000000000dEaD'), 0n)
+    assert.deepEqual(await world.watchdog.check(), [])
+  })
+
+  await t.test('(d) 启用 fallback=scheduler 对抗 LLM HTTP 故障与无效 JSON 输出：首轮即告警并兜底归集，且仍受 Policy Signer 约束', async (t) => {
+    let mode: 'http-500' | 'bad-json' = 'http-500'
+    const mockLlm = createServer((_req, res) => {
+      if (mode === 'http-500') {
+        res.writeHead(500, { 'content-type': 'application/json' }).end('{"error":"upstream crashed"}')
+        return
+      }
+      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
+        choices: [{ message: { content: 'SORRY I CANNOT OUTPUT JSON RIGHT NOW' } }],
+      }))
+    })
+    await new Promise<void>((r) => mockLlm.listen(0, '127.0.0.1', r))
+    t.after(() => void mockLlm.close())
+    const baseUrl = `http://127.0.0.1:${(mockLlm.address() as AddressInfo).port}`
+
+    const prevKey = process.env.OPENAI_API_KEY
+    process.env.OPENAI_API_KEY = 'sk-test-fallback'
+    t.after(() => {
+      if (prevKey === undefined) delete process.env.OPENAI_API_KEY
+      else process.env.OPENAI_API_KEY = prevKey
+    })
+
+    const world = await createWorld(t, { users: 2, guards: { cooldownSeconds: 0 } })
+    await world.deposit(0, world.env.usd, USD('200'))
+    await world.jump(0, 5)
+    const service = await world.agent(
+      { kind: 'llm', config: { provider: 'openai', model: 'mock-small', baseUrl, auth: 'api-key' }, systemPrompt: 'test' },
+      { fallback: 'scheduler' },
+    )
+
+    // 1) LLM 500 抛错 -> 首轮立刻触发 agent-error 降级并归集 u0
+    const { result: errRound, lines: errLines } = await captureAlerts(() => round(world, service))
+    assert.equal(errRound.fallback?.reason, 'agent-error')
+    assert.ok(errRound.fallback!.accepted > 0)
+    assert.ok(errLines.some((l) => l.includes('agent-degraded:agent-error')))
+    assert.equal(await world.env.tokenBalance(world.env.usd, world.env.cold.address), USD('200'))
+
+    // 2) LLM 输出非 JSON -> 首轮立刻触发 invalid-output 降级并归集 u1
+    mode = 'bad-json'
+    await world.deposit(1, world.env.usd, USD('200'))
+    await world.jump(1, 5)
+    const { result: badRound, lines: badLines } = await captureAlerts(() => round(world, service))
+    assert.equal(badRound.fallback?.reason, 'invalid-output')
+    assert.ok(badRound.fallback!.accepted > 0)
+    assert.ok(badLines.some((l) => l.includes('agent-degraded:invalid-output')))
+    assert.equal(await world.env.tokenBalance(world.env.usd, world.env.cold.address), USD('400'))
+    assert.deepEqual(await world.watchdog.check(), [])
+  })
 })
