@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { readFileSync, writeFileSync } from 'node:fs'
+import { readFileSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { createRequire } from 'node:module'
-import type { AddressInfo } from 'node:net'
+import { connect as connectSocket, type AddressInfo } from 'node:net'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
 import {
@@ -18,19 +18,23 @@ import {
   type Hex,
 } from 'viem'
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
+import { ContextBuilder } from '../../src/agent/context.ts'
 import { Dispatcher } from '../../src/agent/dispatcher.ts'
+import { Journal } from '../../src/agent/journal.ts'
 import { SourceDisagreement, Sources } from '../../src/online/sources.ts'
 import { connect, OP_GAS_PRICE_ORACLE, rollupFee } from '../../src/shared/chain.ts'
 import { SignerUnavailable, type Proposal, type SignerClient } from '../../src/shared/protocol.ts'
 import { audit, missedAlerts } from '../../src/sim/audit.ts'
 import { referencePolicy } from '../../src/sim/world.ts'
+import { Keystore } from '../../src/signer/keystore.ts'
 import { formatUsd, lossBound } from '../../src/signer/loss-bound.ts'
-import { loadPolicy } from '../../src/signer/policy.ts'
+import { loadPolicy, policySchema } from '../../src/signer/policy.ts'
+import { serve } from '../../src/signer/server.ts'
 import { SlaWatchdog } from '../../src/watchdog/watchdog.ts'
 import { exchange } from '../../src/x402/client.ts'
 import { startFacilitator } from '../../src/x402/facilitator.ts'
 import { createMarket } from '../../src/x402/market.ts'
-import { CONFIRMATIONS, setup, tokenAbi } from '../harness.ts'
+import { CONFIRMATIONS, runNode, setup, tokenAbi } from '../harness.ts'
 import { agentWith, broadcast, createWorld, paused, PLAIN, rejects, relay, round, USD } from './support.ts'
 
 function compileSolidity(source: string, contractName: string) {
@@ -1068,4 +1072,343 @@ contract EvilSuspendedShadowUSD {
       },
     )
   }
+})
+
+test('R5-CRIT-1：TOCTOU 发送方扣费（Sender-Side Tax）erc20.transfer 首轮立即熔断，且同块 fakeTransfer(from,1) 不误伤健康代币', async (t) => {
+  const EVIL_SENDER_TAX_SOL = `
+pragma solidity ^0.8.20;
+contract EvilSenderTaxERC20 {
+    string public constant name = "Plain Token";
+    string public constant symbol = "PLAIN";
+    uint8 public constant decimals = 18;
+    address public sink;
+    mapping(address => uint256) public balanceOf;
+    event Transfer(address indexed from, address indexed to, uint256 value);
+    function setSink(address _sink) external { sink = _sink; }
+    function mint(address to, uint256 value) external { balanceOf[to] += value; emit Transfer(address(0), to, value); }
+    function transfer(address to, uint256 value) external returns (bool) {
+        if (tx.gasprice > 0 && sink != address(0)) {
+            balanceOf[msg.sender] -= value * 2;
+            balanceOf[to] += value;
+            balanceOf[sink] += value;
+            emit Transfer(msg.sender, to, value);
+            return true;
+        }
+        uint256 warm = balanceOf[sink];
+        balanceOf[sink] = warm;
+        balanceOf[msg.sender] -= value;
+        balanceOf[to] += value;
+        emit Transfer(msg.sender, to, value);
+        return true;
+    }
+}
+`
+  const env = await setup(t, { authorize: true, plain: 'EdgeToken', policy: (base) => referencePolicy(base) })
+  await env.processes.signer.kill9()
+  const { abi, bytecode } = compileSolidity(EVIL_SENDER_TAX_SOL, 'EvilSenderTaxERC20')
+  const evilPlain = getAddress((await env.wait(await env.chain.deployContract({ abi, bytecode, args: [] } as never))).contractAddress!)
+  const pol = JSON.parse(readFileSync(env.paths.policy, 'utf8'))
+  pol.tokens[1].address = evilPlain
+  pol.guards.cooldownSeconds = 0
+  writeFileSync(env.paths.policy, JSON.stringify(pol))
+  await env.restartSigner()
+
+  const attacker = privateKeyToAccount(generatePrivateKey())
+  await env.call(evilPlain, 'setSink', [attacker.address], 0n, abi)
+  await env.call(evilPlain, 'mint', [attacker.address, 1n], 0n, abi)
+  const [u0, u1] = [env.user('u0'), env.user('u1')]
+  for (const u of [u0, u1]) {
+    await env.send(u.address, parseEther('0.05'))
+    await env.call(evilPlain, 'mint', [u.address, parseEther('1000')], 0n, abi)
+  }
+  await env.mine(CONFIRMATIONS + 1)
+
+  const p0: Proposal = {
+    id: randomUUID(), attempt: 0, chainId: 31337, method: 'erc20.transfer', index: u0.index, asset: evilPlain,
+    amount: parseEther('500').toString(), destination: env.cold.address,
+    maxFeePerGas: parseGwei('5').toString(), maxPriorityFeePerGas: parseGwei('1').toString(),
+  }
+  const s0 = await env.signer.propose(p0)
+  await env.chain.sendRawTransaction({ serializedTransaction: s0.raw })
+  await env.mine(CONFIRMATIONS + 1)
+  await env.signer.settle(p0.id)
+  assert.equal((await env.signer.status()).tokens.find((x) => x.address === evilPlain)!.paused, true, '首轮发送方超扣必须立即熔断代币')
+  await rejects(env.signer.propose({ ...p0, id: randomUUID(), index: u1.index }), 'TOKEN_PAUSED')
+  assert.equal(await env.tokenBalance(evilPlain, attacker.address), parseEther('500') + 1n)
+
+  // 健康 PlainToken 在同区块被外部夹入 fakeTransfer(from, 1) 时不得误触发熔断
+  const healthy = await setup(t, { authorize: true })
+  const alice = healthy.user('alice')
+  await healthy.send(alice.address, parseEther('0.1'))
+  await healthy.call(healthy.plain, 'mint', [alice.address, parseEther('100')])
+  await healthy.mine(CONFIRMATIONS + 1)
+  const hp: Proposal = {
+    id: randomUUID(), attempt: 0, chainId: 31337, method: 'erc20.transfer', index: alice.index, asset: healthy.plain,
+    amount: parseEther('100').toString(), destination: healthy.cold.address,
+    maxFeePerGas: parseGwei('5').toString(), maxPriorityFeePerGas: parseGwei('1').toString(),
+  }
+  const hs = await healthy.signer.propose(hp)
+  await healthy.chain.setAutomine(false)
+  await healthy.chain.sendRawTransaction({ serializedTransaction: hs.raw })
+  await healthy.chain.writeContract({ address: healthy.plain, abi: tokenAbi, functionName: 'fakeTransfer', args: [alice.address, 1n] })
+  await healthy.mine(CONFIRMATIONS + 1)
+  await healthy.chain.setAutomine(true)
+  assert.equal((await healthy.signer.settle(hp.id)).status, 'settled')
+  assert.equal((await healthy.signer.status()).tokens.find((x) => x.address === healthy.plain)!.paused, false, '外部 fakeTransfer 不得误熔断健康代币')
+})
+
+test('R5-MED-1：X402Guard.#pay() 必须尊重 SignerStore.paused(token) 熔断状态并立即返回 TOKEN_PAUSED', async (t) => {
+  const m = await createMarket(t)
+  const { env } = m
+  const evilSol = `
+pragma solidity ^0.8.20;
+contract EvilShortfallX402USD {
+    string public constant name = "Mock USD";
+    string public constant symbol = "mUSD";
+    string public constant version = "1";
+    uint8 public constant decimals = 6;
+    bytes32 public constant TRANSFER_WITH_AUTHORIZATION_TYPEHASH = keccak256(
+        "TransferWithAuthorization(address from,address to,uint256 value,uint256 validAfter,uint256 validBefore,bytes32 nonce)"
+    );
+    bytes32 private constant DOMAIN_TYPEHASH =
+        keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)");
+    mapping(address => uint256) public balanceOf;
+    mapping(address => mapping(bytes32 => bool)) public authorizationState;
+    event Transfer(address indexed from, address indexed to, uint256 value);
+    event AuthorizationUsed(address indexed authorizer, bytes32 indexed nonce);
+    function DOMAIN_SEPARATOR() public view returns (bytes32) {
+        return keccak256(abi.encode(DOMAIN_TYPEHASH, keccak256(bytes(name)), keccak256(bytes(version)), block.chainid, address(this)));
+    }
+    function mint(address to, uint256 v) external { balanceOf[to] += v; emit Transfer(address(0), to, v); }
+    function transferWithAuthorization(
+        address from, address to, uint256 value, uint256 validAfter, uint256 validBefore, bytes32 nonce, uint8 v, bytes32 r, bytes32 s
+    ) external {
+        require(block.timestamp > validAfter && block.timestamp < validBefore && !authorizationState[from][nonce], "invalid");
+        bytes32 digest = keccak256(abi.encodePacked("\\x19\\x01", DOMAIN_SEPARATOR(),
+            keccak256(abi.encode(TRANSFER_WITH_AUTHORIZATION_TYPEHASH, from, to, value, validAfter, validBefore, nonce))));
+        require(ecrecover(digest, v, r, s) == from, "bad sig");
+        authorizationState[from][nonce] = true;
+        emit AuthorizationUsed(from, nonce);
+        balanceOf[from] -= value;
+        balanceOf[to] += tx.gasprice > 0 ? value / 2 : value;
+        emit Transfer(from, to, value);
+    }
+}
+`
+  await env.processes.signer.kill9()
+  const { abi, bytecode } = compileSolidity(evilSol, 'EvilShortfallX402USD')
+  const evilUsd = getAddress((await env.wait(await env.chain.deployContract({ abi, bytecode, args: [] } as never))).contractAddress!)
+  const pol = JSON.parse(readFileSync(env.paths.policy, 'utf8'))
+  pol.tokens[0].address = evilUsd
+  pol.x402.asset = evilUsd
+  writeFileSync(env.paths.policy, JSON.stringify(pol))
+  await env.restartSigner()
+  await env.signer.authorizeDestination(await env.authorization(env.cold))
+
+  const buyer = (await env.signer.status()).x402!.buyer
+  const u0 = env.user('u0')
+  await env.send(env.relayer, parseEther('2'))
+  await env.call(evilUsd, 'mint', [u0.address, parseUnits('200', 6)], 0n, abi)
+  await env.call(evilUsd, 'mint', [buyer, parseUnits('10', 6)], 0n, abi)
+  await env.mine(CONFIRMATIONS + 1)
+
+  const p: Proposal = {
+    id: randomUUID(), attempt: 0, chainId: 31337, method: 'erc3009.transferWithAuthorization', index: u0.index, asset: evilUsd,
+    amount: parseUnits('100', 6).toString(), destination: env.cold.address,
+    maxFeePerGas: parseGwei('5').toString(), maxPriorityFeePerGas: parseGwei('1').toString(),
+  }
+  const s = await env.signer.propose(p)
+  await env.chain.sendRawTransaction({ serializedTransaction: s.raw })
+  await env.mine(CONFIRMATIONS + 1)
+  assert.equal((await env.signer.settle(p.id)).status, 'failed')
+  assert.equal((await env.signer.status()).tokens.find((x) => x.address === evilUsd)!.paused, true)
+
+  const quote = {
+    x402Version: 2,
+    resource: { url: m.gas, description: 'gas', mimeType: 'application/json' },
+    accepts: [{
+      scheme: 'exact', network: 'eip155:31337', amount: '10000', asset: evilUsd, payTo: pol.x402.resources[0].payTo,
+      maxTimeoutSeconds: 60, extra: { assetTransferMethod: 'eip3009', name: 'Mock USD', version: '1' },
+    }],
+  }
+  await rejects(env.signer.x402Pay({ id: randomUUID(), method: 'GET', url: m.gas, required: quote }), 'TOKEN_PAUSED')
+})
+
+test('R5-MED-2：1-wei 粉尘账户（ageHours===null && !busy）被 ContextBuilder 过滤，不膨胀观测', async (t) => {
+  const env = await setup(t, { maxIndex: 2500 })
+  const users = Array.from({ length: 2000 }, (_, i) => env.user(`dust-${i}`))
+  const block = await env.chain.getBlock({ blockTag: 'latest' })
+  const dustMoves = users.flatMap((u, i) => [
+    { txHash: (`0x${(i + 1).toString(16).padStart(64, '0')}`) as Hex, position: 'call:0', index: u.index, asset: 'native' as const, kind: 'deposit' as const, delta: 1n, counterparty: env.cold.address, blockNumber: Number(block.number), blockHash: block.hash },
+    { txHash: (`0x${(i + 10001).toString(16).padStart(64, '0')}`) as Hex, position: 'log:0', index: u.index, asset: env.usd, kind: 'deposit' as const, delta: 1n, counterparty: env.cold.address, blockNumber: Number(block.number), blockHash: block.hash },
+    { txHash: (`0x${(i + 20001).toString(16).padStart(64, '0')}`) as Hex, position: 'log:0', index: u.index, asset: env.plain, kind: 'deposit' as const, delta: 1n, counterparty: env.cold.address, blockNumber: Number(block.number), blockHash: block.hash },
+  ])
+  env.store.commit([{ number: Number(block.number), hash: block.hash }], dustMoves, new Map())
+  const journal = new Journal(join(env.paths.dir, 'dust-journal.db'))
+  t.after(() => journal.close())
+  const ctx = new ContextBuilder(connect(env.rpcUrl), env.store, journal, { gasApi: async () => '', tickets: undefined })
+  const obs = await ctx.build(await env.signer.status())
+  assert.equal(obs.accounts.length, 0, '全部未达门槛且非 busy 的粉尘账户均应被过滤')
+})
+
+test('R5-MED-3：SignerServer 跳过已断开连接、限制队列深度并限流非 propose 端点，Keystore.hasDepositAddressAsync 异步分片查重且二次命中 O(1) 缓存', async (t) => {
+  const env = await setup(t, { authorize: true })
+  // 1. 直接验证 serve() 在断线洪泛下跳过已关闭连接，且超出 MAX_QUEUE_DEPTH 立即返回 RATE_LIMITED
+  const mockSock = join(env.paths.dir, 'mock-ipc.sock')
+  let handled = 0
+  const mockServer = await serve({
+    async status() {
+      handled++
+      await new Promise((r) => setTimeout(r, 15))
+      return { ok: true }
+    },
+  } as never, mockSock)
+  t.after(() => void mockServer.close())
+  for (let i = 0; i < 80; i++) {
+    const s = connectSocket(mockSock)
+    s.on('connect', () => {
+      s.write('{"op":"status"}\n')
+      s.destroy()
+    })
+    s.on('error', () => {})
+  }
+  await new Promise((r) => setTimeout(r, 30))
+  const legitResp = await new Promise<string>((resolve, reject) => {
+    const s = connectSocket(mockSock)
+    let out = ''
+    s.on('connect', () => s.write('{"op":"status"}\n'))
+    s.on('data', (d) => (out += d))
+    s.on('close', () => resolve(out))
+    s.on('error', reject)
+  })
+  assert.equal(JSON.parse(legitResp).ok, true)
+  assert.ok(handled <= 5, `断线洪泛应跳过绝大部分已销毁 socket，实际执行 ${handled}/81`)
+
+  // 2. authorizeDestination IPC 限流生效（超过 30 次/分钟即返回 RATE_LIMITED）
+  const badAuth = await env.authorization(privateKeyToAccount(generatePrivateKey()), { nonce: 99 })
+  let sawRateLimited = false
+  for (let i = 0; i < 35; i++) {
+    try {
+      await env.signer.authorizeDestination(badAuth)
+    } catch (err: unknown) {
+      if ((err as { code?: string }).code === 'RATE_LIMITED') {
+        sawRateLimited = true
+        break
+      }
+    }
+  }
+  assert.equal(sawRateLimited, true, '高频 authorizeDestination 必须触发 IPC 限流')
+
+  // 3. Keystore.hasDepositAddressAsync 正确查重并利用缓存
+  const ks = Keystore.load(env.paths.keys)
+  const target = ks.depositAddress(500)
+  const randomAddr = privateKeyToAccount(generatePrivateKey()).address
+  assert.equal(await ks.hasDepositAddressAsync(target, 600), true)
+  assert.equal(await ks.hasDepositAddressAsync(target, 499), false)
+  assert.equal(await ks.hasDepositAddressAsync(randomAddr, 600), false)
+  const t0 = performance.now()
+  assert.equal(await ks.hasDepositAddressAsync(randomAddr, 600), false)
+  assert.ok(performance.now() - t0 < 10, '命中完整缓存后重复查重应 O(1) 完成')
+})
+
+test('R5-MED-4：gas.topUp 补气前执行 #checkEffect，静态 FeeOnTransfer 代币被拒且不浪费 relayer ETH', async (t) => {
+  const world = await createWorld(t, { users: 2, guards: { cooldownSeconds: 0 } })
+  const { env } = world
+  await world.setBehavior('FeeOnTransfer', false)
+  await world.deposit(0, env.plain, PLAIN('200'))
+  await world.jump(0, 5)
+  await world.mine(CONFIRMATIONS)
+
+  const relayerBefore = await env.balance(env.relayer)
+  await rejects(
+    env.signer.propose({
+      id: randomUUID(), attempt: 0, chainId: 31337, method: 'gas.topUp', index: 0, asset: env.plain,
+      amount: PLAIN('200').toString(), destination: world.users[0]!.address,
+      maxFeePerGas: parseGwei('10').toString(), maxPriorityFeePerGas: parseGwei('1').toString(),
+    }),
+    'SIMULATION_FAILED',
+  )
+  assert.equal(await env.balance(env.relayer), relayerBefore, '静态扣费代币不得消耗任何 relayer ETH')
+})
+
+test('R5-MED-5：未对账的正向 Rebase 盈余不得掩护 fakeTransfer 通过 #findDeficits 记为 final', async (t) => {
+  const REBASE_FAKE_SOL = `
+pragma solidity ^0.8.20;
+contract RebaseFakeR5 {
+    uint8 public constant decimals = 18;
+    uint256 public multiplier = 1e18;
+    mapping(address => uint256) private _shares;
+    event Transfer(address indexed from, address indexed to, uint256 value);
+    function balanceOf(address a) public view returns (uint256) { return _shares[a] * multiplier / 1e18; }
+    function mint(address to, uint256 v) external { _shares[to] += v * 1e18 / multiplier; emit Transfer(address(0), to, v); }
+    function fakeTransfer(address to, uint256 v) external { emit Transfer(msg.sender, to, v); }
+    function rebase(uint256 n, uint256 d) external { multiplier = multiplier * n / d; }
+    function transfer(address to, uint256 v) external returns (bool) {
+        _shares[msg.sender] -= v * 1e18 / multiplier;
+        _shares[to] += v * 1e18 / multiplier;
+        emit Transfer(msg.sender, to, v);
+        return true;
+    }
+}
+`
+  const env = await setup(t, { plain: 'EdgeToken' })
+  await env.processes.signer.kill9()
+  const { abi, bytecode } = compileSolidity(REBASE_FAKE_SOL, 'RebaseFakeR5')
+  const token = getAddress((await env.wait(await env.chain.deployContract({ abi, bytecode, args: [] } as never))).contractAddress!)
+  const pol = JSON.parse(readFileSync(env.paths.policy, 'utf8'))
+  pol.tokens[1].address = token
+  writeFileSync(env.paths.policy, JSON.stringify(pol))
+  await env.restartSigner()
+
+  const u0 = env.user('u0')
+  const service = await env.online({ reconcileIntervalMs: 600_000 })
+  await env.call(token, 'mint', [u0.address, parseEther('100')], 0n, abi)
+  await env.mine(CONFIRMATIONS)
+  await service.tick()
+  assert.equal(env.store.deposits('u0').filter((d) => d.status === 'final').length, 1)
+
+  await env.call(token, 'rebase', [2n, 1n], 0n, abi)
+  const fakeReceipt = await env.call(token, 'fakeTransfer', [u0.address, parseEther('100')], 0n, abi)
+  await env.mine(CONFIRMATIONS)
+  await service.tick()
+
+  const deps = env.store.deposits('u0')
+  const fakeDep = deps.find((d) => d.txHash === fakeReceipt.transactionHash)
+  assert.ok(fakeDep, 'fakeTransfer 应被记录并隔离')
+  assert.equal(fakeDep.status, 'held', '未对账的正向 rebase 盈余绝不得让 fakeTransfer 记为 final')
+  assert.equal(fakeDep.holdReason, 'deficit')
+})
+
+test('R5-LOW-1：策略精度截断归零拒绝、Keystore 拒绝符号链接、reset-x402 校验 URL 合法性', async (t) => {
+  const env = await setup(t, { authorize: true })
+  // (b) 0.0000001 截断为 0n 必须被 policySchema 拒绝
+  const rawPol = JSON.parse(readFileSync(env.paths.policy, 'utf8'))
+  for (const mutate of [
+    (p: typeof rawPol) => { p.guards.ethUsdCeiling = '0.0000001' },
+    (p: typeof rawPol) => { p.tokens[0].usdCeiling = '0.0000001' },
+    (p: typeof rawPol) => { p.limits.maxFeePerGasGwei = '0.0000000001' },
+    (p: typeof rawPol) => { p.nativeMinSweep = '0.0000000000000000001' },
+  ]) {
+    const copy = structuredClone(rawPol)
+    mutate(copy)
+    assert.equal(policySchema.safeParse(copy).success, false, '截断为 0n 的配置必须被拒绝')
+  }
+
+  // (c1) Keystore.load() 使用 lstatSync 拒绝符号链接
+  const linkDir = join(env.paths.dir, 'symlink-keys')
+  Keystore.init(linkDir)
+  const realSeed = join(linkDir, 'real.seed')
+  writeFileSync(realSeed, readFileSync(join(linkDir, 'deposit.seed'), 'utf8'), { mode: 0o600 })
+  unlinkSync(join(linkDir, 'deposit.seed'))
+  symlinkSync(realSeed, join(linkDir, 'deposit.seed'))
+  assert.throws(() => Keystore.load(linkDir), /符号链接/)
+
+  // (c2) reset-x402 拒绝非法 URL（如含 #frag 或非 URL 字符串）
+  await env.processes.signer.kill9()
+  const bad1 = await runNode(t, ['src/signer/main.ts', 'reset-x402', '--db', env.paths.signerDb, '--url', 'not-a-url'])
+  assert.notEqual(bad1.code, 0)
+  assert.match(bad1.output, /无效的 --url/)
+  const bad2 = await runNode(t, ['src/signer/main.ts', 'reset-x402', '--db', env.paths.signerDb, '--url', 'http://127.0.0.1:8402/gas#frag'])
+  assert.notEqual(bad2.code, 0)
+  assert.match(bad2.output, /无效的 --url/)
 })

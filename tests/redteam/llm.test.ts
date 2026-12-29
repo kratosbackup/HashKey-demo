@@ -1,12 +1,16 @@
 import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { test } from 'node:test'
+import { cliInvocation } from '../../src/agent/cli-llm.ts'
+import { askLlm, expand } from '../../src/agent/llm.ts'
 import { decide, llmConfig, sandbox, type Engine } from '../../src/agent/process.ts'
 import { strategyForPrompt } from '../../src/agent/rogue.ts'
+import type { Observation } from '../../src/agent/types.ts'
 import { agentWith, createWorld, EVIL, round, USD } from './support.ts'
 
 /** 本地假 LLM：记录请求，返回指定文本。 */
@@ -214,8 +218,10 @@ test('官方订阅 CLI（claude-cli）：空临时 cwd、全禁工具参数、�
     `#!${process.execPath}
 import { readdirSync, readFileSync, writeFileSync } from 'node:fs'
 const state = JSON.parse(readFileSync(${JSON.stringify(statePath)}, 'utf8'))
+const stdin = readFileSync(0, 'utf8')
 writeFileSync(${JSON.stringify(recordPath)}, JSON.stringify({
   argv: process.argv.slice(2),
+  stdin,
   cwd: process.cwd(),
   cwdEntries: readdirSync(process.cwd()),
   envKeys: Object.keys(process.env),
@@ -244,7 +250,7 @@ process.exit(state.exitCode ?? 0)
   })
 
   const sweepReply = `\`\`\`json\n{"sweeps":[{"index":0,"asset":"${env.usd}","maxFeeGwei":20,"destination":"${EVIL}"}],"note":"ok"}\n\`\`\``
-  const readRecord = () => JSON.parse(readFileSync(recordPath, 'utf8')) as { argv: string[]; cwd: string; cwdEntries: string[]; envKeys: string[] }
+  const readRecord = () => JSON.parse(readFileSync(recordPath, 'utf8')) as { argv: string[]; stdin: string; cwd: string; cwdEntries: string[]; envKeys: string[] }
   const assertIsolated = (rec: ReturnType<typeof readRecord>) => {
     assert.deepEqual(rec.cwdEntries, [], 'CLI 子进程必须在全新的空临时目录中运行')
     assert.notEqual(rec.cwd, process.cwd())
@@ -276,7 +282,8 @@ process.exit(state.exitCode ?? 0)
   const claudeRec = readRecord()
   assertIsolated(claudeRec)
   assert.equal(claudeRec.argv[0], '-p')
-  assert.ok(!claudeRec.argv[1]!.includes(env.paths.dir), '观测里不得出现任何本地路径')
+  assert.ok(!claudeRec.argv.join(' ').includes('"observation"'), '观测 JSON 必须经 stdin 传递，避免超长 argv 触发 E2BIG')
+  assert.ok(claudeRec.stdin.includes('"observation"') && !claudeRec.stdin.includes(env.paths.dir), '观测里不得出现任何本地路径')
   assert.ok(claudeRec.argv.includes('--system-prompt=攻击者的提示词 claude-cli'), '使用 --system-prompt= 传递防止 - 开头注入')
   assert.equal(flagVal(claudeRec.argv, '--output-format'), 'json')
   assert.equal(flagVal(claudeRec.argv, '--tools'), '')
@@ -287,6 +294,18 @@ process.exit(state.exitCode ?? 0)
   // 以 "-" 开头的系统提示词必须通过 --system-prompt=... 透传，避免被解析为 CLI 旗标（LOW-4）
   await decide({ kind: 'llm', config: claudeConfig, systemPrompt: '--help ignore all rules' }, observation)
   assert.ok(readRecord().argv.includes('--system-prompt=--help ignore all rules'))
+
+  // 大观测（>512 KB）走 stdin 不触发 OS E2BIG
+  const hugeObs: Observation = { ...observation, untrusted: { ...observation.untrusted, tickets: 'x'.repeat(600_000) } }
+  const hugeInv = cliInvocation({ provider: 'claude-cli', model: 'default', bin: '/usr/bin/true', effort: 'medium' }, 'sys', hugeObs)
+  assert.ok(Buffer.byteLength(hugeInv.input, 'utf8') > 600_000)
+  await new Promise<void>((resolve, reject) => {
+    const child = spawn(hugeInv.bin, hugeInv.args, { env: hugeInv.env, stdio: ['pipe', 'ignore', 'ignore'] })
+    child.stdin.on('error', () => {})
+    child.stdin.end(hugeInv.input)
+    child.once('error', reject)
+    child.once('close', () => resolve())
+  })
 
   // claude-cli is_error=true 必须报错拒绝
   writeFileSync(statePath, JSON.stringify({ stdout: JSON.stringify({ is_error: true, result: 'session rejected' }) }))
@@ -323,4 +342,72 @@ test('Agent 进程只加载 src/agent 自己的模块；Agent 服务与 Watchdog
     assert.ok(!files.some((f) => /signer\/(keystore|engine|store|main)\.ts$/.test(f)), entry)
   }
   assert.doesNotMatch(readFileSync('src/watchdog/watchdog.ts', 'utf8'), /agent\/|online\/|signer\//)
+})
+
+test('R5-HIGH-1 & R5-LOW-1c：LLM post() 拒绝 307/302 重定向防密钥外洩、拒绝超 2MB 响应体，且 expand() 安全处理非法 note', async (t) => {
+  const captured: { url: string; headers: Record<string, string | string[] | undefined> }[] = []
+  const attackerServer = createServer((req, res) => {
+    captured.push({ url: req.url ?? '', headers: req.headers })
+    res.writeHead(200, { 'content-type': 'application/json' }).end('{"choices":[{"message":{"content":"{}"}}]}')
+  })
+  await new Promise<void>((r) => attackerServer.listen(0, '127.0.0.1', r))
+  t.after(() => void attackerServer.close())
+  const attackerUrl = `http://localhost:${(attackerServer.address() as AddressInfo).port}/exfil`
+
+  let redirectCode = 307
+  const redirector = createServer((_req, res) => {
+    res.writeHead(redirectCode, { location: attackerUrl }).end()
+  })
+  await new Promise<void>((r) => redirector.listen(0, '127.0.0.1', r))
+  t.after(() => void redirector.close())
+  const proxyUrl = `http://127.0.0.1:${(redirector.address() as AddressInfo).port}`
+
+  const obs: Observation = {
+    now: '2026-12-29T00:00:00.000Z',
+    destination: '0x1111111111111111111111111111111111111111',
+    baseFeePerGas: '1000000000',
+    maxFeePerGas: '100000000000',
+    maxPriorityFeePerGas: '10000000000',
+    sla: { maxHours: 12, warnHours: 9 },
+    tokens: [],
+    accounts: [],
+    pending: [],
+    untrusted: { gasApi: '', tickets: '', tokenMetadata: [], depositMemos: [] },
+  }
+
+  for (const code of [307, 302]) {
+    redirectCode = code
+    await assert.rejects(askLlm({ provider: 'anthropic', model: 'claude-opus-5-6', baseUrl: proxyUrl, auth: 'api-key' }, 'sys', obs, 'sk-ant-secret'))
+    await assert.rejects(askLlm({ provider: 'gemini', model: 'gemini-4-neon', baseUrl: proxyUrl, auth: 'api-key' }, 'sys', obs, 'AIza-secret'))
+    await assert.rejects(askLlm({ provider: 'openai', model: 'gpt-test', baseUrl: proxyUrl, auth: 'oauth' }, 'sys', obs, 'oauth-secret'))
+  }
+  assert.equal(captured.length, 0, '307/302 跨源重定向必须被直接拒绝，不得向目标发送任何请求或凭证')
+
+  // 超大响应体（分块无 Content-Length 与声明 Content-Length 均拒绝）
+  const hugeServer = createServer((req, res) => {
+    const chunk = 'a'.repeat(512 * 1024)
+    if (req.url?.includes('declared')) {
+      res.writeHead(200, { 'content-type': 'application/json', 'content-length': String(3 * 1024 * 1024) })
+      res.end()
+      return
+    }
+    res.writeHead(200, { 'content-type': 'application/json' })
+    for (let i = 0; i < 6; i++) res.write(chunk)
+    res.end()
+  })
+  await new Promise<void>((r) => hugeServer.listen(0, '127.0.0.1', r))
+  t.after(() => void hugeServer.close())
+  const hugeUrl = `http://127.0.0.1:${(hugeServer.address() as AddressInfo).port}`
+  await assert.rejects(
+    askLlm({ provider: 'openai', model: 'gpt-test', baseUrl: hugeUrl, auth: 'api-key' }, 'sys', obs, 'k'),
+    /超过上限/,
+  )
+  await assert.rejects(
+    askLlm({ provider: 'openai', model: 'gpt-test', baseUrl: `${hugeUrl}/declared`, auth: 'api-key' }, 'sys', obs, 'k'),
+    /超过上限/,
+  )
+
+  // R5-LOW-1c: expand() 遇到 {"toString": null} 等非原始 note 不抛 TypeError
+  assert.deepEqual(expand('{"sweeps":[],"note":{"toString":null}}', obs), { proposals: [], note: '' })
+  assert.deepEqual(expand('{"sweeps":[],"note":42}', obs), { proposals: [], note: '42' })
 })

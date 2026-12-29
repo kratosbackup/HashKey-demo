@@ -122,8 +122,8 @@ export class SignerEngine {
     if (this.#policy.guardians.includes(target)) throw reject('冷地址不能是保管人地址')
     if (this.#policy.x402?.resources.some((r) => r.payTo === target)) throw reject('冷地址不能是 x402 收款地址')
     if (this.#policy.tokens.some((t) => t.address === target)) throw reject('冷地址不能是代币合约')
-    // 覆盖全部可签名的序号，包括尚未分配给用户的
-    if (this.#keys.hasDepositAddress(target, this.#policy.maxIndex)) {
+    // 覆盖全部可签名的序号，包括尚未分配给用户的；分片让出事件循环避免高 maxIndex 冻结服务
+    if (await this.#keys.hasDepositAddressAsync(target, this.#policy.maxIndex)) {
       throw reject('冷地址由热种子派生，等于没有冷存储')
     }
 
@@ -478,6 +478,8 @@ export class SignerEngine {
     const { limits } = this.#policy
     const call = transferCall(token, cold, amount)
     const gas = await this.#estimate(source, { call, gasCap: limits.gas.erc20 })
+    // 补 gas 前先预演后续代币转账的真实余额变化，避免给静态 FeeOnTransfer 等异常代币白耗 relayer 原生币
+    await this.#checkEffect(source, token, source, cold, amount, call, gas)
     const nonce = await this.#client.getTransactionCount({ address: source })
     const cost = await this.#cost(call, nonce, gas, fees)
     const balance = await this.#client.getBalance({ address: source })
@@ -542,11 +544,15 @@ export class SignerEngine {
         const settled = await this.#arrival(op, [sig], receipt)
         if (!settled) return failed('收款地址没有收到对应金额')
         if (settled.status === 'settled') {
-          await this.#checkSilentDrain(op, final, {
-            txHash: receipt.transactionHash,
-            blockNumber: Number(receipt.blockNumber),
-            amount: BigInt(settled.received),
-          })
+          if (op.method === 'erc3009.transferWithAuthorization') {
+            await this.#checkSilentDrain(op, final, {
+              txHash: receipt.transactionHash,
+              blockNumber: Number(receipt.blockNumber),
+              amount: BigInt(settled.received),
+            })
+          } else if (op.method === 'erc20.transfer') {
+            await this.#checkErc20SenderDebit(op, sig, receipt)
+          }
         }
         return settled
       }
@@ -615,6 +621,54 @@ export class SignerEngine {
       if (tokenBalance !== null && tokenBalance < op.amount) return false
     }
     return true
+  }
+
+  /**
+   * 核查 erc20.transfer 所在单区块 [blockNumber - 1, blockNumber] 内发送方（充值地址）的余额减少是否超过本系统合法流出。
+   * 防止 TOCTOU 发送方扣费（Sender-Side Tax）代币在给冷地址足额入账的同时多扣充值地址余额转给攻击者。
+   * 不累加未核验的同块 Transfer 入账日志，避免外部 fakeTransfer(from, 1) 误触发熔断；也不影响独立区块发生的负向 rebase。
+   */
+  async #checkErc20SenderDebit(op: Operation, sig: Signature, receipt: TransactionReceipt): Promise<boolean> {
+    if (op.method !== 'erc20.transfer' || op.asset === 'native') return false
+    const token = op.asset
+    const from = this.#keys.depositAddress(op.index)
+    const { blockNumber, blockHash } = receipt
+    if (blockNumber <= 0n) return false
+    const [fromWas, fromNow, block] = await Promise.all([
+      this.#client.readContract({
+        address: token, abi: erc20Abi, functionName: 'balanceOf', args: [from], blockNumber: blockNumber - 1n,
+      }).catch(() => null),
+      this.#client.readContract({
+        address: token, abi: erc20Abi, functionName: 'balanceOf', args: [from], blockNumber,
+      }),
+      this.#client.getBlock({ blockHash, includeTransactions: true }),
+    ])
+    if (fromWas === null) return false
+    let explainedOut = sig.amount
+    const countedOps = new Set<string>([op.id])
+    for (const tx of block.transactions) {
+      if (tx.hash === receipt.transactionHash) continue
+      const own = this.#store.operationByHash(tx.hash)
+      if (
+        own && !countedOps.has(own.operation.id) &&
+        own.operation.index === op.index && own.operation.asset === token && own.operation.method !== 'gas.topUp'
+      ) {
+        const r = await this.#receipt(tx.hash)
+        if (r?.status === 'success' && (await this.#arrived(own.operation, own.signature, r))) {
+          explainedOut += own.signature.amount
+          countedOps.add(own.operation.id)
+        }
+      }
+    }
+    if (fromNow + explainedOut < fromWas) {
+      this.#fault(token, 'shortfall', op.index, op.id, await this.#clock.now())
+      alert(`sender-overdebit:${op.id}`, 'ERC-20 归集所在区块发送方余额减少超过授权转出额，疑似发送方扣费代币，已立即熔断', {
+        id: op.id, asset: token, index: op.index, hash: receipt.transactionHash,
+        fromWas: fromWas.toString(), fromNow: fromNow.toString(), explainedOut: explainedOut.toString(),
+      })
+      return true
+    }
+    return false
   }
 
   /** 在所有 EIP-3009 结算出口执行发送方余额守恒核查；若检测到未解释余额减少则立即按 shortfall 永久熔断。 */

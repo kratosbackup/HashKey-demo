@@ -82,11 +82,14 @@ export class ContextBuilder {
         const balance = this.#ledger.balance(index, token.asset as Asset)
         if (balance <= 0n) continue
         const since = aboveSince(byAccount.get(`${index}:${token.asset}`) ?? [], BigInt(token.threshold))
+        const isBusy = busy.has(index)
+        // 未达最小归集门槛 T 且无在途操作的粉尘账户不会被签名机受理，不纳入观测以防粉尘攻击膨胀上下文
+        if (since === null && !isBusy) continue
         accounts.push({
           index, address, asset: token.asset, balance: balance.toString(),
           ageHours: since === null ? null : Math.max(0, Number(block.timestamp) - (await this.#timestamp(since))) / 3600,
           nativeBalance: this.#ledger.balance(index, 'native').toString(),
-          busy: busy.has(index),
+          busy: isBusy,
           lastRejection: this.#journal.lastRejection(index, token.asset),
         })
       }

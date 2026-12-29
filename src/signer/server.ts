@@ -7,6 +7,30 @@ import type { SignerEngine } from './engine.ts'
 
 const MAX_REQUEST_BYTES = 64 * 1024
 const IDLE_TIMEOUT_MS = 10_000
+const MAX_CONNECTIONS = 64
+const MAX_QUEUE_DEPTH = 64
+const RATE_WINDOW_MS = 60_000
+/** 非 propose 端点的分档 IPC 限流（每分钟），既不影响高频测试与 24h 加速模拟，又阻断失控进程洪泛。 */
+const NON_PROPOSE_LIMITS = {
+  authorizeDestination: 30,
+  x402Pay: 120,
+  readAndSettle: 1_500,
+} as const
+
+type RateBucket = keyof typeof NON_PROPOSE_LIMITS
+
+class SlidingLimiter {
+  readonly #hits: Record<RateBucket, number[]> = { authorizeDestination: [], x402Pay: [], readAndSettle: [] }
+
+  admit(bucket: RateBucket, now = Date.now()): boolean {
+    const list = this.#hits[bucket]
+    const cutoff = now - RATE_WINDOW_MS
+    while (list.length > 0 && list[0]! <= cutoff) list.shift()
+    if (list.length >= NON_PROPOSE_LIMITS[bucket]) return false
+    list.push(now)
+    return true
+  }
+}
 
 /** 只监听 Unix socket（0600，目录 0700），没有任何网络端口。调用方须先持有进程锁。 */
 export async function serve(engine: SignerEngine, socketPath: string): Promise<Server> {
@@ -14,30 +38,52 @@ export async function serve(engine: SignerEngine, socketPath: string): Promise<S
   // 已持有进程锁，残留的 socket 文件只可能来自被 kill 的旧进程
   if (existsSync(socketPath)) unlinkSync(socketPath)
 
-  // 所有请求严格串行：nonce 分配、预算检查与落盘之间不允许交错
+  // 所有请求严格串行：nonce 分配、预算检查与落盘之间不允许交错；限制队列深度并在出队前跳过已断开连接
   let queue: Promise<unknown> = Promise.resolve()
-  const enqueue = (line: string): Promise<Response> => {
-    const result = queue.then(() => handle(engine, line))
-    queue = result
+  let queued = 0
+  const limiter = new SlidingLimiter()
+  const enqueue = (socket: Socket, isClosed: () => boolean, line: string): Promise<Response | null> => {
+    if (queued >= MAX_QUEUE_DEPTH) {
+      return Promise.resolve({ ok: false, code: 'RATE_LIMITED', message: '签名机请求队列已满，请稍后重试' })
+    }
+    queued++
+    const result = queue.then(async (): Promise<Response | null> => {
+      if (isClosed() || socket.destroyed || socket.readableEnded || !socket.writable) return null
+      // 有并发积压时先让出一轮事件循环，确保 libuv 及时收到客户端已断开的 end/close 事件
+      if (queued > 1) await new Promise<void>((r) => setImmediate(r))
+      if (isClosed() || socket.destroyed || socket.readableEnded || !socket.writable) return null
+      return handle(engine, line, limiter)
+    })
+    queue = result.finally(() => { queued-- })
     return result
   }
 
-  const server = createServer({ allowHalfOpen: true }, (socket: Socket) => {
+  const server = createServer((socket: Socket) => {
     let buffer = ''
     let done = false
+    let closed = false
+    const markClosed = () => {
+      closed = true
+      if (!socket.destroyed) socket.destroy()
+    }
     socket.setEncoding('utf8')
     socket.setTimeout(IDLE_TIMEOUT_MS, () => done || socket.destroy())
-    socket.on('error', () => {})
+    socket.on('error', markClosed)
+    socket.on('end', markClosed)
+    socket.on('close', () => { closed = true })
     socket.on('data', (chunk: string) => {
-      if (done) return
+      if (done || closed) return
       buffer += chunk
       if (buffer.length > MAX_REQUEST_BYTES) return socket.destroy()
       const end = buffer.indexOf('\n')
       if (end < 0) return
       done = true
-      void enqueue(buffer.slice(0, end)).then((response) => socket.end(`${toJson(response)}\n`))
+      void enqueue(socket, () => closed, buffer.slice(0, end)).then((response) => {
+        if (response !== null && !closed && !socket.destroyed && socket.writable) socket.end(`${toJson(response)}\n`)
+      })
     })
   })
+  server.maxConnections = MAX_CONNECTIONS
   const mask = process.umask(0o177)
   try {
     await new Promise<void>((resolve, reject) => server.once('error', reject).listen(socketPath, resolve))
@@ -49,7 +95,7 @@ export async function serve(engine: SignerEngine, socketPath: string): Promise<S
   return server
 }
 
-async function handle(engine: SignerEngine, line: string): Promise<Response> {
+async function handle(engine: SignerEngine, line: string, limiter: SlidingLimiter): Promise<Response> {
   try {
     let json: unknown
     try {
@@ -62,6 +108,16 @@ async function handle(engine: SignerEngine, line: string): Promise<Response> {
       throw new Rejection('BAD_REQUEST', parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; '))
     }
     const request = parsed.data
+    if (request.op !== 'propose') {
+      const bucket: RateBucket = request.op === 'authorizeDestination'
+        ? 'authorizeDestination'
+        : request.op === 'x402.pay'
+          ? 'x402Pay'
+          : 'readAndSettle'
+      if (!limiter.admit(bucket)) {
+        throw new Rejection('RATE_LIMITED', `IPC 请求 ${request.op} 频率超过上限`)
+      }
+    }
     switch (request.op) {
       case 'status':
         return { ok: true, result: await engine.status() }

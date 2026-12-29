@@ -83,6 +83,7 @@ export class X402Guard {
     const { x402 } = this.#policy
     if (!x402) throw new Rejection('X402_DISABLED', '策略没有启用 x402 付款')
     const token = this.#policy.tokens.find((t) => t.address === x402.asset)!
+    if (this.#store.paused(token.address)) throw new Rejection('TOKEN_PAUSED', '该代币已熔断，停止 x402 付款，等待人工排查')
 
     // 1. 不访问网络的检查：资源、报价、收款人、金额
     const resource = findResource(x402, request)

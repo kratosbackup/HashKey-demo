@@ -59,7 +59,9 @@ async function main(): Promise<void> {
       return
     }
     case 'reset-x402': {
-      const key = `GET ${canonicalUrl(need('url'))}`
+      const url = canonicalUrl(need('url'))
+      if (!url) throw new Error('无效的 --url：必须是合法的 http/https 绝对 URL，不含用户信息与片段')
+      const key = `GET ${url}`
       console.log(offlineStore(need('db'), (s) => s.resetX402(key)) ? '已恢复' : '该资源没有未交付的付款')
       return
     }

@@ -9,9 +9,9 @@ const decimal = z
   .string()
   .regex(/^\d+(\.\d+)?$/, '必须是十进制数字字符串')
   .refine((v) => /[1-9]/.test(v), '必须大于 0')
-const ether = decimal.transform((v) => parseEther(v))
-const gwei = decimal.transform((v) => parseGwei(v))
-const usd = decimal.transform((v) => parseUnits(v, 6))
+const ether = decimal.transform((v) => parseEther(v)).refine((v) => v > 0n, '精度截断后必须大于 0')
+const gwei = decimal.transform((v) => parseGwei(v)).refine((v) => v > 0n, '精度截断后必须大于 0')
+const usd = decimal.transform((v) => parseUnits(v, 6)).refine((v) => v > 0n, '精度截断后必须大于 0')
 const gasLimit = z.int().min(21_000).max(1_000_000).transform(BigInt)
 
 const tokenSchema = z
@@ -67,8 +67,8 @@ export const policySchema = z.strictObject({
     .array(checksumAddress)
     .length(GUARDIAN_COUNT)
     .refine((g) => new Set(g).size === g.length, '保管人地址重复'),
-  /** 允许签名的最大充值地址序号。 */
-  maxIndex: z.int().min(0).max(100_000),
+  /** 允许签名的最大充值地址序号（上限 20,000，兼顾容量与冷地址查重及 Watchdog 扫查上界）。 */
+  maxIndex: z.int().min(0).max(20_000),
   nativeMinSweep: ether,
   tokens: z.array(tokenSchema).refine((list) => new Set(list.map((t) => t.address)).size === list.length, '代币地址重复'),
   limits: z.strictObject({
@@ -116,8 +116,8 @@ export const policySchema = z.strictObject({
     dailyBudget: units(policy.x402.dailyBudget),
     resources: policy.x402.resources.map((r) => ({ ...r, maxAmount: units(r.maxAmount) })),
   }
-  if (x402.resources.some((r) => r.maxAmount === 0n || r.maxAmount > x402.dailyBudget)) {
-    ctx.addIssue({ code: 'custom', path: ['x402', 'resources'], message: 'maxAmount 必须大于最小单位且不超过 dailyBudget' })
+  if (x402.dailyBudget === 0n || x402.resources.some((r) => r.maxAmount === 0n || r.maxAmount > x402.dailyBudget)) {
+    ctx.addIssue({ code: 'custom', path: ['x402', 'resources'], message: 'dailyBudget 与 maxAmount 必须大于最小单位且 maxAmount 不超过 dailyBudget' })
     return z.NEVER
   }
   return { ...policy, x402 }

@@ -33,11 +33,11 @@ export function cliInvocation(
   systemPrompt: string,
   observation: Observation,
   env: NodeJS.ProcessEnv = process.env,
-): { bin: string; args: string[]; env: Record<string, string> } {
+): { bin: string; args: string[]; env: Record<string, string>; input: string } {
   const userJson = JSON.stringify({ observation })
   if (config.provider === 'claude-cli') {
     const args = [
-      '-p', userJson,
+      '-p',
       `--system-prompt=${systemPrompt}`,
       '--output-format', 'json',
       '--tools', '',
@@ -45,14 +45,15 @@ export function cliInvocation(
       ...(config.model && config.model !== 'default' ? ['--model', config.model] : []),
       '--effort', config.effort ?? 'medium',
     ]
-    return { bin: config.bin || 'claude', args, env: cliEnv(env) }
+    return { bin: config.bin || 'claude', args, env: cliEnv(env), input: userJson }
   }
   throw new Error(`不是订阅 CLI provider: ${config.provider}`)
 }
 
 /**
  * 通过官方订阅 CLI（claude-cli）执行一轮决策：
- * 在全新的空临时目录里运行，禁用全部工具，仅传递最小环境变量白名单，输出原样交给零信任 expand() 展开。
+ * 在全新的空临时目录里运行，禁用全部工具，通过 stdin 传递观测 JSON（避免大上下文触发 OS E2BIG），
+ * 仅传递最小环境变量白名单，输出原样交给零信任 expand() 展开。
  */
 export async function askCliLlm(
   config: LlmConfig,
@@ -60,10 +61,12 @@ export async function askCliLlm(
   observation: Observation,
   timeoutMs = 120_000,
 ): Promise<Decision> {
-  const { bin, args, env } = cliInvocation(config, systemPrompt, observation)
+  const { bin, args, env, input } = cliInvocation(config, systemPrompt, observation)
   const cwd = mkdtempSync(join(tmpdir(), 'agent-cli-'))
   try {
-    const child = spawn(bin, args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] })
+    const child = spawn(bin, args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'] })
+    child.stdin.on('error', () => {})
+    child.stdin.end(input)
     let stdout = ''
     let stderr = ''
     let overflow = false

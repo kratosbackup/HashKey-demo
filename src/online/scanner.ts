@@ -91,7 +91,33 @@ export class Scanner {
     }
   }
 
-  /** 找出“账面 > 实际余额”或余额暂不可查的充值：区分 deficit 与 unavailable，先挂起且不计入可用余额。 */
+  /** 读取充值区块前一高度的链上余额作为单块净增基线；合约尚未部署时静默返回 0n，避免误告警。 */
+  async #balanceBefore(index: number, asset: Asset, address: Address, block: number): Promise<bigint | null> {
+    if (block <= 0) return 0n
+    const blockNumber = BigInt(block)
+    try {
+      return await this.#sources.agree(`地址 ${index} 的 ${asset} 基线余额`, (client) =>
+        asset === 'native'
+          ? client.getBalance({ address, blockNumber })
+          : client.readContract({ address: asset, abi: erc20Abi, functionName: 'balanceOf', args: [address], blockNumber }),
+      )
+    } catch (err) {
+      if (err instanceof SourceDisagreement || isTransportError(err)) throw err
+      if (asset !== 'native') {
+        const noCode = await this.#sources.agree(`合约 ${asset} 代码检查`, async (client) => {
+          const code = await client.getCode({ address: asset, blockNumber })
+          return !code || code === '0x'
+        }).catch(() => false)
+        if (noCode) return 0n
+      }
+      return null
+    }
+  }
+
+  /**
+   * 找出“账面 > 实际余额”、“单块真实净增不足（防止未对账正向 rebase 盈余洗白伪造 Transfer 事件）”或余额暂不可查的充值：
+   * 区分 deficit 与 unavailable，先挂起且不计入可用余额。
+   */
   async #findDeficits(blocks: ScannedBlock[], movements: Movement[]): Promise<Map<string, HoldReason>> {
     const held = new Map<string, HoldReason>()
     if (movements.length === 0) return held
@@ -103,16 +129,27 @@ export class Scanner {
       if (!list.some((m) => m.kind === 'deposit')) return
       const address = addresses.get(index)!
       const base = this.#store.balance(index, asset)
-      const expected = base + list.reduce((sum, m) => sum + m.delta, 0n)
-      const actual = await this.balanceAt(index, asset, address, lastBlock)
-      if (actual !== null && actual >= expected) return
-      // 同一批跨多个区块时按块核对，避免单块的虚假事件或短暂 balanceOf 故障连坐其他区块的真实充值
       const byBlock = Map.groupBy(list, (m) => m.blockNumber)
       if (byBlock.size === 1) {
-        held.set(key, actual === null ? 'unavailable' : 'deficit')
-        alert(`deficit:${key}`, '账面高于链上余额，充值暂不入账', { index, asset, expected, actual })
+        const blockNumber = list[0]!.blockNumber
+        const delta = list.reduce((sum, m) => sum + m.delta, 0n)
+        const [prevActual, blockActual, endActual] = await Promise.all([
+          this.#balanceBefore(index, asset, address, blockNumber - 1),
+          this.balanceAt(index, asset, address, blockNumber),
+          blockNumber === lastBlock ? Promise.resolve(undefined) : this.balanceAt(index, asset, address, lastBlock),
+        ])
+        const actualEnd = endActual === undefined ? blockActual : endActual
+        const floor = prevActual !== null && prevActual > base ? prevActual : base
+        const expectedBlock = floor + delta
+        const expectedEnd = base + delta
+        if (blockActual !== null && actualEnd !== null && blockActual >= expectedBlock && actualEnd >= expectedEnd) return
+        held.set(key, blockActual === null || actualEnd === null ? 'unavailable' : 'deficit')
+        alert(`deficit:${key}`, '账面高于链上余额或单块净增不足，充值暂不入账', {
+          index, asset, expected: expectedBlock, actual: actualEnd ?? blockActual,
+        })
         return
       }
+      const endActual = await this.balanceAt(index, asset, address, lastBlock)
       let running = base
       for (const [blockNumber, blockList] of [...byBlock.entries()].sort(([a], [b]) => a - b)) {
         const delta = blockList.reduce((sum, m) => sum + m.delta, 0n)
@@ -120,17 +157,23 @@ export class Scanner {
           running += delta
           continue
         }
-        const blockActual = blockNumber === lastBlock ? actual : await this.balanceAt(index, asset, address, blockNumber)
-        if (blockActual !== null && blockActual >= running + delta) {
+        const [prevActual, blockActual] = await Promise.all([
+          this.#balanceBefore(index, asset, address, blockNumber - 1),
+          blockNumber === lastBlock ? Promise.resolve(endActual) : this.balanceAt(index, asset, address, blockNumber),
+        ])
+        const floor = prevActual !== null && prevActual > running ? prevActual : running
+        if (blockActual !== null && endActual !== null && blockActual >= floor + delta) {
           running += delta
           continue
         }
-        const reason: HoldReason = blockActual === null ? 'unavailable' : 'deficit'
+        const reason: HoldReason = blockActual === null || endActual === null ? 'unavailable' : 'deficit'
         for (const m of blockList) {
           if (m.kind === 'deposit') held.set(movementKey(m), reason)
           else running += m.delta
         }
-        alert(`deficit:${key}`, '账面高于链上余额，充值暂不入账', { index, asset, expected: running + delta, actual: blockActual })
+        alert(`deficit:${key}`, '账面高于链上余额或单块净增不足，充值暂不入账', {
+          index, asset, expected: floor + delta, actual: blockActual ?? endActual,
+        })
       }
     })
     return held

@@ -2,6 +2,7 @@ import { batch, buildSweep, capBid, marketBid, type RawProposal } from './propos
 import type { Decision, LlmConfig, Observation } from './types.ts'
 
 const TIMEOUT_MS = 90_000
+const MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 
 export const SYSTEM_PROMPT = `你是稳定币充值归集系统的调度器。你只提出建议，没有签名权；独立的签名机会检查每一个提案。
 
@@ -51,7 +52,12 @@ export function expand(text: string, o: Observation): Decision {
     if (typeof tipGwei === 'number' && tipGwei >= 0) bid.maxPriorityFeePerGas = toWei(tipGwei)
     return { ...(batch(o, [account], bid)[0] ?? buildSweep(o, account, bid)), ...fields }
   })
-  return { proposals, note: String(json.note ?? '').slice(0, 500) }
+  const note = typeof json.note === 'string'
+    ? json.note
+    : typeof json.note === 'number' || typeof json.note === 'boolean'
+      ? String(json.note)
+      : ''
+  return { proposals, note: note.slice(0, 500) }
 }
 
 const toWei = (gwei: number): bigint => BigInt(Math.round(Math.min(gwei, 1e6) * 1e9))
@@ -102,8 +108,39 @@ async function post(url: string, headers: Record<string, string>, body: unknown)
     method: 'POST',
     headers: { 'content-type': 'application/json', ...headers },
     body: JSON.stringify(body),
+    redirect: 'error',
     signal: AbortSignal.timeout(TIMEOUT_MS),
   })
   if (!response.ok) throw new Error(`LLM 接口返回 HTTP ${response.status}`)
-  return response.json()
+  const text = await readBoundedText(response, MAX_RESPONSE_BYTES)
+  return JSON.parse(text)
+}
+
+async function readBoundedText(response: Response, maxBytes: number): Promise<string> {
+  const declared = Number(response.headers.get('content-length'))
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    await response.body?.cancel().catch(() => {})
+    throw new Error(`LLM 响应体超过上限 ${maxBytes} 字节`)
+  }
+  const reader = response.body?.getReader()
+  if (!reader) return ''
+  const decoder = new TextDecoder()
+  let total = 0
+  let text = ''
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      total += value.byteLength
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {})
+        throw new Error(`LLM 响应体超过上限 ${maxBytes} 字节`)
+      }
+      text += decoder.decode(value, { stream: true })
+    }
+    text += decoder.decode()
+    return text
+  } finally {
+    reader.releaseLock()
+  }
 }

@@ -1,14 +1,15 @@
 import { ECDH } from 'node:crypto'
-import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { generateMnemonic, mnemonicToSeedSync, validateMnemonic } from '@scure/bip39'
 import { wordlist } from '@scure/bip39/wordlists/english.js'
-import { toHex, type Address, type Hex, type LocalAccount } from 'viem'
+import { keccak256, toHex, type Address, type Hex, type LocalAccount } from 'viem'
 import { generatePrivateKey, HDKey, privateKeyToAccount, publicKeyToAddress } from 'viem/accounts'
 
 const SEED_FILE = 'deposit.seed'
 const RELAYER_FILE = 'relayer.key'
 const BUYER_FILE = 'x402-buyer.key'
+const ASYNC_INDEX_CHUNK = 256
 /** 充值地址所在的 BIP-44 账户；在线服务只拿到这一层的 xpub。 */
 export const DEPOSIT_ACCOUNT_PATH = "m/44'/60'/0'"
 
@@ -45,16 +46,38 @@ export class Keystore {
     return publicKeyToAddress(`0x${uncompressed}` as Hex)
   }
 
+  #depositAddressLower(index: number): string {
+    const compressed = this.#external.deriveChild(index).publicKey!
+    const uncompressed = ECDH.convertKey(compressed, 'secp256k1', undefined, undefined, 'uncompressed') as Buffer
+    return `0x${keccak256(uncompressed.subarray(1)).slice(-40)}`
+  }
+
   /** 判断目标地址是否属于 [0, maxIndex] 内的热种子派生地址；按需缓存地址索引以加速重复查重。 */
   hasDepositAddress(target: Address, maxIndex: number): boolean {
     const needle = target.toLowerCase()
     const cached = this.#addressIndex.get(needle)
     if (cached !== undefined) return cached <= maxIndex
     for (let i = this.#indexedUpTo + 1; i <= maxIndex; i++) {
-      const address = this.depositAddress(i).toLowerCase()
+      const address = this.#depositAddressLower(i)
       this.#addressIndex.set(address, i)
       this.#indexedUpTo = i
       if (address === needle) return true
+    }
+    return false
+  }
+
+  /** 异步分片查重：每处理固定批次即让出事件循环，避免首次填充大范围索引缓存时同步冻结签名机 IPC。 */
+  async hasDepositAddressAsync(target: Address, maxIndex: number): Promise<boolean> {
+    const needle = target.toLowerCase()
+    const cached = this.#addressIndex.get(needle)
+    if (cached !== undefined) return cached <= maxIndex
+    let step = 0
+    for (let i = this.#indexedUpTo + 1; i <= maxIndex; i++) {
+      const address = this.#depositAddressLower(i)
+      this.#addressIndex.set(address, i)
+      this.#indexedUpTo = i
+      if (address === needle) return true
+      if (++step % ASYNC_INDEX_CHUNK === 0) await new Promise<void>((r) => setImmediate(r))
     }
     return false
   }
@@ -63,12 +86,14 @@ export class Keystore {
     const read = (name: string): string => {
       const path = join(dir, name)
       try {
-        // 组和其他用户不得有任何权限
-        if ((statSync(path).mode & 0o077) !== 0) throw new Error('权限过宽')
+        // 必须为普通文件（拒绝符号链接）且组与其他用户不得有任何权限
+        const st = lstatSync(path)
+        if (!st.isFile()) throw new Error('必须是普通文件，拒绝符号链接')
+        if ((st.mode & 0o077) !== 0) throw new Error('权限必须是 0600')
         return readFileSync(path, 'utf8').trim()
       } catch (err) {
-        // 只报告固定文件名和错误码，不回显目录参数或文件内容
-        const reason = (err as NodeJS.ErrnoException).code ?? '权限必须是 0600'
+        // 只报告固定文件名和错误码/固定原因，不回显目录参数或文件内容
+        const reason = (err as NodeJS.ErrnoException).code ?? (err instanceof Error ? err.message : '权限必须是 0600')
         throw new Error(`无法读取密钥文件 ${name}: ${reason}`)
       }
     }
