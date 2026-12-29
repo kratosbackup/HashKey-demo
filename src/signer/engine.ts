@@ -58,6 +58,8 @@ interface Draft {
   call: Call
   gasCap: bigint
   authNonce: Hex | null
+  sourceBalance: bigint
+  startBlock: number
 }
 
 /**
@@ -167,6 +169,22 @@ export class SignerEngine {
   }
 
   async #propose(p: Proposal): Promise<SignedOperation> {
+    const existing = this.#store.operation(p.id)
+    const signatures = existing ? this.#store.signatures(p.id) : []
+    const fingerprint = JSON.stringify(p)
+    const replay = signatures.find((s) => s.attempt === p.attempt)
+
+    // 仅豁免当前处于未决（open/reorged）状态的精确 (id, attempt) 崩溃恢复重放，避免重启恢复撞上 R19 限流造成全局 relayer nonce 死锁；
+    // 所有新提案与已结案（settled/failed/suspended）操作的重放一律先走 R19 限流。
+    if (replay && (existing!.status === 'open' || existing!.status === 'reorged')) {
+      if (replay.proposal !== fingerprint) throw new Rejection('ID_REUSED', '同一 id 与 attempt 对应了不同的提案')
+      const cold = await this.destination()
+      if (existing!.method !== 'gas.topUp' && replay.destination !== cold?.address) {
+        throw new Rejection('DESTINATION_SUPERSEDED', '冷地址已变更，请用下一个 attempt 重新提案')
+      }
+      return { hash: replay.hash, raw: replay.raw, amount: replay.amount.toString() }
+    }
+
     const now = await this.#clock.now()
     const { guards } = this.#policy
     if (!this.#store.admitProposal(now, HOUR_MS, guards.maxProposalsPerHour)) {
@@ -174,12 +192,7 @@ export class SignerEngine {
       throw new Rejection('RATE_LIMITED', '一小时内的提案数已达上限')
     }
     const cold = await this.destination()
-    const existing = this.#store.operation(p.id)
-    const signatures = existing ? this.#store.signatures(p.id) : []
-    const fingerprint = JSON.stringify(p)
 
-    // 幂等重放：崩溃后重试必须得到同一份签名；但冷地址变更后，不再交出付往旧地址的签名
-    const replay = signatures.find((s) => s.attempt === p.attempt)
     if (replay) {
       if (replay.proposal !== fingerprint) throw new Rejection('ID_REUSED', '同一 id 与 attempt 对应了不同的提案')
       if (existing!.method !== 'gas.topUp' && replay.destination !== cold?.address) {
@@ -270,10 +283,11 @@ export class SignerEngine {
       : {
           id: p.id, method, index: p.index, asset: p.asset, amount, sender, nonce,
           authNonce: draft.authNonce,
-          startBlock: Number(await this.#client.getBlockNumber()),
+          startBlock: draft.startBlock,
           status: 'open', topUp: nextTopUp,
           budget: nextBudget,
           fee: nextFee,
+          sourceBalance: draft.sourceBalance,
           signedAt: now,
           openedAt: now,
         }
@@ -312,7 +326,7 @@ export class SignerEngine {
       if (this.#store.pendingOperations().some((o) => o.index === p.index)) throw new Rejection('INDEX_BUSY', '该地址有未结算的操作')
       return
     }
-    if (existing.status !== 'open') throw new Rejection('OPERATION_CLOSED', '操作已结束')
+    if (existing.status !== 'open' && existing.status !== 'reorged') throw new Rejection('OPERATION_CLOSED', '操作已结束')
     if (p.attempt !== last!.attempt + 1) throw new Rejection('ATTEMPT_OUT_OF_ORDER', 'attempt 必须连续')
     if (existing.method !== method || existing.index !== p.index || existing.asset !== p.asset || existing.amount !== BigInt(p.amount)) {
       throw new Rejection('ID_REUSED', '替换交易不能改变方法、地址、资产或数量')
@@ -334,29 +348,31 @@ export class SignerEngine {
     p: Proposal,
   ): Promise<Draft> {
     const { gas } = this.#policy.limits
+    const latest = await this.#client.getBlock({ blockTag: 'latest' })
+    const startBlock = Number(latest.number)
     if (method === 'native.transfer') {
-      if ((await this.#client.getBalance({ address: source.address })) < amount) throw new Rejection('INSUFFICIENT_BALANCE', '原生币余额不足')
+      const balance = await this.#client.getBalance({ address: source.address, blockNumber: latest.number })
+      if (balance < amount) throw new Rejection('INSUFFICIENT_BALANCE', '原生币余额不足')
       // 手续费从余额里扣，估算阶段用 1 wei
-      return { account: source, call: { to: recipient, value: 1n, data: '0x' }, gasCap: gas.native, authNonce: null }
+      return { account: source, call: { to: recipient, value: 1n, data: '0x' }, gasCap: gas.native, authNonce: null, sourceBalance: balance, startBlock }
     }
 
     const balance = await this.#read(() =>
-      this.#client.readContract({ address: token!.address, abi: erc20Abi, functionName: 'balanceOf', args: [source.address] }),
+      this.#client.readContract({ address: token!.address, abi: erc20Abi, functionName: 'balanceOf', args: [source.address], blockNumber: latest.number }),
     )
     if (balance < amount) throw new Rejection('INSUFFICIENT_BALANCE', '代币余额不足')
 
     if (method === 'gas.topUp') {
-      return { account: this.#keys.relayer, call: { to: recipient, value: 0n, data: '0x' }, gasCap: gas.topUp, authNonce: null }
+      return { account: this.#keys.relayer, call: { to: recipient, value: 0n, data: '0x' }, gasCap: gas.topUp, authNonce: null, sourceBalance: balance, startBlock }
     }
     if (method === 'erc20.transfer') {
-      return { account: source, call: transferCall(token!, recipient, amount), gasCap: gas.erc20, authNonce: null }
+      return { account: source, call: transferCall(token!, recipient, amount), gasCap: gas.erc20, authNonce: null, sourceBalance: balance, startBlock }
     }
 
     const authNonce = existing?.authNonce ?? (await this.#authorizationNonce(token!, source.address, p))
-    const { timestamp } = await this.#client.getBlock({ blockTag: 'latest' })
     const typedData = transferTypedData(token!.address, token!.domain!, {
       from: source.address, to: recipient, value: amount.toString(), validAfter: '0',
-      validBefore: (timestamp + BigInt(this.#policy.authorizationTtlSeconds)).toString(), nonce: authNonce,
+      validBefore: (latest.timestamp + BigInt(this.#policy.authorizationTtlSeconds)).toString(), nonce: authNonce,
     })
     const { message } = typedData
     const signature = parseSignature(await source.signTypedData!(typedData))
@@ -368,7 +384,7 @@ export class SignerEngine {
         27 + signature.yParity, signature.r, signature.s,
       ],
     })
-    return { account: this.#keys.relayer, call: { to: token!.address, value: 0n, data }, gasCap: gas.eip3009, authNonce }
+    return { account: this.#keys.relayer, call: { to: token!.address, value: 0n, data }, gasCap: gas.eip3009, authNonce, sourceBalance: balance, startBlock }
   }
 
   /**
@@ -389,7 +405,7 @@ export class SignerEngine {
   }
 
   /** 预演并估算 gas；预演失败就不签名。 */
-  async #estimate(sender: Address, draft: Draft): Promise<bigint> {
+  async #estimate(sender: Address, draft: Pick<Draft, 'call' | 'gasCap'>): Promise<bigint> {
     const { call, gasCap } = draft
     const estimate = await this.#read(async () => {
       if (call.data !== '0x') {
@@ -461,7 +477,7 @@ export class SignerEngine {
   async #topUpAmount(token: TokenPolicy, source: Address, cold: Address, amount: bigint, fees: Fees): Promise<bigint> {
     const { limits } = this.#policy
     const call = transferCall(token, cold, amount)
-    const gas = await this.#estimate(source, { account: this.#keys.relayer, call, gasCap: limits.gas.erc20, authNonce: null })
+    const gas = await this.#estimate(source, { call, gasCap: limits.gas.erc20 })
     const nonce = await this.#client.getTransactionCount({ address: source })
     const cost = await this.#cost(call, nonce, gas, fees)
     const balance = await this.#client.getBalance({ address: source })
@@ -526,9 +542,16 @@ export class SignerEngine {
       // relayer 的交易失败，可能是别人抢先提交了同一份授权：钱仍然只会到冷地址
       const authorized = await this.#authorizationResult(op, signatures, final)
       if (authorized) return authorized
+      // 不轻信代币自报的 authorizationState == false：若充值地址出现未解释余额减少（静默盗币），立即按 shortfall 熔断
+      if (await this.#detectSilentDrain(op, final)) {
+        this.#fault(op.asset as Address, 'shortfall', op.index, op.id, await this.#clock.now())
+        alert(`silent-drain:${op.id}`, 'EIP-3009 授权未正常结算但充值地址余额异常减少，已立即熔断代币', { id: op.id, asset: op.asset, index: op.index })
+        return failed('充值地址余额异常减少，疑似恶意代币静默盗币')
+      }
       await this.#reverted(op, sig, receipt)
-      // EIP-3009 授权在 validBefore 之前仍可被任意 EOA 上链执行，不得提前结案或释放 inFlight 敞口
-      if (await this.#authorizationStillValid(op, signatures, final)) return { status: 'pending' }
+      // EIP-3009 授权在 validBefore 之前仍可被任意 EOA 上链执行，绝不得提前 failed 释放敞口；
+      // 转为 suspended 持续占用 LIVE 敞口与预算，同时释放 INDEX_BUSY，使重组/冷地址轮换后可用新 relayer nonce 复用同一 authNonce 立即完成归集。
+      if (await this.#authorizationStillValid(op, signatures, final)) return { status: 'suspended' }
       return failed('交易执行失败')
     }
 
@@ -536,8 +559,21 @@ export class SignerEngine {
     if (mined > op.nonce) {
       const authorized = await this.#authorizationResult(op, signatures, final)
       if (authorized) return authorized
-      if (await this.#authorizationStillValid(op, signatures, final)) return { status: 'pending' }
+      if (await this.#detectSilentDrain(op, final)) {
+        this.#fault(op.asset as Address, 'shortfall', op.index, op.id, await this.#clock.now())
+        alert(`silent-drain:${op.id}`, 'EIP-3009 授权未正常结算但充值地址余额异常减少，已立即熔断代币', { id: op.id, asset: op.asset, index: op.index })
+        return failed('充值地址余额异常减少，疑似恶意代币静默盗币')
+      }
+      if (await this.#authorizationStillValid(op, signatures, final)) return { status: 'suspended' }
       return failed('nonce 被其他交易占用')
+    }
+    // 即使 relayer 交易尚未上链，若外部已借授权静默盗走资金且未置 authorizationState，也立刻熔断（仍保持 pending 锁住 relayer nonce 与敞口）
+    if (op.method === 'erc3009.transferWithAuthorization' && op.authNonce && op.asset !== 'native') {
+      const from = this.#keys.depositAddress(op.index)
+      if (!(await this.#authorizationUsed(op.asset, from, op.authNonce)) && (await this.#detectSilentDrain(op, final))) {
+        this.#fault(op.asset, 'shortfall', op.index, op.id, await this.#clock.now())
+        alert(`silent-drain:${op.id}`, 'EIP-3009 授权未上链但充值地址余额异常减少，已立即熔断代币', { id: op.id, asset: op.asset, index: op.index })
+      }
     }
     return { status: (await this.#executable(op, signatures)) ? 'pending' : 'suspended' }
   }
@@ -561,10 +597,90 @@ export class SignerEngine {
     if (op.sender === this.#keys.relayer.address) return true
     if ((await this.#client.getTransactionCount({ address: op.sender })) > op.nonce) return true
     const balance = await this.#client.getBalance({ address: op.sender })
-    return signatures.some((s) => {
+    const enoughEth = signatures.some((s) => {
       const tx = parseTransaction(s.raw)
       return balance >= (tx.value ?? 0n) + tx.gas! * s.maxFeePerGas
     })
+    if (!enoughEth) return false
+    if (op.method === 'erc20.transfer' && op.asset !== 'native') {
+      const tokenBalance = await this.#client.readContract({
+        address: op.asset, abi: erc20Abi, functionName: 'balanceOf', args: [op.sender],
+      }).catch(() => null)
+      if (tokenBalance !== null && tokenBalance < op.amount) return false
+    }
+    return true
+  }
+
+  /**
+   * 核查 EIP-3009 操作在 [startBlock, final] 期间充值地址是否存在未经本系统合法归集（且真实到达授权冷地址）解释的余额减少。
+   * 防止恶意代币在外部执行授权盗币时故意不写 authorizationState、不发 AuthorizationUsed，待过期后骗取敞口释放。
+   * 仅当当前主链已最终确认至 op.startBlock 之后才核查，且按当前主链逐笔核验同账户其他操作（含尚未重新 settle 的重组操作）的真实到账，避免正常重组误熔断。
+   */
+  async #detectSilentDrain(op: Operation, final: number): Promise<boolean> {
+    if (op.method !== 'erc3009.transferWithAuthorization' || op.asset === 'native') return false
+    if (op.startBlock > final) return false
+    const token = op.asset
+    const from = this.#keys.depositAddress(op.index)
+    const balStart = await this.#client.readContract({
+      address: token, abi: erc20Abi, functionName: 'balanceOf', args: [from], blockNumber: BigInt(op.startBlock),
+    }).catch(() => null)
+    if (balStart === null) return false
+    const balFinal = await this.#client.readContract({
+      address: token, abi: erc20Abi, functionName: 'balanceOf', args: [from], blockNumber: BigInt(final),
+    })
+
+    let incoming = 0n
+    let explainedOutflow = 0n
+    if (final > op.startBlock) {
+      const fromBlock = BigInt(op.startBlock + 1)
+      const toBlock = BigInt(final)
+      const [inLogs, authEvents] = await Promise.all([
+        this.#client.getContractEvents({
+          address: token, abi: erc20Abi, eventName: 'Transfer', args: { to: from }, fromBlock, toBlock, strict: true,
+        }),
+        this.#client.getContractEvents({
+          address: token, abi: eip3009Abi, eventName: 'AuthorizationUsed', args: { authorizer: from }, fromBlock, toBlock, strict: true,
+        }),
+      ])
+      for (const l of inLogs) {
+        if (!sameAddress(l.args.from, from)) incoming += l.args.value
+      }
+      const countedAuth = new Set<string>()
+      const countedTx = new Set<string>()
+      for (const other of this.#store.operationsForAccount(op.index, token, op.id)) {
+        const otherAuth = other.authNonce?.toLowerCase() ?? null
+        if (otherAuth && countedAuth.has(otherAuth)) continue
+        const otherSigs = this.#store.signatures(other.id)
+        let matched = false
+        for (const sig of otherSigs) {
+          const txKey = sig.hash.toLowerCase()
+          if (countedTx.has(txKey)) continue
+          const r = await this.#receipt(sig.hash)
+          if (r?.status === 'success' && Number(r.blockNumber) > op.startBlock && Number(r.blockNumber) <= final) {
+            if (await this.#arrived(other, sig, r)) {
+              explainedOutflow += sig.amount
+              countedTx.add(txKey)
+              if (otherAuth) countedAuth.add(otherAuth)
+              matched = true
+              break
+            }
+          }
+        }
+        if (matched || !otherAuth) continue
+        const ev = authEvents.find((e) => e.args.nonce.toLowerCase() === otherAuth)
+        if (!ev) continue
+        const r = await this.#receipt(ev.transactionHash)
+        if (r?.status !== 'success') continue
+        for (const sig of otherSigs) {
+          if (await this.#arrived(other, sig, r)) {
+            explainedOutflow += sig.amount
+            countedAuth.add(otherAuth)
+            break
+          }
+        }
+      }
+    }
+    return balFinal + explainedOutflow < balStart + incoming
   }
 
   /** EIP-3009 授权尚未在最终区块消费且最终区块时间仍早于任一 attempt 的 validBefore 时，授权仍可执行。 */
@@ -594,7 +710,9 @@ export class SignerEngine {
     if (!event) return { status: 'pending' }
     // 重组后新旧操作可能共用一个授权 nonce，同一份授权只能归属其中一个；
     // 但外部 Multicall 将不同授权打包进同一笔交易时，各操作按 (asset, authNonce) 独立归属，互不排斥。
-    if (this.#store.claimedAuthorizationByOther(op.id, op.asset, op.authNonce, event.transactionHash)) return null
+    if (this.#store.claimedAuthorizationByOther(op.id, op.asset, op.authNonce, event.transactionHash)) {
+      return { status: 'failed', reason: '授权已由其他操作结算', blockNumber: final }
+    }
     return (await this.#arrival(op, signatures, (await this.#receipt(event.transactionHash))!)) ?? {
       status: 'failed', reason: '收款地址没有收到对应金额', blockNumber: final,
     }

@@ -1,3 +1,4 @@
+import { parseTransaction } from 'viem'
 import type { Sources } from '../online/sources.ts'
 import { crashpoint } from '../shared/crashpoint.ts'
 import { alert, errorMessage, log } from '../shared/log.ts'
@@ -62,7 +63,7 @@ export class Dispatcher {
   }
 
   /** 请求签名、落盘、广播；对同一 attempt 可以安全地重复执行。返回拒绝码，成功为 null。 */
-  async #sign(p: Proposal): Promise<string | null> {
+  async #sign(p: Proposal, depth = 0): Promise<string | null> {
     try {
       const signed = await this.#signer.propose(p)
       crashpoint('agent:before-store-signature')
@@ -73,6 +74,28 @@ export class Dispatcher {
       return null
     } catch (err) {
       if (!(err instanceof Rejection) || err.code === 'INTERNAL') throw err
+      if (err.code === 'RATE_LIMITED') {
+        if (p.attempt > 0) this.#journal.reject(p, err.code)
+        alert(`rate-limited:${p.id}`, '签名机触发频率限制，保留未决操作稍后重试', { id: p.id, attempt: p.attempt })
+        return err.code
+      }
+      if (err.code === 'DESTINATION_SUPERSEDED') {
+        const latest = await this.#signer.status()
+        if (!latest.destination) {
+          alert(`moved:${p.id}`, '冷地址已变更且当前无有效冷地址，等待处理', { id: p.id })
+          return err.code
+        }
+        const baseFee = await this.#sources.latestBaseFee()
+        const next = bump(p, latest, baseFee)
+        if (!next) {
+          alert(`moved:${p.id}`, '冷地址已变更但加价会超过策略上限，等待处理', { id: p.id })
+          return err.code
+        }
+        next.destination = latest.destination.address
+        this.#journal.record(next)
+        if (depth < 2) return await this.#sign(next, depth + 1)
+        return err.code
+      }
       this.#journal.reject(p, err.code)
       return err.code
     }
@@ -128,12 +151,19 @@ export class Dispatcher {
       case 'suspended':
         return this.#journal.conclude(op.id, 'suspended')
       case 'pending': {
-        const indexBusy = this.#journal.operations('open').some(
+        const active = this.#journal.operations('open').find(
           (o) => o.id !== op.id && this.#journal.attempts(o.id)[0]?.proposal.index === last.proposal.index,
         )
+        const indexBusy = active !== undefined
         const relayed = last.proposal.method === 'gas.topUp' || last.proposal.method === 'erc3009.transferWithAuthorization'
+        const activeLast = active ? this.#journal.attempts(active.id).findLast((a) => a.raw !== null) : undefined
+        const blocksActiveNonce = Boolean(
+          indexBusy && !relayed && last.raw && activeLast?.raw &&
+          (activeLast.proposal.method === 'native.transfer' || activeLast.proposal.method === 'erc20.transfer') &&
+          parseTransaction(last.raw).nonce! < parseTransaction(activeLast.raw).nonce!,
+        )
         if (op.status !== 'open') {
-          if (indexBusy && !relayed) {
+          if (indexBusy && !relayed && !blocksActiveNonce) {
             log.warn('同地址已有活跃操作，跳过重播已挂起的旧签名', { id: op.id, method: last.proposal.method, index: last.proposal.index })
             return
           }

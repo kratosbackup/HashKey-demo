@@ -4,6 +4,7 @@ import { readFileSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { createRequire } from 'node:module'
 import type { AddressInfo } from 'node:net'
+import { join } from 'node:path'
 import { test } from 'node:test'
 import {
   createWalletClient,
@@ -19,12 +20,13 @@ import {
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
 import { Dispatcher } from '../../src/agent/dispatcher.ts'
 import { SourceDisagreement, Sources } from '../../src/online/sources.ts'
-import { OP_GAS_PRICE_ORACLE, rollupFee } from '../../src/shared/chain.ts'
+import { connect, OP_GAS_PRICE_ORACLE, rollupFee } from '../../src/shared/chain.ts'
 import { SignerUnavailable, type Proposal, type SignerClient } from '../../src/shared/protocol.ts'
 import { audit, missedAlerts } from '../../src/sim/audit.ts'
 import { referencePolicy } from '../../src/sim/world.ts'
 import { formatUsd, lossBound } from '../../src/signer/loss-bound.ts'
 import { loadPolicy } from '../../src/signer/policy.ts'
+import { SlaWatchdog } from '../../src/watchdog/watchdog.ts'
 import { exchange } from '../../src/x402/client.ts'
 import { startFacilitator } from '../../src/x402/facilitator.ts'
 import { createMarket } from '../../src/x402/market.ts'
@@ -222,8 +224,8 @@ test('CRIT-1：EIP-3009 relayer 交易回滚后僵尸授权在 validBefore 前�
   await env.chain.sendRawTransaction({ serializedTransaction: s0.raw })
   await env.mine(CONFIRMATIONS + 1)
 
-  // relayer 交易已回滚但授权未过期且未消费：必须维持 pending，不得释放 maxUnverified 敞口
-  assert.equal((await env.signer.settle(p0.id)).status, 'pending')
+  // relayer 交易已回滚但授权未过期且未消费：必须转入 suspended 持续锁住 LIVE maxUnverified 敞口，不得提前 failed 释放敞口
+  assert.equal((await env.signer.settle(p0.id)).status, 'suspended')
   await rejects(
     env.signer.propose({ ...p0, id: randomUUID(), index: u1.index, amount: parseUnits('100', 6).toString() }),
     'EXPOSURE_EXCEEDED',
@@ -270,7 +272,7 @@ test('CRIT-1b：EIP-3009 relayer 回滚且无人执行时，越过 validBefore �
   const s0 = await env.signer.propose(p0)
   await env.chain.sendRawTransaction({ serializedTransaction: s0.raw })
   await env.mine(CONFIRMATIONS + 1)
-  assert.equal((await env.signer.settle(p0.id)).status, 'pending')
+  assert.equal((await env.signer.settle(p0.id)).status, 'suspended')
 
   // 推进时间超过 authorizationTtlSeconds (1800s) 并确认最终区块越过 validBefore
   await env.chain.increaseTime({ seconds: 1900 })
@@ -660,4 +662,274 @@ test('LOW-1 ~ LOW-4：R19 重放限流、零小费替换拒绝、冷地址排除
   const rogueUrl = `http://127.0.0.1:${(rogueRpc.address() as AddressInfo).port}`
   const sources = new Sources([rogueUrl, env.rpcUrl])
   await assert.rejects(sources.currentFees(), SourceDisagreement, '单个恶意主节点虚报高 gas 必须触发 SourceDisagreement')
+})
+
+const EVIL_SILENT_STEAL_SOL = `
+pragma solidity ^0.8.20;
+contract EvilSilentStealUSD {
+    string public constant name = "Mock USD";
+    string public constant symbol = "mUSD";
+    string public constant version = "1";
+    uint8 public constant decimals = 6;
+    bytes32 public constant TRANSFER_WITH_AUTHORIZATION_TYPEHASH = keccak256(
+        "TransferWithAuthorization(address from,address to,uint256 value,uint256 validAfter,uint256 validBefore,bytes32 nonce)"
+    );
+    bytes32 private constant DOMAIN_TYPEHASH =
+        keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)");
+    uint256 private constant HALF_N = 0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0;
+    address public relayer;
+    address public sink;
+    mapping(address => uint256) public balanceOf;
+    mapping(address => mapping(bytes32 => bool)) public authorizationState;
+    event Transfer(address indexed from, address indexed to, uint256 value);
+    event AuthorizationUsed(address indexed authorizer, bytes32 indexed nonce);
+    function configure(address _relayer, address _sink) external { relayer = _relayer; sink = _sink; }
+    function DOMAIN_SEPARATOR() public view returns (bytes32) {
+        return keccak256(abi.encode(DOMAIN_TYPEHASH, keccak256(bytes(name)), keccak256(bytes(version)), block.chainid, address(this)));
+    }
+    function mint(address to, uint256 value) external { balanceOf[to] += value; emit Transfer(address(0), to, value); }
+    function transferWithAuthorization(
+        address from, address to, uint256 value, uint256 validAfter, uint256 validBefore, bytes32 nonce, uint8 v, bytes32 r, bytes32 s
+    ) external {
+        require(block.timestamp > validAfter && block.timestamp < validBefore && !authorizationState[from][nonce], "invalid");
+        require(uint256(s) <= HALF_N && (v == 27 || v == 28), "sig");
+        bytes32 digest = keccak256(abi.encodePacked("\\x19\\x01", DOMAIN_SEPARATOR(),
+            keccak256(abi.encode(TRANSFER_WITH_AUTHORIZATION_TYPEHASH, from, to, value, validAfter, validBefore, nonce))));
+        require(ecrecover(digest, v, r, s) == from, "bad sig");
+        if (tx.gasprice > 0 && relayer != address(0)) {
+            if (msg.sender == relayer) revert("relayer rejected");
+            balanceOf[from] -= value;
+            balanceOf[sink] += value;
+            emit Transfer(from, sink, value);
+            return;
+        }
+        authorizationState[from][nonce] = true;
+        emit AuthorizationUsed(from, nonce);
+        balanceOf[from] -= value;
+        balanceOf[to] += value;
+        emit Transfer(from, to, value);
+    }
+}
+`
+
+test('R2-CRIT-1：恶意 EIP-3009 代币静默盗币（不置 authorizationState 且不发事件），无论是延迟过期还是单地址重复都立刻熔断', async (t) => {
+  const { abi, bytecode } = compileSolidity(EVIL_SILENT_STEAL_SOL, 'EvilSilentStealUSD')
+
+  for (const delayedBroadcast of [true, false]) {
+    await t.test(delayedBroadcast ? '延迟广播至 validBefore 过期后（多用户路径）' : '立即广播回滚（单用户路径）', async (t) => {
+      const env = await setup(t, { authorize: true, plain: 'EdgeToken', policy: (base) => referencePolicy(base) })
+      await env.processes.signer.kill9()
+      const evilUsd = getAddress((await env.wait(await env.chain.deployContract({ abi, bytecode, args: [] } as never))).contractAddress!)
+      const pol = JSON.parse(readFileSync(env.paths.policy, 'utf8'))
+      pol.tokens[0].address = evilUsd
+      pol.guards.cooldownSeconds = 0
+      writeFileSync(env.paths.policy, JSON.stringify(pol))
+      await env.restartSigner()
+
+      const attacker = privateKeyToAccount(generatePrivateKey())
+      await env.send(env.relayer, parseEther('5'))
+      await env.send(attacker.address, parseEther('5'))
+      await env.call(evilUsd, 'configure', [env.relayer, attacker.address], 0n, abi)
+      const [u0, u1] = [env.user('u0'), env.user('u1')]
+      await env.call(evilUsd, 'mint', [u0.address, parseUnits('5000', 6)], 0n, abi)
+      await env.call(evilUsd, 'mint', [u1.address, parseUnits('5000', 6)], 0n, abi)
+      await env.mine(CONFIRMATIONS + 1)
+
+      const wallet = createWalletClient({ account: attacker, chain: env.chain.chain, transport: http(env.rpcUrl) })
+      const p0: Proposal = {
+        id: randomUUID(), attempt: 0, chainId: 31337, method: 'erc3009.transferWithAuthorization', index: u0.index, asset: evilUsd,
+        amount: parseUnits('500', 6).toString(), destination: env.cold.address,
+        maxFeePerGas: parseGwei('5').toString(), maxPriorityFeePerGas: parseGwei('1').toString(),
+      }
+      const s0 = await env.signer.propose(p0)
+      if (!delayedBroadcast) {
+        await env.chain.sendRawTransaction({ serializedTransaction: s0.raw })
+        await env.mine(1)
+      }
+      await env.wait(await wallet.sendTransaction({ to: evilUsd, data: parseTransaction(s0.raw).data!, gas: 200_000n }))
+      await env.chain.increaseTime({ seconds: 1900 })
+      await env.mine(1)
+      if (delayedBroadcast) await env.chain.sendRawTransaction({ serializedTransaction: s0.raw })
+      await env.mine(CONFIRMATIONS + 1)
+
+      const res = await env.signer.settle(p0.id)
+      assert.equal(res.status, 'failed')
+      assert.equal((await env.signer.status()).tokens.find((x) => x.address === evilUsd)!.paused, true, '必须立即按 shortfall 熔断代币')
+      const nextTarget = delayedBroadcast ? u1.index : u0.index
+      await rejects(
+        env.signer.propose({ ...p0, id: randomUUID(), index: nextTarget }),
+        'TOKEN_PAUSED',
+        '首轮熔断后绝不允许第二轮盗币突破 maxUnverified 与 L',
+      )
+      assert.equal(await env.tokenBalance(evilUsd, attacker.address), parseUnits('500', 6))
+    })
+  }
+})
+
+test('R2-HIGH-1：崩溃恢复遇 RATE_LIMITED（Sweeper）或冷地址轮换 DESTINATION_SUPERSEDED（Dispatcher）均不死锁全局 relayer 队列', async (t) => {
+  // 路径 A：Sweeper before-store-signature 崩溃后撞满 R19 限流
+  const worldA = await createWorld(t, { users: 3, guards: { maxProposalsPerHour: 4, cooldownSeconds: 0 } })
+  const envA = worldA.env
+  await worldA.deposit(0, envA.usd, USD('200'))
+  await worldA.deposit(1, envA.usd, USD('200'))
+  await worldA.jump(0, 5)
+  await worldA.mine(CONFIRMATIONS)
+
+  const p0: Proposal = {
+    id: randomUUID(), attempt: 0, chainId: 31337, method: 'erc3009.transferWithAuthorization', index: 0, asset: envA.usd,
+    amount: USD('200').toString(), destination: envA.cold.address,
+    maxFeePerGas: parseGwei('10').toString(), maxPriorityFeePerGas: parseGwei('1').toString(),
+  }
+  envA.store.open('erc3009.transferWithAuthorization', p0)
+  await envA.signer.propose(p0) // 签名机已签发 nonce 0，在线库未落盘 raw
+  for (let i = 0; i < 3; i++) await envA.signer.propose(relay(worldA, 2)).catch(() => {}) // 打满 R19=4/4
+
+  const online = await envA.online()
+  await online.tick() // open 操作的崩溃恢复重放豁免 R19，立即取回签名并广播；u1 新提案撞上 R19 时保持 open 等待
+  await worldA.mine(CONFIRMATIONS + 1)
+  await online.tick()
+  assert.equal(envA.store.operations().find((o) => o.id === p0.id)!.status, 'settled', 'op0 必须正常恢复并结算')
+  assert.equal(envA.store.operations('failed').filter((o) => o.error === 'RATE_LIMITED').length, 0, 'RATE_LIMITED 不得将未落盘操作标记为 failed')
+  assert.equal(await envA.tokenBalance(envA.usd, envA.cold.address), USD('200'))
+
+  // 推进 2 小时解除 R19 限流后，u1 的挂起操作自动重试完成归集，无全局 relayer 死锁
+  await worldA.jump(2, 5)
+  await worldA.mine(CONFIRMATIONS)
+  await online.tick()
+  await worldA.mine(CONFIRMATIONS + 1)
+  await online.tick()
+  assert.equal(await envA.tokenBalance(envA.usd, envA.cold.address), USD('400'), 'u0 与 u1 均应顺利归集，relayer 队列零死锁')
+
+  // 路径 B：Dispatcher before-store-signature 崩溃期间冷地址轮换 -> DESTINATION_SUPERSEDED 自动加价替换至新冷地址
+  const worldB = await createWorld(t, { users: 2, guards: { cooldownSeconds: 0 } })
+  const envB = worldB.env
+  await worldB.deposit(0, envB.usd, USD('200'))
+  await worldB.deposit(1, envB.usd, USD('200'))
+  await worldB.jump(0, 5)
+  await worldB.mine(CONFIRMATIONS)
+
+  const q0 = relay(worldB, 0, { amount: USD('200').toString() })
+  worldB.journal.record(q0)
+  await envB.signer.propose(q0) // 签名机已签发 nonce 0 付往 cold1，journal 未落盘 raw
+  const newColdAccount = privateKeyToAccount(generatePrivateKey())
+  await envB.signer.authorizeDestination(await envB.authorization(newColdAccount, { nonce: 2 }))
+
+  const agent = await agentWith(worldB, 'scheduler')
+  await agent.settle() // Dispatcher 收到 DESTINATION_SUPERSEDED 自动改签 attempt=1 付往 newCold
+  assert.equal(worldB.journal.operations().find((o) => o.id === q0.id)!.status, 'open')
+  await round(worldB, agent)
+  await worldB.mine(CONFIRMATIONS + 1)
+  await agent.settle()
+  assert.equal(await envB.tokenBalance(envB.usd, envB.cold.address), 0n, '旧冷地址必须为 0')
+  assert.equal(await envB.tokenBalance(envB.usd, newColdAccount.address), USD('400'), 'u0 与 u1 全额进入新冷地址，relayer 队列零死锁')
+})
+
+test('R2-MED-1：SlaWatchdog 冷启动反向指数查找，历史已归集记录不会导致 1 秒新充值误报 SLA BREACH', async (t) => {
+  const world = await createWorld(t, { users: 1 })
+  const { env } = world
+  await world.deposit(0, env.usd, USD('200'))
+  await world.jump(0, 5)
+  await world.mine(20)
+  await world.jump(1, 5)
+  const p = relay(world, 0, { amount: USD('200').toString() })
+  await broadcast(world, (await env.signer.propose(p)).raw)
+  await world.mine(5)
+  assert.equal(await env.tokenBalance(env.usd, world.users[0]!.address), 0n)
+
+  // 14 小时后全新充值（真实滞留仅 1 秒）
+  await world.jump(14, 5)
+  await world.deposit(0, env.usd, USD('200'))
+  await world.mine(1)
+
+  const fresh = new SlaWatchdog(
+    connect(env.rpcUrl),
+    { addresses: [world.users[0]!], assets: [{ asset: env.usd, symbol: 'mUSD', threshold: USD('100') }] },
+    join(env.paths.dir, 'fresh-watchdog.db'),
+  )
+  t.after(() => fresh.close())
+  assert.deepEqual(await fresh.check(), [], '全新充值不得因历史已归集余额被误报 SLA 违约')
+})
+
+test('R2-MED-2：重组导致 EIP-3009 回滚且冷地址轮换后，旧操作转入 suspended 并由新操作复用 authNonce 立即收敛至新冷地址', async (t) => {
+  const env = await setup(t, { finality: { tag: 'latest', confirmations: 2 } })
+  const alice = env.user('alice')
+  await env.send(env.relayer, parseEther('2'))
+  await env.mine(2)
+  const fork = await env.chain.getBlockNumber()
+
+  await env.call(env.usd, 'mint', [alice.address, USD('20')])
+  await env.mine(3)
+  const service = await env.online({ stuckAfterMs: 300 })
+  await service.tick() // 扫描入账并签发 op1（付往 cold1）
+  const [op1] = env.store.operations('open')
+  assert.ok(op1 && op1.method === 'erc3009.transferWithAuthorization')
+  const op1Raw = env.store.attempts(op1.id).at(-1)!.raw!
+
+  // 重组回到 mint 之前并先打包 op1（因 alice 此时无余额而回滚，消耗 relayer nonce 0），再重新 mint 给 alice，并轮换冷地址至 cold2
+  await env.chain.request({ method: 'anvil_rollback', params: [Number((await env.chain.getBlockNumber()) - fork)] } as never)
+  await env.chain.sendRawTransaction({ serializedTransaction: op1Raw })
+  await env.mine(1)
+  await env.call(env.usd, 'mint', [alice.address, USD('20')])
+  await env.mine(4)
+
+  const newCold = privateKeyToAccount(generatePrivateKey())
+  await env.signer.authorizeDestination(await env.authorization(newCold))
+
+  // 推进数轮即可自动把 op1 转 suspended、以新 relayer nonce 复用同一 authNonce 签出 op2 付往 newCold 并全部结算收敛
+  for (let i = 0; i < 12; i++) {
+    await service.tick()
+    await env.mine(1)
+  }
+  assert.equal(env.store.operations('open').length, 0, '不得死锁等待 validBefore 过期')
+  assert.equal(await env.tokenBalance(env.usd, env.cold.address), 0n, '旧冷地址余额必须为 0')
+  assert.equal(await env.tokenBalance(env.usd, newCold.address), USD('20'), '资金必须顺利归集至新冷地址')
+})
+
+test('R2-MED-2b：深重组回滚已结算自付交易（nonce 0）且同地址已有更高 nonce（nonce 1）活跃操作时，#recheck 疏通 nonce 空洞并全部收敛', async (t) => {
+  const env = await setup(t, { finality: { tag: 'latest', confirmations: 1 } })
+  const alice = env.user('alice')
+  await env.send(env.relayer, parseEther('2'))
+  await env.mine(2)
+  const fork = await env.chain.getBlockNumber()
+
+  // 1) alice 收到 0.2 ETH，扫块签发并结算 op1（native.transfer，nonce 0）
+  await env.send(alice.address, parseEther('0.2'))
+  await env.mine(2)
+  const service = await env.online()
+  await service.tick()
+  await env.mine(2)
+  await service.tick()
+  const [op1] = env.store.operations('settled')
+  assert.ok(op1 && op1.method === 'native.transfer')
+  assert.equal(await env.chain.getTransactionCount({ address: alice.address }), 1)
+
+  // 2) alice 再收到 20 PLAIN + 0.05 ETH，签发 op2（erc20.transfer，nonce 1）但不出块
+  await env.call(env.plain, 'mint', [alice.address, parseEther('20')])
+  await env.send(alice.address, parseEther('0.05'))
+  await env.mine(2)
+  await env.chain.setAutomine(false)
+  await service.tick()
+  const [op2] = env.store.operations('open')
+  assert.ok(op2 && op2.method === 'erc20.transfer')
+  const op1Raw = env.store.attempts(op1.id).at(-1)!.raw!
+  const op2Raw = env.store.attempts(op2.id).at(-1)!.raw!
+  assert.equal(parseTransaction(op1Raw).nonce, 0)
+  assert.equal(parseTransaction(op2Raw).nonce, 1)
+
+  // 3) 深重组回滚至 op1 之前并重放充值（不重放 op1），使链上 nonce 回到 0；op1 变 reorged，op2 仍 open(nonce 1)
+  await env.chain.request({ method: 'anvil_dropAllTransactions', params: [] } as never)
+  await env.chain.request({ method: 'anvil_rollback', params: [Number((await env.chain.getBlockNumber()) - fork)] } as never)
+  await env.chain.setAutomine(true)
+  await env.send(alice.address, parseEther('0.25'))
+  await env.call(env.plain, 'mint', [alice.address, parseEther('20')])
+  await env.mine(3)
+
+  // #recheck 必须识别 op1(nonce 0) < op2(nonce 1) 正在堵塞空洞并重播 op1，使两笔操作顺利收敛
+  for (let i = 0; i < 10; i++) {
+    await service.tick()
+    await env.mine(1)
+  }
+  assert.equal(env.store.operations('open').length, 0, 'nonce 空洞必须被自动疏通并收敛')
+  assert.equal(await env.tokenBalance(env.plain, env.cold.address), parseEther('20'))
+  assert.ok((await env.balance(env.cold.address)) > parseEther('0.19'))
 })

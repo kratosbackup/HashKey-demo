@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import type { Address } from 'viem'
+import { parseTransaction, type Address } from 'viem'
 import { LOCAL_CHAIN_ID, type Fees } from '../shared/chain.ts'
 import { crashpoint } from '../shared/crashpoint.ts'
 import { alert, errorMessage, log } from '../shared/log.ts'
@@ -151,6 +151,11 @@ export class Sweeper {
       })
       return
     }
+    if (err.code === 'RATE_LIMITED') {
+      if (attempt.attempt > 0) this.#store.removeAttempt(op.id, attempt.attempt)
+      alert(`rate-limited:${op.id}`, '签名机触发频率限制，保留未决操作稍后重试', { id: op.id, attempt: attempt.attempt })
+      return
+    }
     if (attempt.attempt > 0) {
       // 替换被拒，之前的签名仍然有效，继续等它上链
       this.#store.removeAttempt(op.id, attempt.attempt)
@@ -237,18 +242,48 @@ export class Sweeper {
     if (result.status === 'pending') {
       const reopened = this.#store.reopen(op)
       const currentDestination = status.destination!.address
-      const last = this.#store.attempts(op.id).findLast((a) => a.raw !== null)
-      if (op.method !== 'gas.topUp' && last && last.proposal.destination.toLowerCase() !== currentDestination.toLowerCase()) {
-        // 目标冷地址已变更：只 reopen 交由替换流程改签新冷地址，不再重播旧签名
+      const attempts = this.#store.attempts(op.id)
+      const latestAttempt = attempts.at(-1)
+      if (!reopened && latestAttempt && latestAttempt.raw === null) {
+        await this.#sign(op, latestAttempt, status)
         return
       }
+      const last = attempts.findLast((a) => a.raw !== null)
       const relayed = op.method === 'gas.topUp' || op.method === 'erc3009.transferWithAuthorization'
-      if (!reopened && !relayed) {
+      const active = reopened ? undefined : this.#store.operations('open').find((o) => o.index === op.index)
+      const activeSigned = active ? this.#store.attempts(active.id).findLast((a) => a.raw !== null) : undefined
+      const blocksActiveNonce = Boolean(
+        !reopened && !relayed && last?.raw && active && activeSigned?.raw &&
+        (active.method === 'native.transfer' || active.method === 'erc20.transfer') &&
+        parseTransaction(last.raw).nonce! < parseTransaction(activeSigned.raw).nonce!,
+      )
+      if (op.method !== 'gas.topUp' && last && last.proposal.destination.toLowerCase() !== currentDestination.toLowerCase()) {
+        // 目标冷地址已变更：已 reopen 的交给下一轮 #track 改签新冷地址；
+        // 若因同地址已有更高 nonce 的活跃操作未能 reopen（或属于 relayer 队列），在此直接加价改签新冷地址以疏通 nonce 空洞，绝不重播旧签名。
+        if (!reopened && (relayed || blocksActiveNonce)) {
+          const now = await this.#sources.currentFees()
+          const fees = nextFees(last.proposal, status, now)
+          if (fees) {
+            this.#store.addAttempt({
+              ...last.proposal,
+              attempt: last.attempt + 1,
+              destination: currentDestination,
+              maxFeePerGas: fees.maxFeePerGas.toString(),
+              maxPriorityFeePerGas: fees.maxPriorityFeePerGas.toString(),
+            })
+            await this.#sign(op, this.#store.attempts(op.id).at(-1)!, status)
+          } else {
+            alert(`moved:${op.id}`, '冷地址已变更但重组操作加价会超过策略上限，停止广播旧签名', { id: op.id })
+          }
+        }
+        return
+      }
+      if (!reopened && !relayed && !blocksActiveNonce) {
         // 充值地址自付手续费的旧操作与同地址当前 open 操作共用同一地址 nonce，禁止重播劫持新操作
         log.warn('同地址已有活跃操作，跳过重播已挂起的旧签名', { id: op.id, method: op.method, index: op.index })
         return
       }
-      // relayer 发出的操作即使暂时未能 reopen，仍要重播以避免 relayer 的 nonce 出现空洞
+      // relayer 发出的操作，或深重组回滚后 nonce 严格早于同地址活跃操作的旧自付交易，仍要重播以避免 nonce 空洞卡死后续操作
       await this.#broadcast(op, currentDestination)
     } else if (result.status === 'settled' && result.blockNumber <= (this.#store.cursor()?.number ?? -1)) {
       this.#store.settle(op, result.hash, result.blockNumber, BigInt(result.received))

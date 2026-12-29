@@ -44,6 +44,7 @@ CREATE TABLE IF NOT EXISTS guard_operations (
   operation_id TEXT PRIMARY KEY REFERENCES operations(id),
   opened_at INTEGER NOT NULL,
   fee TEXT NOT NULL,
+  source_balance TEXT NOT NULL DEFAULT '0',
   concluded_at INTEGER
 ) STRICT;
 CREATE TABLE IF NOT EXISTS guard_proposals (at INTEGER NOT NULL) STRICT;
@@ -108,6 +109,8 @@ export interface Operation {
   openedAt: number
   /** 充值地址自付手续费的最坏值，取全部 attempt 的最大值；relayer 付费的操作为 0。 */
   fee: bigint
+  /** 签名时充值地址的链上资产基准余额（用于核查 EIP-3009 未置 authorizationState 的静默盗币）。 */
+  sourceBalance: bigint
 }
 
 export interface Signature {
@@ -323,6 +326,14 @@ export class SignerStore extends Database {
     return this.all('SELECT * FROM operations WHERE asset = ? AND auth_nonce = ?', asset, authNonce).map(toOperation)
   }
 
+  /** 指定充值地址与资产的全部历史操作（不限状态，用于核对静默盗币时按当前主链核实本系统自身的合法归集流出）。 */
+  operationsForAccount(index: number, asset: Asset, excludeId: string): Operation[] {
+    return this.all(
+      `${SELECT} WHERE o.idx = ? AND o.asset = ? AND o.id <> ?`,
+      index, asset, excludeId,
+    ).map(toOperation)
+  }
+
   /** 操作、预算占用和签名在同一事务里落盘，之后签名才允许离开进程。 */
   recordSignature(op: Operation, sig: Signature): void {
     this.transaction(() => {
@@ -338,9 +349,9 @@ export class SignerStore extends Database {
       )
       const fee = existing && existing.fee > op.fee ? existing.fee : op.fee
       this.run(
-        `INSERT INTO guard_operations (operation_id, opened_at, fee) VALUES (?, ?, ?)
+        `INSERT INTO guard_operations (operation_id, opened_at, fee, source_balance) VALUES (?, ?, ?, ?)
          ON CONFLICT (operation_id) DO UPDATE SET fee = excluded.fee`,
-        op.id, op.openedAt, fee.toString(),
+        op.id, op.openedAt, fee.toString(), op.sourceBalance.toString(),
       )
       this.run(
         `INSERT INTO signatures (operation_id, attempt, proposal, hash, raw, destination, amount, max_fee, tip)
@@ -406,7 +417,7 @@ export class SignerStore extends Database {
   }
 }
 
-const SELECT = 'SELECT o.*, g.fee, g.opened_at FROM operations o LEFT JOIN guard_operations g ON g.operation_id = o.id'
+const SELECT = 'SELECT o.*, g.fee, g.opened_at, g.source_balance FROM operations o LEFT JOIN guard_operations g ON g.operation_id = o.id'
 
 function toOperation(r: Row): Operation {
   return {
@@ -425,6 +436,7 @@ function toOperation(r: Row): Operation {
     signedAt: Number(r.signed_at),
     openedAt: Number(r.opened_at ?? r.signed_at),
     fee: BigInt(r.fee ?? 0),
+    sourceBalance: BigInt(r.source_balance ?? 0),
   }
 }
 

@@ -95,10 +95,25 @@ export class SlaWatchdog {
     return alerts
   }
 
-  /** 二分查找 [lo, hi] 内首次达到 threshold 的区块时间戳；节点不支持历史状态时返回 null。 */
+  /** 从 hi 往回以指数步长定位最近一次低于 threshold 的区块，再在单调区间 [below + 1, above] 二分查找首次达标时间戳。 */
   async #firstAboveTimestamp(address: Address, asset: Asset, threshold: bigint, lo: number, hi: number): Promise<number | null> {
-    let left = lo
-    let right = hi
+    let above = hi
+    let below: number | null = null
+    let step = 1
+    while (above > lo) {
+      const probe = Math.max(lo, above - step)
+      const bal = await this.#balanceQuiet(address, asset, BigInt(probe))
+      if (bal === null) return null
+      if (bal < threshold) {
+        below = probe
+        break
+      }
+      above = probe
+      step *= 2
+    }
+    if (below === null) return this.#blockTimestamp(lo)
+    let left = below + 1
+    let right = above
     while (left < right) {
       const mid = Math.floor((left + right) / 2)
       const bal = await this.#balanceQuiet(address, asset, BigInt(mid))
@@ -140,6 +155,11 @@ export class SlaWatchdog {
         ? await this.#client.getBalance({ address, blockNumber })
         : await this.#client.readContract({ address: asset, abi: erc20Abi, functionName: 'balanceOf', args: [address], blockNumber })
     } catch {
+      if (asset !== 'native') {
+        // 历史区块早于代币合约部署高度时合约尚不存在，余额确认为 0 而非查询失败
+        const code = await this.#client.getCode({ address: asset, blockNumber }).catch(() => undefined)
+        if (!code || code === '0x') return 0n
+      }
       return null
     }
   }
