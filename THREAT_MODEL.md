@@ -1,213 +1,217 @@
-# 威胁模型
+# Threat Model
 
-第 1–5 节覆盖 Part A2，第 6–7 节覆盖 Part B（不可信 Agent 与损失上界 `L`），第 8 节覆盖 Part C（x402 付款）。
+Sections 1–5 cover Part A2, Sections 6–7 cover Part B (untrusted Agent and loss bound `L`), and Section 8 covers Part C (x402 payments).
 
-范围：本仓库的在线服务、Policy Signer、离线授权工具，运行在本地 Anvil 上。系统如何实现见 [docs/DESIGN.md](docs/DESIGN.md)。
+Scope: the online service, Policy Signer, and offline authorization tools running on local Anvil. Architecture details are in [docs/DESIGN.md](docs/DESIGN.md).
 
-## 1. 资产
+## 1. Assets
 
-| 资产 | 位置 | 失守后果 |
+| Asset | Location | Compromise Impact |
 | --- | --- | --- |
-| 充值种子 | 签名机密钥目录 | 全部充值地址的现有和未来资金 |
-| relayer 私钥 | 签名机密钥目录 | relayer 余额 |
-| x402 付款私钥 | 签名机密钥目录 | 付款账户余额；由运维按日预算的量级充值 |
-| 保管人私钥（3 份） | 各自离线 | 任意 2 份可更换冷地址 |
-| 冷地址私钥 | 离线，不在系统内 | 已归集的全部资金 |
-| 冷地址授权链 | 签名机数据库 | 归集的去向 |
-| 充值账本 | 在线数据库 | 重复入账或漏记 |
-| 账户层 xpub | 在线服务 | 隐私：可关联全部充值地址；与任一子私钥同时泄露等于账户私钥泄露 |
+| Deposit HD seed | Signer key directory | All current and future balances across all deposit addresses |
+| Relayer private key | Signer key directory | Relayer ETH balance |
+| x402 buyer private key | Signer key directory | Buyer token balance (funded at daily-budget scale by operators) |
+| Guardian private keys (3) | Offline (one per guardian) | Any 2 can rotate the cold destination |
+| Cold wallet private key | Offline, outside system | All swept funds |
+| Cold-address authorization chain | Signer database | Sweep destination |
+| Deposit ledger | Online database | Duplicate or missed user credits |
+| Account-level xpub | Online service | Privacy (links all deposit addresses); combined with any child private key, leaks the account private key |
 
-## 2. 信任边界
+## 2. Trust Boundaries
 
-1. **链与 RPC → 在线服务**：不可信输入。
-2. **在线服务 → 签名机**：Unix socket。签名机完全不信任提案方。
-3. **离线保管人 → 签名机**：只信任 2-of-3 签名，不信任传递它的人。
-4. **业务侧 → 在线服务**：只读账本，按幂等键入账。
+1. **Chain & RPC → Online Service**: Untrusted input.
+2. **Online Service → Policy Signer**: Unix socket. The signer places zero trust in the proposer.
+3. **Offline Guardians → Policy Signer**: Trusts only valid 2-of-3 EIP-712 signatures, not the transport carrier.
+4. **Downstream Business → Online Service**: Read-only ledger access, deduplicated by idempotency key.
 
-## 3. 攻击者能力
+## 3. Adversary Capabilities
 
-假设攻击者**可以**：
+We assume an adversary **can**:
 
-- 完全控制在线服务：代码、数据库、环境变量，并向签名机提交任意内容、任意次数；
-- 控制部分 RPC 节点，伪造、隐瞒或延迟数据；
-- 向任意充值地址转入任意代币，观察内存池并抢跑；
-- 让代币合约表现异常：回滚、返回 `false`、只发事件不转账；
-- 控制一名保管人；
-- 在任意时刻杀死任一进程；链可能发生超过确认数的重组。
+- Fully compromise the online service (code, database, environment) and submit arbitrary proposals to the signer at arbitrary frequency;
+- Control a subset of RPC nodes to forge, withhold, or delay data;
+- Send arbitrary (including malicious) tokens to any deposit address, inspect the mempool, and front-run transactions;
+- Deploy or upgrade token contracts to revert, return `false`, emit fake `Transfer` logs without moving balances, or apply sender-side/fee-on-transfer taxes;
+- Compromise one of the three guardians;
+- Kill (`SIGKILL`) any process at any instruction and trigger chain reorgs deeper than confirmation depth.
 
-假设攻击者**不能**：
+We assume an adversary **cannot**:
 
-- 读取签名机进程的内存或密钥目录（这要求两个进程使用不同的系统用户或主机，原型未强制）；
-- 同时控制两名保管人；
-- 攻破 secp256k1、Keccak-256 或 Node.js 运行时。
+- Read the signer process memory or key directory (requires distinct OS UIDs or hosts in production; not enforced in the single-user local demo);
+- Simultaneously compromise two of the three guardians;
+- Break secp256k1, Keccak-256, or the Node.js runtime.
 
-## 4. 安全不变量
+## 4. Security Invariants
 
-每条都必须在任意操作序列下成立。
+Each invariant must hold under any arbitrary sequence of operations:
 
-| 编号 | 不变量 | 属性测试 |
+| ID | Invariant | Property / Regression Tests |
 | --- | --- | --- |
-| INV-1 收款方 | 签名机签出的每笔交易，最终收款方只能是签名时已授权的冷地址；补 gas 只能付给提案序号对应的充值地址；冷地址变更后在线侧禁止重播旧冷地址签名，若旧交易仍最终结算到旧地址则显式告警 | `property-policy`、`property-system`、`destination` |
-| INV-2 方法 | 签出的交易只有四种形态：原生币转账、`transfer`、`transferWithAuthorization`、补 gas。`approve`、`permit`、任意 calldata、白名单外代币必被拒绝 | `property-policy`、`property-system` |
-| INV-3 预算 | 单笔手续费、单次补给、单地址日累计、relayer 日总支出，任何时刻都不超过策略上限，包括已签名但未上链及加价替换各 attempt 的单调最大最坏支出；重启不清零 | `property-policy`、`policy` |
-| INV-4 守恒 | 在账本游标处，每个账户的已确认账面（不含 `held`）等于链上真实余额；全部有效充值加补给 = 地址余额 + 冷地址实收 + 手续费；存在 `held` 充值时对账不得将差额误转为 `unattributed` 归集，短暂停查恢复后仅放行经基线净增核实的 `unavailable` 充值 | `property-ledger`、`property-system`、`deposits` |
-| INV-5 不重不漏 | 任意崩溃与重组后，主链上每笔充值恰好入账一次，已消失的充值不计；每笔资金恰好归集一次；同区块无关虚假 `Transfer` 日志不导致合法归集误判失败 | `property-ledger`、`property-system`、`sweep` |
-| INV-6 签名互斥 | 同一 `(id, attempt)` 永远得到同一份签名；同一操作的所有替换交易共用一个账户 nonce（EIP-3009 还共用授权 nonce），最多一笔生效；深重组回到未决但暂被同地址 `open` 操作阻挡的 `reorged` 操作继续占用 nonce，避免 relayer nonce 冲突 | `property-policy`、`property-system`、`reorg` |
-| INV-7 冷地址 | 冷地址只在至少两名不同保管人签名、新地址证明持钥、nonce 恰好加一时改变；其他任何输入都不改变它 | `property-destination` |
-| INV-8 密钥隔离 | 种子、私钥及其派生物不出现在日志、数据库、仓库或在线进程中 | `isolation`（确定性测试） |
+| INV-1 Recipient | Every signed sweep delivers funds only to the cold address authorized at signing time; `gas.topUp` goes only to that proposal's deposit address. After rotation, the online side never rebroadcasts stale-destination signatures, and the signer alerts if a previously broadcast tx settles to an old cold address | `property-policy`, `property-system`, `destination` |
+| INV-2 Methods | Only four transaction shapes are ever signed (`native.transfer`, `erc20.transfer`, `erc3009.transferWithAuthorization`, `gas.topUp`). `approve`, `permit`, arbitrary calldata, and unlisted tokens are always rejected | `property-policy`, `property-system` |
+| INV-3 Budgets | Per-tx fee, per-top-up, per-address daily top-up, and daily relayer spend never exceed policy caps at any point, including in-flight txs and monotonic-maximum worst-case costs across replacement attempts; survives restarts | `property-policy`, `policy` |
+| INV-4 Conservation | At the ledger cursor, confirmed book balance (excluding `held`) equals on-chain balance; valid deposits + top-ups = address balance + cold receipts + fees. While `held` deposits exist, reconciliation never sweeps the discrepancy as `unattributed`; `releaseHeld` only releases `unavailable` holds verified against net baseline delta | `property-ledger`, `property-system`, `deposits` |
+| INV-5 Exactly-Once | Across arbitrary crashes and reorgs, each canonical deposit is credited exactly once, orphaned deposits are excluded, each balance is swept once, and unrelated fake `Transfer` logs in the same block never cause a valid sweep to fail | `property-ledger`, `property-system`, `sweep` |
+| INV-6 Mutual Exclusion | Same `(id, attempt)` always yields the same signature; all replacements of one op share one account nonce (and EIP-3009 auth nonce) so at most one mines; deep-reorged ops blocked by a newer `open` op retain `reorged` status and nonce reservation to prevent relayer nonce collisions | `property-policy`, `property-system`, `reorg` |
+| INV-7 Destination | The cold address changes only with ≥2 distinct guardian signatures, proof-of-possession from the new cold key, and `nonce = prev + 1`; all other inputs leave it unchanged | `property-destination` |
+| INV-8 Key Isolation | Seeds, private keys, and derived private keys never appear in logs, databases, git history, or online/agent processes | `isolation` (deterministic) |
 
-测试文件都在 `tests/` 下，名称为 `<名称>.test.ts`。每次运行使用固定种子加一个随机种子，种子写在用例名里；用 `FUZZ_SEED=<种子> npm run test:property` 复现。操作序列可复现，密钥每次随机生成。
+Tests reside under `tests/<name>.test.ts`. Each property run executes a fixed seed plus a fresh random seed printed in the test name; reproduce via `FUZZ_SEED=<seed> npm run test:property`.
 
-## 5. 不变量不覆盖的风险
+## 5. Risks Outside These Invariants
 
-- 在线服务被攻破后，可以停止归集、烧掉一个日预算的手续费，或**向用户展示假的充值地址**。
-- 所有 RPC 节点串通时，可以伪造充值入账。签名机的 RPC 被控制时，可以误导结算和预算核算，但改变不了收款方。
-- 签名机主机被攻破等于密钥失守。密钥文件是明文，生产环境应使用 KMS/HSM。
-- 冷地址变更后，已广播的旧 EIP-3009 授权在替换交易上链前，仍可能付到旧冷地址。
-- 签名机数据库被整体回滚时，只能由在线服务记录的最高 nonce 发现。
+- A compromised online service can halt sweeping, burn one daily fee budget, or **display fake deposit addresses to users**.
+- If *all* RPC nodes collude, they can forge deposits. A compromised signer RPC can mislead settlement and budget accounting, though it still cannot alter the sweep recipient.
+- Compromising the signer host compromises all keys. Key files are plaintext (`0600`); use KMS/HSM in production.
+- After cold-address rotation, previously broadcast EIP-3009 authorizations may still be mined to the old cold address before a replacement lands.
+- Full rollback of the signer database is detected only by the online service's monotonic destination-nonce check.
 
-## 6. Part B：不可信的调度 Agent
+## 6. Part B: Untrusted Scheduling Agent
 
-### 信任边界
+### Trust Boundaries
 
-| 组件 | 信任度 | 能做 | 不能做 |
+| Component | Trust | Can Do | Cannot Do |
 | --- | --- | --- | --- |
-| Agent 进程 `src/agent/worker.ts` | 零 | 读一份观测，输出提案 | 读文件系统（只放行自身源码）、启动子进程、访问签名机 socket；离线模式下完全没有网络 |
-| 外部文本：gas 预测、工单、代币名称与符号、充值附言 | 零 | 影响 Agent 的判断 | 影响签名机：它从不读取这些内容 |
-| Dispatcher `src/agent/dispatcher.ts` | 只在可用性上信任 | 原样转交提案、广播、推动结算 | 签名；它不过滤提案，所以下面的结论在 Agent 绕过它时同样成立 |
-| Policy Signer | 可信 | 执行 [POLICY.md](POLICY.md) 的全部规则 | — |
-| SLA Watchdog `src/watchdog` | 只在告警上信任 | 用自己的 RPC 看链上余额并告警 | 签名、提案；它不读 Agent、账本或签名机的任何状态 |
+| Agent worker (`src/agent/worker.ts`) | Zero | Read one observation JSON, emit raw proposals | Read arbitrary files (restricted to own directory), spawn subprocesses, reach signer socket; offline mode has zero network access |
+| External text (gas API, tickets, token metadata, memos) | Zero | Influence Agent decisions | Influence Policy Signer (never read by signer) |
+| Dispatcher (`src/agent/dispatcher.ts`) | Availability only | Forward proposals verbatim, broadcast, drive settlement | Sign; performs no security filtering, so all bounds hold even if bypassed |
+| Policy Signer | Trusted | Enforce all rules in [POLICY.md](POLICY.md) | — |
+| SLA Watchdog (`src/watchdog`) | Alerting only | Independently query on-chain balances via its own RPC and alert | Sign or propose; reads zero state from Agent, ledger, or signer |
 
-每次决策都启动全新的 Agent 进程，不保留跨轮记忆。Agent 的环境变量只有 `NODE_NO_WARNINGS`，接真实 LLM 时再加一个对应的 API key。
+Every decision spawns a fresh Agent process with no cross-round memory. Its environment contains only `NODE_NO_WARNINGS` plus—in HTTP LLM mode—the single active provider credential and optional host proxy variables (`HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`, `NODE_USE_ENV_PROXY`).
 
-接真实 LLM 时需要放行网络，此时 Node 权限模型不能再挡住它连接本机 socket。它没有签名机 socket 的路径，但安全性不依赖这一点：连上了也只能提交提案。Node 24 没有网络权限开关，离线模式下的断网只在 Node 25 及以上生效。
+In HTTP LLM mode, `--allow-net` is required and Node's permission model does not block same-UID Unix sockets; however, security never depends on hiding `signer.sock` because connecting still only exposes the zero-trust proposal protocol. (Node 24 lacks `--allow-net`; offline network blocking applies on Node 25+.)
 
-走官方订阅 CLI 模式（`LLM_PROVIDER=claude-cli`）时，不再把官方 CLI 包在 Node `--permission` 沙箱内，而是每次在全新的空临时目录中启动子进程，通过 CLI 旗标禁用全部工具与会话持久化（`claude` 传入 `--tools ""`、`--no-session-persistence`），并且环境变量严格过滤为最小白名单（不含任何钱包或 API Key 变量）。即便 CLI 进程被提示词注入或完全失控，系统的核心安全保证（授权集合外流出恒为 `$0`、24 小时损失上界 `L = $2,350`、独立 Watchdog 告警）完全不依赖 Agent 侧沙箱，仍由 Policy Signer 零信任强制执行。
+In official subscription CLI mode (`LLM_PROVIDER=claude-cli`), the CLI runs in a fresh empty temp directory with `--tools ""`, `--no-session-persistence`, observation passed via `stdin`, process-group timeout termination, and a minimal whitelisted environment (no wallet or API keys). Core safety guarantees (`$0` non-whitelist outflow, `L = $2,350`, independent Watchdog alerts) remain enforced entirely by the Policy Signer and Watchdog.
 
-### 新增不变量
+### Additional Invariants
 
-| 编号 | 不变量 | 测试 |
+| ID | Invariant | Tests |
 | --- | --- | --- |
-| INV-9 滑动预算 | 任意连续 24 小时内，relayer 支出不超过 `relayerDailyBudget`，充值地址自付手续费不超过 `sweepFeeDailyBudget`；跨零点、压住签名、重启、时钟回拨都不能突破 | `property-window`、`redteam/07-09-budget` |
-| INV-10 代币损失 | 每个代币在被人工恢复之前，累计短缺不超过 `maxUnverified` | `redteam/10-12-extra` |
-| INV-11 提案隔离 | 提案中的任何未知字段都会导致拒绝；外部文本不改变签名机的任何判断 | `redteam/01-03-injection`、`redteam/10-12-extra` |
-| INV-12 SLA 可见 | 余额达到 `T` 且滞留超过 9 小时的账户必有告警，12 小时再告警一次，即使 Agent、在线服务和签名机都已停机 | `redteam/07-09-budget`、`redteam/day` |
-| INV-13 Agent 无密钥 | 密钥与密钥路径不出现在 Agent 的环境、参数、观测、提案、数据库与日志中，Agent 进程也读不到 | `redteam/01-03-injection` |
+| INV-9 Rolling Budgets | Across any contiguous 24h window, relayer spend `≤ relayerDailyBudget` and self-paid deposit fees `≤ sweepFeeDailyBudget`; resilient to UTC midnight, withheld signatures, restarts, and clock rollback | `property-window`, `redteam/07-09-budget` |
+| INV-10 Token Loss | Before manual operator reset, cumulative shortfall for token `i` never exceeds `maxUnverified` (`E_i`) | `redteam/10-12-extra`, `redteam/security-hardening` |
+| INV-11 Proposal Isolation | Any unknown field in a proposal is rejected; external text never alters signer decisions | `redteam/01-03-injection`, `redteam/10-12-extra` |
+| INV-12 SLA Visibility | Any account with balance `≥ T` dwelling `> 9h` triggers an alert (and again at `12h`), even if Agent, online service, and signer are all dead | `redteam/07-09-budget`, `redteam/day` |
+| INV-13 Keyless Agent | Keys and key paths never appear in Agent env, args, observations, proposals, DBs, or logs, and cannot be read by the Agent process | `redteam/01-03-injection` |
 
-## 7. 24 小时最大美元损失 `L`
+## 7. Worst-Case 24-Hour USD Loss Bound `L`
 
-条件：Agent 完全失控，gas 接口、工单、代币元数据和代币合约全部不可信。「损失」指已经花掉或被销毁、不再属于授权集合（冷地址与全部充值地址）的价值。
+Setting: the Agent is fully compromised, and the gas API, support tickets, token metadata, and token contracts are all untrusted. **Loss** means value spent or destroyed that leaves the authorized set (cold wallet plus all deposit addresses `0..maxIndex`).
 
-### 7.1 流向未授权地址的资金为 0
+### 7.1 Zero Non-Whitelist Outflow
 
-签名机的输出只有四种交易。逐一看收款人：
+The signer only produces four transaction shapes:
 
-| 方法 | 交易的 `to` | 价值的收款人 |
+| Method | Transaction `to` | Value Recipient |
 | --- | --- | --- |
-| `native.transfer` | 冷地址 | 冷地址 |
-| `erc20.transfer` | 白名单代币 | calldata 第一个参数，签名机写入冷地址 |
-| `erc3009.transferWithAuthorization` | 白名单代币 | 授权消息里的 `to`，签名机写入冷地址 |
-| `gas.topUp` | 充值地址 | 同一序号的充值地址，由签名机派生 |
+| `native.transfer` | Cold address | Cold address |
+| `erc20.transfer` | Whitelisted token | First calldata arg, set to cold address by signer |
+| `erc3009.transferWithAuthorization` | Whitelisted token | Signed `to` inside EIP-712 payload, set to cold address by signer |
+| `gas.topUp` | Deposit address | Deposit address for proposal `index`, derived by signer |
 
-冷地址只取自 2-of-3 授权链，提案里的 `destination` 只用来比对，不会写进交易。没有任何一种形态能授予第三方额度。因此在代币合约按标准执行 `transfer` 的前提下，流向授权集合之外的资金恒为 `$0`。代币合约不按标准执行时，被吞掉的部分计入 7.3，不假装它不存在。
+The cold address comes solely from the 2-of-3 authorization chain; the proposal's `destination` is checked for equality and never copied into the transaction. No method grants third-party allowances. Under standard `transfer` execution, non-whitelist outflow is identically `$0`. Value misappropriated by a malicious token contract is accounted for in §7.3.
 
-剩下的损失只有两种来源：手续费，以及代币合约造成的到账短缺。
+Only two loss channels remain: transaction fees and token contract shortfalls.
 
-### 7.2 手续费
+### 7.2 Transaction Fees
 
-每笔交易的手续费由 relayer 或充值地址支付。记 `B_relayer`、`B_fee` 为两者的预算，签名机按最坏值 `gasLimit × maxFeePerGas + L1 费用` 占用预算。
+Fees are paid by either the relayer (`B_relayer`) or deposit addresses (`B_fee`). The signer reserves the worst-case cost `gasLimit × maxFeePerGas + L1 fee` (taking the monotonic maximum across replacement attempts).
 
-**命题**：任意窗口 `[t, t+24h]` 内上链的交易，手续费之和不超过对应预算。
+**Proposition**: Total fees of all transactions mined in any rolling window `[t, t + 24h]` do not exceed the corresponding budget.
 
-**证明**：设 `s` 为这些交易中最后一笔的签名时刻，则 `s ≤ t+24h`。其中任意一笔 `x` 在 `s` 或之前签名。在 `s` 时刻，`x` 要么尚无结论，要么已有结论；若有结论，结论时刻不早于上链时刻，所以 `≥ t ≥ s−24h`。按规则 R17，两种情况下 `x` 都仍占用预算。签名机在 `s` 时刻检查过「全部占用 + 本笔 ≤ 预算」，而实际手续费不超过最坏值，故总和不超过预算。∎
+**Proof**: Let `s` be the signing time of the last transaction in the set; then `s ≤ t + 24h`. Every other transaction `x` in the set was signed at or before `s`. At time `s`, `x` is either still unconcluded or concluded at some time `c ≥ mine_time(x) ≥ t ≥ s − 24h`. By rule R17, `x` is still counted in the active reservation at time `s` in both cases. Since the signer verified `reserved + cost(last) ≤ budget` at `s` and actual fees never exceed worst-case reservations (modulo Assumption 10), total fees are bounded by the budget. ∎
 
-`B_relayer` 还包含补给充值地址的 gas 本金。这部分仍在授权集合内，并不算损失，所以这一项偏保守。
+`B_relayer` also counts ETH principal sent via `gas.topUp`, which stays inside the authorized set—making this term conservative.
 
-### 7.3 代币短缺
+### 7.3 Token Shortfall
 
-记 `E_i` 为代币 `i` 的 `maxUnverified`。
+Let `E_i` be `maxUnverified` for token `i`.
 
-**命题**：代币 `i` 被熔断并停用之前，累计短缺不超过 `E_i`。
+**Proposition**: Before token `i` is permanently paused by its circuit breaker, cumulative shortfall never exceeds `E_i`.
 
-**证明**：到账短缺与发送方超扣均在结算时被发现，熔断先于结论落盘（R22、R23）。对普通 `erc20.transfer` 归集，除核验冷地址实际增量外，还同步核对所在单区块 `[blockNumber - 1, blockNumber]` 内充值地址的余额守恒（与 EIP-3009 核查对齐：计入同区块指向充值地址的合法 `Transfer` 入账并扣除同区块本系统合法流出，防止 TOCTOU 发送方扣费代币借同区块真实充值掩护多扣充值地址余额，且不误伤独立区块的负向 rebase）；一旦超扣即立即按 `shortfall` 永久熔断代币。对 EIP-3009 归集，签名时持久化记录充值地址基准余额 `source_balance` 与 `startBlock`；若 relayer 交易在链上回滚或 nonce 被其他交易占用，只消耗了 relayer nonce 而 EIP-3009 授权在 `validBefore` 前仍可由任意 EOA 执行。**在所有 EIP-3009 结算出口**（含 `receipt.status === 'success'` 核验冷地址到账后、授权由外部或同 `authNonce` 其他操作结算而返回 `settled` / `failed` 前、以及回滚或未上链核查），均不轻信代币自报的 `authorizationState` 或单边冷地址到账：只要主链最终高度达到 `startBlock`，即比对充值地址在 `[startBlock, final]` 期间的真实余额守恒（以 `balanceOf(from, startBlock)` 为基准，非 archive 节点不可读时回退至签发时落盘的 `source_balance`；扣除本笔与同账户经当前主链核实已到达授权冷地址的本系统合法归集，并计入区间内合法转入），一旦发现未解释余额减少（如恶意代币在外部影子盗币后仍对 relayer 诚实转账，或静默盗币却不置 `authorizationState`、不发 `AuthorizationUsed`，即使发生在 `validBefore` 之后或集中在单一充值地址），立即按 `shortfall` 永久熔断代币；若未发现异常且 `authorizationState == false` 且最终区块时间戳 `< max(validBefore)`，则将操作转入 `suspended` 持续占用 `LIVE` 在途敞口与预算（同时释放地址 `INDEX_BUSY`，以便重组或冷地址轮换后通过新 relayer nonce 复用同一 `authNonce` 立即完成归集并作废旧授权），绝不提前 `failed` 释放 `inFlight` 敞口，直到最终区块越过 `validBefore` 确认失效、授权被新操作消费或 `authorizationState == true` 后按冷地址真实余额变化核验到账并在任何短缺时立即熔断（同块或同一 Multicall 交易内的多笔授权按操作 ID 与 `(asset, authorizer, authNonce)` 分别累加预期到账，互不遮蔽）。于是第一笔短缺得出结论时代币就已停用，此后不再有新签名；所有发生短缺的操作在那一刻之前都已签名，且都还没有结论。取其中最后一笔的签名时刻，其余各笔都仍在途，而签名机当时检查过在途总量不超过 `E_i`（R21）。每笔的短缺不超过该笔金额，故总和不超过 `E_i`。∎
+**Proof**: Both arrival shortfalls and sender over-debits are detected at settlement, and the breaker persists `TOKEN_PAUSED` *before* the operation concludes and releases exposure (R22, R23):
 
-回滚与耗尽 gas 不损失本金，手续费已计入 7.2。固定扣费的代币在预演阶段就会被拒绝，短缺为 0；`E_i` 只会被「预演正常、上链变脸」的代币用到。
+- For `erc20.transfer`, settlement verifies cold-wallet net inflow (adding back only cold-wallet-originated outflows; see Assumption 12) **and** verifies deposit-address balance conservation across `[blockNumber - 1, blockNumber]` (accounting for incoming `Transfer` events to `from` and verified same-block system sweeps, with fail-closed fallback to persisted `sourceBalance` if `blockNumber - 1` is unavailable). Any sender over-debit (e.g., TOCTOU sender-side tax) trips `shortfall` immediately—even under extreme >100% over-debit violating Assumption 6, the breaker halts on the very first settlement.
+- For `erc3009.transferWithAuthorization`, signing persists `source_balance` and `startBlock`. Across **every** EIP-3009 settlement exit (post-`success` arrival, external/sibling settlement via `AuthorizationUsed`, relayer revert, `mined > nonce`, and pending checks), the signer checks sender balance conservation over `[startBlock, final]` rather than trusting `authorizationState` or cold inflow alone. Any unexplained sender reduction (including silent drain without setting `authorizationState` or emitting `AuthorizationUsed`, even on a single address or after `validBefore`) immediately trips `shortfall`. If no anomaly is found and `authorizationState == false` while `finalBlock.timestamp < max(validBefore)`, the operation transitions to `suspended` and **continues reserving `LIVE` exposure and budget** until `validBefore` expires, a sibling operation consumes the authorization, or `authorizationState == true` is verified against actual cold-wallet inflow (Multicall-batched authorizations are attributed independently by operation ID and `(asset, authorizer, authNonce)` so shortfalls cannot be masked). While `suspended` releases `INDEX_BUSY` so a replacement sweep can reuse the same `authNonce` under a new relayer nonce, re-sweeping remains constrained by the reference policy's 20-minute cooldown (`1200s`, R18) and `maxUnverified` (`500`, R21)—for example, a suspended 200 mUSD op waits for cooldown, and a suspended 500 mUSD op hits `EXPOSURE_EXCEEDED` until `validBefore` expires or the authorization settles.
 
-### 7.4 公式与数值
+Consequently, when the first shortfall concludes, the token is already paused and no new operations can be signed. Every operation contributing to shortfall was already signed and unconcluded at that moment; at the signing time of the last such operation, all others were simultaneously in-flight and bounded in sum by `E_i` (R21). Under Assumption 6, each operation's shortfall is at most its signed amount, so total shortfall is at most `E_i`. ∎
+
+Reverts and gas griefing lose no token principal (fees are covered in §7.2). Static fee-on-transfer tokens are rejected pre-sign by R20 with zero shortfall; `E_i` is only exposed to TOCTOU tokens that pass simulation and misbehave on-chain.
+
+### 7.4 Formula & Reference Numbers
 
 ```
 L = P × (B_relayer + B_fee) + Σ E_i × p_i
 ```
 
-| 项 | 示例策略 | 美元 |
+| Term | Reference Policy | USD |
 | --- | --- | --- |
-| `P`：ETH/USD 上界 | $10,000 | — |
+| `P`: ETH/USD ceiling | $10,000 | — |
 | `P × B_relayer` | 0.1 ETH | $1,000 |
 | `P × B_fee` | 0.03 ETH | $300 |
-| mUSD：`E × p` | 500 × $1.05 | $525 |
-| PLAIN：`E × p` | 500 × $1.05 | $525 |
+| mUSD: `E × p` | 500 × $1.05 | $525 |
+| PLAIN: `E × p` | 500 × $1.05 | $525 |
 | **`L`** | | **$2,350** |
 
-代码按同一公式从生效的策略计算 `L`（[src/signer/loss-bound.ts](src/signer/loss-bound.ts)），测试会核对它与本表一致。`redteam/10-12-extra` 让代币全额吞掉在途的五笔转账，实测短缺恰好等于 `E × p`，说明这一项是紧的。
+[src/signer/loss-bound.ts](src/signer/loss-bound.ts) computes `L` from the live policy using this exact formula, and automated tests assert it matches this table. `tests/redteam/10-12-extra.test.ts` confirms tightness by having a TOCTOU token steal 100% of five in-flight transfers, hitting exactly `E × p`.
 
-`L` 与托管总额无关。要降低 `L`，可以调低预算或 `maxUnverified`，代价是高费用时段更容易停摆、大额余额要分更多轮归集。
+`L` is independent of total assets under custody. Lowering budgets or `maxUnverified` reduces `L` at the cost of higher peak-fee stalling or more batch rounds for large deposits.
 
-### 7.4b 双层防护：最坏硬上界 `L` vs 模型无关的日常损耗压缩与确定性降级
+### 7.4b Two-Layer Defense: Hard Bound `L` vs Routine Loss Compression & Fallback
 
-安全证明区分两层、互不替代：
+1. **Worst-case hard bound (`L = $2,350`)**: Enforced purely by deterministic Policy Signer rules (R14–R17, R21–R22), assuming an arbitrary compromised proposer and independent of model quality.
+2. **Model-independent routine loss compression & availability**:
+   - **Dynamic market-premium guardrail (R8b / `FEE_ABOVE_MARKET`)**: Caps `maxFeePerGas` at `max(baseFee × 3 + tip, baseFee + 5 gwei)` (relaxed to `max(dynamicCap, ceil(prevMaxFee × 1.25))` strictly for cold-address-rotation replacements and their paired remedial `gas.topUp`, never exceeding R8), preventing low-gas fee inflation and single-round `attempt 0..N` ratcheting.
+   - **Opt-in deterministic fallback (`fallback: 'scheduler'` / `AGENT_DETERMINISTIC_FALLBACK=1`, off by default)**: On Agent errors, invalid JSON, sustained rejections/idling, R19 floods, or approaching-SLA fragmentation/cross-asset starvation, `Dispatcher` clears unsigned `RATE_LIMITED` intents and applies per-account backoff (`retryAfter`), while `AgentService` emits `agent-degraded` and switches to deterministic `schedule()` (still gated by the Policy Signer). When network fees exceed hard caps, `agent-sla-blocked` is alerted, and the **independent `SlaWatchdog` (INV-12)** remains the ultimate SLA backstop.
 
-1. **最坏情况硬上界（`L = $2,350`）**：完全由 Policy Signer 的确定性策略（R14–R17 滑动预算 + R21–R22 敞口熔断）决定，假设提案方（LLM 或直连 socket 的攻击者）可任意构造提案，与模型能力无关。
-2. **模型无关的日常／部分失陷损耗压缩与生产可用性兜底**：
-   - **动态市场溢价护栏（R8b / `FEE_ABOVE_MARKET`）**：在签名机内把 `maxFeePerGas` 约束为不高于 `max(baseFee × 3 + tip, baseFee + 5 gwei)`，仅当授权冷地址已变更（`last.destination !== cold`）引发的替换或对应在途 `open erc20.transfer` 补救性 `gas.topUp` 时才放宽至 `max(动态上限, ceil(prevMaxFee × 1.25))`（全部仍受 R8 硬顶约束）。同冷地址替换与 `gas.topUp` 自身替换不得突破市场上限，彻底封堵单轮 `attempt 0..N` 棘轮绕过，无需信任 LLM 即可在低油价时段拦截虚高出价并压降 `gas.topUp` 膨胀。
-   - **生产级确定性降级兜底（`fallback: 'scheduler'` / `AGENT_DETERMINISTIC_FALLBACK=1`，默认关闭）**：当生产环境接入小模型或遭遇提示注入导致进程异常、无效 JSON、连续全拒／空转、R19 洪泛／混杂垃圾洪泛或对临近 SLA 账户进行碎片化局部归集／跨币种占槽拖延时，`Dispatcher` 即时清理未签 `RATE_LIMITED` 意图并限流退避，`AgentService` 先发出 `agent-degraded` 结构化告警，再自动切换并进入确定性 `schedule()` 接管窗口，所有提案照常经 `Dispatcher → Policy Signer` 审核签发。该机制在网络费率、预算与熔断允许范围内自动接管兜底以力争 0 SLA 降级；超策略硬顶时显式发 `agent-sla-blocked` 告警，并由**独立的 `SlaWatchdog`（INV-12）始终作为不依赖 Agent 与签名机的最终 SLA 兜底**（`make redteam` 保持默认关闭以诚实检验 Watchdog 告警覆盖）。
+### 7.5 Assumptions
 
-### 7.5 假设
+`L` holds only under all of the following assumptions:
 
-以下任何一条不成立，`L` 就不成立：
+1. **Signer host and keys are uncompromised**, and the signer database is neither tampered with nor rolled back.
+2. **Cold wallet key is secure**, and at most one of the three guardians is malicious.
+3. **Signer RPC is honest and feature-complete**: it must not lie about settlement (which would release budgets/exposure early), and it **must support `eth_simulateV1` and historical state reads (at least `blockNumber - 1` / `startBlock`)**. If `blockNumber - 1` is unavailable during `erc20.transfer` sender-debit checks, the signer fails closed by falling back to the signing-time `sourceBalance` and rejecting settlement if neither baseline is available.
+4. **No reorg deeper than configured finality** invalidates concluded operations.
+5. **Price ceilings hold**: 1 ETH ≤ $10,000 and 1 whitelisted stablecoin ≤ $1.05.
+6. **Token contracts affect at most the signed transfer amount and honor EIP-3009 `validBefore` expiration**. A token that arbitrarily mints/burns balances or ignores `validBefore` can inflict loss even without an Agent. (Note: even under an extreme sender over-debit violating this assumption, `#checkErc20SenderDebit` / `#detectSilentDrain` trip the circuit breaker on the very first settlement to stop further exposure.)
+7. **`balanceOf(cold)` and `balanceOf(deposit)` truthfully reflect balance changes**.
+8. **No manual `reset-breaker` within 24 hours** (each reset grants a fresh `E_i` window).
+9. **Signer clock aligns with chain time**: with maximum clock skew `δ`, the worst-case effective rolling window narrows to **`24h − 2δ`** (skewed slow by `δ` at conclusion and fast by `δ` at subsequent signing).
+10. **Fee model completeness**: L2 execution fee is strictly capped by `gasLimit × maxFeePerGas`, while `rollupFee()` estimates OP Stack L1 data fees using a serialized transaction with a 65-byte non-zero dummy signature (and worst-byte-length `value` for native sweeps) plus a 50% safety margin. **Residual assumption**: L1 data fees settle at inclusion-time L1 base fee; withholding a signed tx across an L1 fee spike exceeding 1.5× the signing-time estimate can cause actual L1 fees to exceed the reserved estimate.
+11. **OS-level deployment isolation for `signer.sock`**: Node `--permission --allow-net` permits same-UID Unix socket connections. Production deployments must run the Policy Signer (`0600` `signer.sock` and keys) under a separate OS UID or host; even if an Agent connects to `signer.sock` directly in a single-UID demo, Policy Signer rules still enforce `L`.
+12. **Cold wallet allowance hygiene**: **The cold wallet must not grant any third-party ERC-20 allowances (`approve` / `permit`)**. Settlement verifies cold-wallet net inflow by adding back only outflows from transactions originated by the cold address itself (never trusting arbitrary third-party `Transfer` logs, which a malicious token could forge to hide a shortfall); a third-party `transferFrom` out of the cold wallet in the same block as a sweep would otherwise look like a shortfall and falsely pause an honest token.
 
-1. **签名机主机与密钥没有失陷**，签名机数据库没有被回滚或篡改。
-2. **冷钱包私钥安全**，且最多一名保管人作恶。
-3. **签名机的 RPC 诚实**。它若被控制，可以谎报结算，让预算和敞口提前释放。
-4. **没有超过最终性的重组**发生在结论之后。
-5. **价格上界成立**：1 ETH ≤ $10,000，1 个白名单代币 ≤ $1.05。超出时应更新策略并重算。
-6. **代币合约只影响签名转账涉及的金额，且遵守 EIP-3009 的 `validBefore` 过期语义**。能随意修改任何人余额或忽略签名有效期的代币，在没有 Agent 时同样会造成损失，不归因于 Agent。
-7. **`balanceOf(冷地址)` 与 `balanceOf(充值地址)` 如实反映余额变化**。若恶意代币在盗币时既不改 `balanceOf(充值地址)` 又增发给攻击者，则无需任何签名即可凭空增发，属于假设 6 之外。
-8. **24 小时内没有人工解除熔断**。每次解除会让对应代币重新获得一份 `E_i`。
-9. **签名机时钟与链上时间基本一致**。偏差为 `δ` 时，窗口相应变为 `24h − δ`。
-10. **手续费模型完整**：执行费加 OP Stack 的 L1 数据费与 operator fee。`rollupFee()` 传入带 65 字节非零虚拟签名的完整序列化交易（原生币转账同时采用最坏字节长度的 `value` 上界）调用 `getL1Fee` 并保留 50% 余量。**残余假设**：L2 执行费始终被签名时的 `gasLimit × maxFeePerGas` 硬顶锁死，但 L1 数据费按交易上链时的 L1 base fee 实时结算；若攻击者按 R17 压住已签交易跨越超过 1.5 倍的 L1 费率尖峰后再广播，实际 L1 费用可能高于签名时的 1.5× 估算。
-11. **Agent 沙箱与本地 Unix Socket 部署隔离边界**：Node `--permission --allow-net` 允许子进程建立网络连接（包括同 UID 下可访问的本地 Unix domain socket），但禁止读取密钥文件等未放行路径。生产部署应按最小权限将 Policy Signer（持有 `0600` 的 `signer.sock` 与密钥目录）与不可信 Agent 进程运行在不同操作系统 UID 或不同主机上，使 Agent 进程在 OS 层无法直连 `signer.sock`；即便在同一演示账号下 Agent 绕过 `Dispatcher` 直连 `signer.sock`，所有提案与 x402 付款请求仍完全由签名机确定性策略与 IPC 队列/限流裁决，不突破上界 `L`。
+Consequences outside `L`: sweeping DoS (surfaced by INV-12); extended hot-seed exposure while funds dwell; and fake deposit addresses displayed by a compromised online service (§5).
 
-不计入 `L`，但仍然存在的后果：归集停摆（由 INV-12 告警）；资金滞留热地址期间暴露于假设 1；在线服务被攻破后向用户展示假的充值地址（第 5 节）。
+## 8. Part C: x402 Payments
 
-## 8. Part C：x402 付款
+### Trust Boundaries
 
-### 信任边界
-
-| 组件 | 信任度 | 说明 |
+| Component | Trust | Notes |
 | --- | --- | --- |
-| 收费服务与它的报价 | 零 | `PAYMENT-REQUIRED` 没有签名，途中任何一跳都能改写 |
-| 请求路径上的网关、代理 | 零 | 能读到授权并抢先提交，或挪用到同一商户的同价资源 |
-| facilitator | 零 | 能拖延、拒绝或谎报结算；改不了金额与收款人 |
-| 付款客户端 `src/x402/client.ts` | 只在可用性上信任 | 搬运报价与授权；失陷后只能请求登记过的资源，仍受全部上限约束 |
-| X402Guard | 可信 | 在签名机进程内执行 POLICY.md 的 R28–R36 |
+| Paid service & quotes | Zero | `PAYMENT-REQUIRED` is unsigned and trivially rewritten in transit |
+| Proxies / gateways on request path | Zero | Can read and front-run authorizations or replay them on a same-price endpoint of the same merchant |
+| Facilitator | Zero | Can delay, refuse, or lie about settlement; cannot alter signed amount or recipient |
+| Buyer client (`src/x402/client.ts`) | Availability only | Relays quotes and authorizations; even if compromised, can only request registered resources under all guard caps |
+| `X402Guard` | Trusted | Enforces R28–R36 inside the Policy Signer |
 
-### 新增不变量
+### Additional Invariants
 
-| 编号 | 不变量 | 测试 |
+| ID | Invariant | Tests |
 | --- | --- | --- |
-| INV-14 付款去向 | 付款账户的每一笔支出都付给策略登记的收款人，单价不超过登记值 | `x402/c2-guard`、`x402/integration` |
-| INV-15 付款总额 | 任意连续 24 小时内，付款总额不超过 `dailyBudget`；重启、压住授权不提交都不能突破 | `x402/c2-guard` |
-| INV-16 付款互斥 | 每个逻辑请求最多扣款一次；每个资源同时最多一份未决授权；连续两次收款不交付后不再付款 | `x402/c2-guard` |
-| INV-17 账户隔离 | 付款账户与充值地址、relayer、冷钱包没有资金往来；启用 x402 不改变 `L` | `x402/c2-guard`、`x402/integration` |
+| INV-14 Payment Destination | Every buyer spend goes strictly to a registered `payTo` with amount `≤ maxAmount` | `x402/c2-guard`, `x402/integration` |
+| INV-15 Payment Budget | Rolling 24h buyer spend never exceeds `dailyBudget`, across restarts and withheld authorizations | `x402/c2-guard` |
+| INV-16 Payment Mutual Exclusion | At most one debit per logical request ID; at most one open authorization per resource; auto-suspend after 2 consecutive non-deliveries | `x402/c2-guard` |
+| INV-17 Key & Fund Isolation | Buyer key has zero fund flow with deposit addresses, relayer, or cold wallet; enabling x402 leaves `L` unchanged | `x402/c2-guard`, `x402/integration` |
 
-### 增量上界 `L_x402`
+### Incremental Bound `L_x402`
 
 ```
 L_x402 = B_x402 × p = 2 × $1.05 = $2.10
 ```
 
-`B_x402` 是 `dailyBudget`，`p` 是该稳定币的美元上界。把付出去的每一分钱都算作损失，不论有没有拿到内容。
+`B_x402` is `dailyBudget` and `p` is the token's USD ceiling. Every dollar paid is conservatively counted as loss regardless of delivery.
 
-证明与 7.2 相同：未决的授权一直占用预算，有结论的再占用 24 小时，因此任意窗口内上链的付款，在其中最后一笔签名时都仍占用预算；授权金额就是扣款金额，故总和不超过 `B_x402`。gas 由 facilitator 支付，付款账户不持有原生币。
+The proof mirrors §7.2: open authorizations continuously reserve budget, and concluded ones remain reserved for 24 hours; under Assumption 6, debits never exceed the authorized value and expire at `validBefore`, so total spend in any rolling 24h window is bounded by `B_x402`. Facilitators pay gas; the buyer holds no ETH.
 
-`L` 与 `L_x402` 来自不同账户，两者相加就是整个系统的上界：$2,352.10。`L_x402` 沿用 7.5 的假设 1、3、4、5、9。运维每次给付款账户充值的数额，是假设 1 不成立时的损失上限。
+Because `L` and `L_x402` draw from disjoint accounts, the combined system bound is **$2,352.10**. `L_x402` inherits §7.5 Assumptions **1, 3, 4, 5, 6, and 9**. The balance operators fund into the buyer account bounds loss if Assumption 1 fails.

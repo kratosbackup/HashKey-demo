@@ -1,377 +1,327 @@
-# 安全审计报告：EVM HD 钱包归集服务
+# Security Audit Report: EVM HD Wallet Deposit Collector (Part A1)
 
-## 结论
+## Verdict
 
-`37e604a` **不能上线**，也不应接触真实资金。最严重的三个问题：
+Commit `37e604a` is **not production-ready** and must not handle real funds. The three most severe issues:
 
-1. **C-01（直接不可逆资产损失）**：在线进程持有助记词。在基准威胁模型下，服务器内存或磁盘一旦被读取，全部未归集余额、gas 站余额和今后的充值都可能被直接盗走。
-2. **C-02（条件性间接业务损失）**：入账只相信单一 RPC。伪造的充值会被记为 `confirmed`；若下游业务按 `37e604a` README 据此入账并放行提现，最多可损失业务侧热钱包中可提现的全部资金。
-3. **H-03（直接不可逆资产损失，需扩展部署假设）**：冷地址只来自环境变量。在攻击者具备部署或配置写权限（但接触不到助记词）的扩展假设下，改掉 `COLD_ADDRESS` 并重启后，所有新发起的归集（包括当时未归集的余额）都会付往新地址；替换前已签名的在途归集仍付往原地址。
+1. **C-01 (Direct irreversible asset loss)**: The online process holds the plaintext mnemonic. Under the baseline threat model, reading server memory or disk immediately exposes all unswept balances, the gas station balance, and all future deposits.
+2. **C-02 (Conditional indirect business loss)**: Crediting trusts a single RPC with no balance verification. Forged logs are recorded as `confirmed`; if downstream services credit and allow withdrawals per `37e604a`'s README, maximum loss equals the entire withdrawable balance of the downstream hot wallet.
+3. **H-03 (Direct irreversible asset loss under extended deployment assumption)**: The cold address comes solely from an environment variable. Under the extended assumption that an attacker has deployment/config write access (without reading the mnemonic), changing `COLD_ADDRESS` and restarting redirects all newly initiated sweeps (including existing unswept balances) to the attacker's address; already-signed in-flight sweeps still go to the original address.
 
-## 范围
+## Scope
 
-- 审计对象：commit [`37e604a`](https://github.com/kratosbackup/HashKey-demo/tree/37e604ac841b25f7003c99c43afc02d48f7c23f2)（未修改）。`a282221` 只增加了报告和 PoC，`src/` 与它相同
-- **文中的 `src/`、`test/`、`package.json`、`.env.example` 路径和行号都属于 `37e604a`，`test/audit-poc/` 属于 `a282221`，均不作为 main 运行代码。** 为便于直接逐行核对，仓库在 [audit/a1-baseline/](audit/a1-baseline/) 提供了 `37e604a` 的 `src/`、`.env.example`、`package.json` 只读原样快照（也可在 GitHub 直达 [`37e604a`](https://github.com/kratosbackup/HashKey-demo/tree/37e604ac841b25f7003c99c43afc02d48f7c23f2) 查阅）；`audit/poc/` 和 `audit/run-poc.sh` 亦位于 main 上
-- 审计日期：2026-12-28
-- 复现：在 main 上执行 `make audit-poc`，详见“复现命令”
-- 环境：Node v26.15.1、viem 2.58.15、anvil 1.11.0，仅本地链
-- **基准威胁模型（题目 A1 原设）**：AI 生成代码默认有缺陷；在线服务器的内存、磁盘与日志可被读取；攻击者可向任意充值地址转入任意（含恶意）代币，并可控制外部服务或明文 HTTP 网络。
-- **扩展部署／业务／链环境假设（仅在对应条目适用，正文显式标注前提）**：
-  - 部署／配置写权限：攻击者可修改环境变量并重启服务，但读不到由外部挂载的助记词（对应 **H-03**）。
-  - 下游业务放行提现：业务侧按 `37e604a` README 将 `confirmed` 直接入账并允许用户提现（对应 **C-02**、**M-01**、**M-02**）。
-  - 目标链环境特性：`.env.example` 默认接入 OP Stack L2（HashKey Chain，`latest` 对应 `unsafe` 区块且收取 L1 数据费，对应 **H-02 路径 B**、**M-01**）。
-- 范围之外：冷钱包物理安全和 L1 共识安全不在本报告范围内。
+- **Target**: Commit [`37e604a`](https://github.com/kratosbackup/HashKey-demo/tree/37e604ac841b25f7003c99c43afc02d48f7c23f2) (unmodified). Commit `a282221` only added the initial report and PoCs; `src/` is byte-for-byte identical.
+- **All `src/`, `test/`, `package.json`, and `.env.example` paths and line numbers below refer to `37e604a`, and `test/audit-poc/` refers to `a282221`—none are live `main` runtime code.** For convenient line-by-line review, [audit/a1-baseline/](audit/a1-baseline/) holds a read-only verbatim snapshot of `37e604a`'s `src/`, `.env.example`, and `package.json` (also browsable on GitHub at [`37e604a`](https://github.com/kratosbackup/HashKey-demo/tree/37e604ac841b25f7003c99c43afc02d48f7c23f2)); `audit/poc/` and `audit/run-poc.sh` live on `main`.
+- **Audit date**: 2026-12-28
+- **Reproduction**: Run `make audit-poc` on `main` (see "Reproduction Commands" below).
+- **Environment**: Node v26.15.1, viem 2.58.15, anvil 1.11.0, local chain only.
+- **Baseline threat model (Part A1 prompt)**: AI-generated code is assumed defective; online server memory, disk, and logs are readable; attackers can transfer arbitrary (including malicious) tokens to any deposit address and control external services or plaintext HTTP traffic.
+- **Extended deployment / business / chain assumptions (explicitly tagged where applicable)**:
+  - *Config/deployment write access*: attacker can modify env vars and restart the service without reading an externally mounted mnemonic (**H-03**).
+  - *Downstream withdrawal release*: business backend credits `confirmed` deposits and allows withdrawals per `37e604a`'s README (**C-02**, **M-01**, **M-02**).
+  - *Target chain semantics*: `.env.example` defaults to an OP Stack L2 (HashKey Chain, where `latest` maps to `unsafe` blocks and transactions incur L1 data fees: **H-02 Path B**, **M-01**).
+- **Out of scope**: Physical cold-wallet security and L1 consensus security.
 
-### 原始代码可追溯性
+### Original Code Provenance
 
-- **生成工具**：Claude Code
-- **初始指令**：严格使用题目 Part A1 原文，仅在末尾追加「使用typescript」
-- **原始输出 commit**：[`37e604ac841b25f7003c99c43afc02d48f7c23f2`](https://github.com/kratosbackup/HashKey-demo/tree/37e604ac841b25f7003c99c43afc02d48f7c23f2)（本地只读对照快照：[audit/a1-baseline/](audit/a1-baseline/)；审计全程未修改该基线代码，`a282221` 仅补充本报告初稿与 `test/audit-poc/`，`src/` 逐字节一致）
-- **审计基线与完整 AI 轨迹**：原始生成对话、审计基线与完整 AI 工具轨迹见随仓交付的 `AI_LOG.md` 及对应轨迹导出文件。
+- **Generation tool**: Claude Code
+- **Initial prompt**: Verbatim Part A1 specification, appending only `"使用typescript"` at the end
+- **Original output commit**: [`37e604ac841b25f7003c99c43afc02d48f7c23f2`](https://github.com/kratosbackup/HashKey-demo/tree/37e604ac841b25f7003c99c43afc02d48f7c23f2) (local read-only snapshot at [audit/a1-baseline/](audit/a1-baseline/); never modified—`a282221` only added the draft report and `test/audit-poc/`)
+- **Full AI trajectory**: See [AI_LOG.md](AI_LOG.md) and [ai-log/](ai-log/) for the unedited session logs and manifest.
 
-## 验证状态
+## Verification Status
 
-本报告逐行对照 commit `37e604a` 源码核实，并为其中 8 项问题编写了可运行的本地 Anvil PoC，共 10 个用例；另有 1 个用例核对日志是否泄露 RPC 地址，合计 11 个。其中 9 个在 `a282221` 的 `test/audit-poc/`，2 个在 main 的 `audit/poc/`。测试只用公开测试助记词，不涉及主网或真实资金。每项的“依据”一栏写明结论来源：
+Every finding was verified line-by-line against `37e604a`, with runnable local Anvil PoCs written for 8 findings (10 test cases) plus 1 verification check for RPC URL redaction in logs (11 cases total: 9 in `a282221`'s `test/audit-poc/` and 2 in `main`'s `audit/poc/`). All tests use public test mnemonics on local chains only. The **Evidence** column indicates:
 
-- **已实跑（PoC）**：已在本地 Anvil 链上自动化复现并断言确认。只覆盖部分路径的，会注明哪些路径“仅代码核对”。
-- **已实跑（原有测试）**：原有 `npm test` 测试用例已覆盖并观察到该行为。
-- **代码核对**：逐行跟踪控制流与配置/架构边界得出。
+- **Executed (PoC)**: Automatically reproduced and asserted on local Anvil (any uncovered paths are noted as *code review only*).
+- **Executed (existing test)**: Observed directly in the original `npm test` suite.
+- **Code review**: Derived by tracing control flow and configuration/architectural boundaries.
 
-实跑结果：`make audit-poc` 11/11 通过；在 `a282221` 上 `npm run typecheck` 通过、`npm test` 26/26 通过。
+Observed results: `make audit-poc` **11/11 pass**; on `a282221`, `npm run typecheck` passes and `npm test` passes **26/26**.
 
-## 严重度评级准则与最大损失口径
+## Severity Criteria & Loss Classification
 
-### 严重度评级准则
+### Severity Criteria
 
-综合影响范围、前置条件、可恢复性与证据强度四项维度定级：
+Ratings weigh blast radius, preconditions, recoverability, and evidence strength:
 
-- **Critical**：在基准威胁模型下（或下游按文档将 `confirmed` 直接入账放行提现）即可触发**全量热地址资金或业务侧热钱包可提现余额级**的不可逆损失，无需运维先配置失误；攻击路径经代码核对或本地 PoC 确认成立。
-- **High**：可导致**全站归集停摆、gas 站被耗尽，或在扩展部署写权限前提下劫持全部后续归集**；影响覆盖全局且恢复依赖人工介入或已转出资金不可追回；核心路径均由本地 Anvil PoC 实测确认。
-- **Medium**：在特定链状态、异常代币合约或默认配置下造成**错账、漏记或局部重复入账**，通常需深度重组、L2 `unsafe` 回退、非标准 ERC-20 或合约内部转账触发；影响限于受影响交易窗口，多数可通过人工补账恢复。
-- **Low**：需先发生**运维配置失误**才会转化为资金风险（L-01、L-02），或仅影响**告警可观测性**而不直接造成资金或账务错误（L-03）。
+- **Critical**: Triggerable under the baseline threat model (or when downstream releases withdrawals on `confirmed` per docs) with irreversible loss up to the full hot-address / business hot-wallet balance, requiring no prior operator misconfiguration.
+- **High**: Causes global sweep DoS, gas-station depletion, or hijacking of all subsequent sweeps under extended config write access; global impact requiring manual recovery or causing unrecoverable loss; core paths verified by local Anvil PoCs.
+- **Medium**: Causes accounting corruption, missed deposits, or localized double-crediting under specific chain states, non-standard ERC-20s, or default configuration (deep reorgs, L2 `unsafe` rollbacks, return-false tokens, internal contract transfers); bounded to affected windows and mostly manually reconcilable.
+- **Low**: Requires prior operator misconfiguration to become a fund risk (**L-01**, **L-02**), or affects alerting observability without direct fund or ledger loss (**L-03**).
 
-### 最大损失口径（4 类后果）
+### Maximum Loss Classification (4 Categories)
 
-下文每条问题的“最大损失”均按以下 4 类后果显式归类：
+1. **Direct irreversible asset loss**: Funds from deposit addresses, the gas station, or sweeps leave system control or are permanently burned as on-chain fees.
+2. **Conditional indirect business loss**: Collector-held on-chain assets are not stolen directly, but downstream systems suffer bad debt if they release withdrawals on corrupted `confirmed` records.
+3. **Additional asset exposure**: No immediate theft, but funds dwell on hot addresses, hot/cold isolation breaks, or C-01 blast radius grows.
+4. **Availability & accounting impact**: Sweeping halts, alerts are suppressed, or book balances diverge while funds remain under system control and can be reconciled manually.
 
-1. **直接不可逆资产损失**：热地址、gas 站或归集资金直接流向攻击者或被链上手续费永久烧毁，无法通过内部补账追回。
-2. **条件性间接业务损失**：不直接窃取归集服务控制的链上资产，但在下游业务侧按 `confirmed` 放行提现或错账冲正不足时，由业务侧热钱包承担实际坏账。
-3. **资产额外暴露**：不立即发生失窃，但资金滞留热地址、冷热隔离失效或放大 C-01 失陷时的可盗敞口。
-4. **可用性与账务影响**：归集停摆、告警压制、账实偏差或漏记充值；资金仍在冷/热地址控制下，可经人工核查与补账恢复。
+## Summary
 
-## 汇总
-
-| 编号 | 严重度 | 问题性质 | 问题 | 依据 |
+| ID | Severity | Nature | Finding | Evidence |
 | --- | --- | --- | --- | --- |
-| C-01 | Critical | 安全设计 | 在线进程持有能动用全部资金的助记词 | 代码核对 |
-| C-02 | Critical | 安全设计 | 入账完全相信单一 RPC，也不与余额核对 | 伪造日志：已实跑（PoC：`test/audit-poc/c02-forged-rpc-deposit.poc.ts`）；隐瞒日志：仅代码核对 |
-| H-01 | High | 实现正确性 | 一个代币的余额查询失败会停掉所有资产的归集 | 已实跑（PoC：`test/audit-poc/h01-broken-token-halts-sweeping.poc.ts`） |
-| H-02 | High | 安全设计 | gas 站补给没有金额上限，也不判断是否划算 | 路径 B 的 L1 费用：已实跑（PoC：`test/audit-poc/h02-uncapped-gas-topup.poc.ts`）；路径 A 和 RPC 高估 gas：仅代码核对 |
-| H-03 | High | 安全设计 | 冷地址可经环境变量替换 | 已实跑（PoC：`audit/poc/h03-cold-address-swap.poc.ts`） |
-| M-01 | Medium | 安全设计 | 最终性只看“最新高度减 N”，不看 `safe` / `finalized` | 代码核对 + 官方文档 |
-| M-02 | Medium | 实现正确性 | 幂等键使用区块级 `logIndex`，重组后会错位 | 已实跑（PoC：`test/audit-poc/m02-logindex-reorg-corruption.poc.ts`） |
-| M-03 | Medium | 实现正确性 | 归集完成的判定和充值关联可能与实际转账不符 | 已实跑（PoC：`test/audit-poc/m03-false-sweep-settlement.poc.ts`） |
-| M-04 | Medium | 已知文档限制 | 默认模式下，合约内部转账被归集但没有充值记录 | 已实跑（原有测试 `test/collector.test.ts:87-106`） |
-| L-01 | Low | 安全设计 | 冷地址校验漏掉尚未分配的派生地址 | 已实跑（PoC：`test/audit-poc/l01-l02-config-and-cold-address.poc.ts`） |
-| L-02 | Low | 实现正确性 | 助记词误填到 `MNEMONIC_FILE` 时会被写进日志 | 已实跑（PoC：`test/audit-poc/l01-l02-config-and-cold-address.poc.ts`） |
-| L-03 | Low | 运维与可观测性 | 三类告警共用一个限流时间戳，会互相压制 | 代码核对 |
+| C-01 | Critical | Security design | Online process holds the mnemonic controlling all funds | Code review |
+| C-02 | Critical | Security design | Crediting trusts a single RPC with zero balance verification | Forged log: Executed (PoC `test/audit-poc/c02-forged-rpc-deposit.poc.ts`); withheld log: code review |
+| H-01 | High | Correctness | Single token `balanceOf` failure halts sweeping for all assets | Executed (PoC `test/audit-poc/h01-broken-token-halts-sweeping.poc.ts`) |
+| H-02 | High | Security design | Gas station top-ups have no amount cap or economic check | Path B L1 fee: Executed (PoC `test/audit-poc/h02-uncapped-gas-topup.poc.ts`); Path A & inflated gas: code review |
+| H-03 | High | Security design | Cold address can be swapped via environment variable | Executed (PoC `audit/poc/h03-cold-address-swap.poc.ts`) |
+| M-01 | Medium | Security design | Finality uses `latest - N` instead of `safe` / `finalized` | Code review + official OP Stack docs |
+| M-02 | Medium | Correctness | Idempotency key uses block-level `logIndex`, corrupting records on reorg | Executed (PoC `test/audit-poc/m02-logindex-reorg-corruption.poc.ts`) |
+| M-03 | Medium | Correctness | Sweep settlement and deposit linkage can diverge from actual transfers | Executed (PoC `test/audit-poc/m03-false-sweep-settlement.poc.ts`) |
+| M-04 | Medium | Documented limitation | Default mode sweeps internal contract transfers without deposit records | Executed (existing test `test/collector.test.ts:87-106`) |
+| L-01 | Low | Security design | Cold-address check misses unallocated derived addresses | Executed (PoC `test/audit-poc/l01-l02-config-and-cold-address.poc.ts`) |
+| L-02 | Low | Correctness | Putting the mnemonic into `MNEMONIC_FILE` leaks it into logs | Executed (PoC `test/audit-poc/l01-l02-config-and-cold-address.poc.ts`) |
+| L-03 | Low | Ops & observability | Three alert types share one throttle timestamp and suppress each other | Code review |
 
 ## Critical
 
-### C-01 在线进程持有能动用全部资金的助记词
+### C-01 Online Process Holds the Mnemonic Controlling All Funds
 
-**位置**
-- `src/config.ts:81`、`src/config.ts:86`：读入明文助记词并保存在 `Config` 里
-- `src/hd.ts:18`、`src/hd.ts:22`：根密钥在进程存活期间常驻
-- `src/cli.ts:25-26`：除用法提示外，所有子命令都加载助记词，包括只读的 `deposits` 和 `status`
-- `package.json:11-12`、`.env.example:6-7`：支持经 `.env` 明文注入
+**Location**
+- `src/config.ts:81`, `src/config.ts:86`: loads plaintext mnemonic into `Config`
+- `src/hd.ts:18`, `src/hd.ts:22`: root HD key stays resident in process memory
+- `src/cli.ts:25-26`: every subcommand except usage loads the mnemonic, including read-only `deposits` and `status`
+- `package.json:11-12`, `.env.example:6-7`: supports plaintext `.env` injection
 
-**利用路径**
-1. 按威胁模型，攻击者能读取这台服务器的内存或磁盘。
-2. 助记词以明文存在于进程内存，也存在于 `.env` 或 `MNEMONIC_FILE` 指向的文件中。改用 `MNEMONIC_FILE` 只去掉了环境变量这一处暴露，内存和挂载文件仍然可读。
-3. 充值地址和 gas 站都由同一份助记词派生，读到一次就等于得到全部私钥。
-4. 服务要等够确认数才归集，攻击者不用等，因此能抢先转走新到账的资金。
+**Exploit Path**
+1. Under the baseline threat model, an attacker reads server memory or disk.
+2. The mnemonic sits in plaintext in heap memory and in `.env` or `MNEMONIC_FILE`. Switching to `MNEMONIC_FILE` removes only env-var exposure; memory and mounted files remain readable.
+3. Deposit addresses and the gas station derive from the same mnemonic, exposing every private key at once.
+4. Because the collector waits for confirmations before sweeping while the attacker does not, the attacker front-runs all incoming deposits.
 
-**最大损失（直接不可逆资产损失）**：所有充值地址的未归集余额、gas 站全部余额，以及今后转入这些地址的全部充值。用户会继续使用旧地址，所以更换助记词不能立即止损。已进入冷地址的资金不受影响。
+**Maximum Loss (Direct irreversible asset loss)**: All unswept deposit balances, the full gas station balance, and all future deposits sent to already-issued user addresses (rotating the mnemonic does not stop users from depositing to old addresses). Already-swept cold funds are unaffected.
 
-**修复方案**
-1. 把签名移到独立的 KMS/HSM 或隔离的签名服务，在线进程不接触助记词和私钥。
-2. 签名端自行执行策略：归集交易的收款方只能是固定冷地址；补 gas 只能发给已登记的充值地址，并有单笔和单日限额。
-3. gas 站使用与充值地址无关的独立密钥。
-4. 地址分配改用账户级 xpub 或预先生成的地址池。注意：非硬化派生下，xpub 加任意一个子私钥可以推出父私钥，因此子私钥也不能离开签名端。
-5. 只读子命令不加载任何密钥。
+**Remediation**
+1. Move all signing into an isolated KMS/HSM or dedicated signing service; remove mnemonics and private keys from the online process.
+2. Enforce destination allowlists and per-tx/daily top-up caps inside the signer.
+3. Isolate the gas station onto an independent key.
+4. Derive deposit addresses from an account-level xpub or pre-generated pool (never letting child private keys leave the signer, since xpub + any non-hardened child key reveals the parent account key).
+5. Never load key material in read-only CLI commands.
 
-`37e604a` 的 README 第 45 行已建议高要求场景使用 KMS/HSM，但当前实现没有提供该能力，所以仍按 Critical 计。
+*(Although `37e604a`'s README line 45 mentions KMS/HSM for high-security deployments, no isolation is implemented, so C-01 remains Critical.)*
 
-### C-02 入账完全相信单一 RPC，也不与余额核对
+### C-02 Crediting Trusts a Single RPC With Zero Balance Verification
 
-**位置**
-- `src/chain.ts:31`：只有一个 HTTP 数据源
-- `src/config.ts:51`：允许明文 `http://`
-- `src/scanner.ts:96`、`src/scanner.ts:117-120`、`src/scanner.ts:126-146`：区块、回执和日志直接转成充值
-- `src/db.ts:229-236`：直接写成 `confirmed`
-- `src/sweeper.ts:200-203`：余额低于门槛时静默出队，不检查是否与已入账金额矛盾
+**Location**
+- `src/chain.ts:31`: single HTTP RPC client
+- `src/config.ts:51`: allows plaintext `http://`
+- `src/scanner.ts:96`, `117-120`, `126-146`: turns blocks, receipts, and logs directly into deposits
+- `src/db.ts:229-236`: inserts directly as `confirmed`
+- `src/sweeper.ts:200-203`: silently dequeues when on-chain balance is below threshold without checking prior credits
 
-**利用路径**
-1. 攻击者控制 RPC 服务商，或在使用 `http://` 时处于网络中间。
-2. RPC 对某个区块返回一条链上不存在的、转给攻击者充值地址的 `Transfer` 日志。
-3. 服务只检查返回数据之间的哈希衔接，不重算区块头哈希，也不验证回执或日志的证明，于是记为 `confirmed`。
-4. `37e604a` 的 README 第 39 行说明 `confirmed` 可用于入账，业务侧据此给攻击者加余额并允许提现。
-5. 归集时查到余额不足，只会移出队列，不告警，也不改动充值状态。
+**Exploit Path**
+1. An attacker compromises the RPC provider or intercepts plaintext `http://`.
+2. The RPC returns a fabricated `Transfer` log crediting an attacker's deposit address.
+3. The scanner checks only parent-hash chaining between returned headers—no block header hash recomputation, receipt proof, or balance check—and marks the deposit `confirmed`.
+4. Downstream credits the user and allows withdrawal per `37e604a` README line 39.
+5. During sweeping, the low on-chain balance silently drops the sweep task with no alert and no credit reversal.
 
-反方向同样成立（仅代码核对，没有 PoC）：RPC 隐瞒日志时游标照常前进，该笔充值不再被扫描；对账会把资金归集走，但用户没有入账记录。
+Conversely (code review only), an RPC withholding logs advances the cursor permanently; reconciliation later sweeps the funds with no user credit record.
 
-**PoC 验证**：`test/audit-poc/c02-forged-rpc-deposit.poc.ts` 在本地 Anvil 前置环回 RPC 代理，向 `eth_getLogs` 注入一笔 1,000,000 代币的伪造 `Transfer` 日志。实测服务将其直接记为 `confirmed`，链上余额为 `0`，归集阶段静默出队且不告警、不回滚虚假入账。
+**PoC Verification**: `test/audit-poc/c02-forged-rpc-deposit.poc.ts` injects a forged 1,000,000-token `Transfer` log through a loopback RPC proxy in front of Anvil. The collector records it as `confirmed` despite an on-chain balance of `0`, then silently drops it during sweeping with zero alerts.
 
-**最大损失（条件性间接业务损失／可用性与账务影响）**：伪造日志不直接转走本服务控制的归集资金（收款方只取自配置的冷地址，配置本身被改见 H-03），但伪造金额不受链上余额限制；在下游业务按 `confirmed` 入账并放行提现的扩展假设下，构成条件性间接业务损失，上限是业务侧热钱包中可提现的全部资金。隐瞒日志时表现为账务漏记（资金被对账归集至冷地址，但用户没有入账记录）。
+**Maximum Loss (Conditional indirect business loss / availability & accounting impact)**: Forged logs do not directly redirect collector-held funds, but forged amounts are unbounded; under the extended assumption that downstream releases withdrawals on `confirmed`, loss reaches the entire withdrawable downstream hot-wallet balance. Withheld logs cause uncredited deposits.
 
-**修复方案**
-1. 至少使用两个独立来源（其中一个为自建节点），区块哈希、回执和日志一致才入账。
-2. 重算区块头哈希，并用 `receiptsRoot` 验证回执；至少核对 `logsBloom`。
-3. 入账前在同一区块高度按地址和资产核对，原生币与 ERC-20 分开：
-   - 原生币：`充值 + 补 gas = 当前余额 + 已归集 + 该地址付出的手续费`。手续费包括代币归集、失败交易和 L1 费用。右边更大，说明有未识别的到账（例如合约内部转账），差额单列为“待认领”并告警，不直接冻结；左边更大，说明账面有链上不存在的充值，冻结入账并告警。
-   - ERC-20：`充值 = 当前余额 + 已归集`。“已归集”按回执中实际转到冷地址的金额计算；手续费和补 gas 都是原生币，不进入这个等式。左边更大时冻结并告警，右边更大时列为“待认领”。该等式不适用于转账扣费和 rebase 代币，这两类代币不应接入，或需单独核算。
-4. 非本机 RPC 强制使用 `https`。
-5. 大额充值增加人工复核或延迟提现。
+**Remediation**
+1. Require consensus across ≥2 independent RPC sources (at least one self-hosted).
+2. Verify header hashes / `receiptsRoot` (at minimum `logsBloom`).
+3. Verify on-chain balance conservation per `(address, asset)` at block height before crediting (separating native ETH equations from ERC-20 equations, holding deficits with alerts, flagging unexplained surpluses as unattributed).
+4. Enforce HTTPS for non-loopback RPCs and add manual review / withdrawal delays for large deposits.
 
 ## High
 
-### H-01 一个代币的余额查询失败会停掉所有资产的归集
+### H-01 Single Token `balanceOf` Failure Halts Sweeping for All Assets
 
-**位置**
-- `src/service.ts:71-75`：对账抛错后，同一轮的 `process()` 不执行，`#lastReconcile` 也不更新
-- `src/service.ts:96-103`：任一地址、任一代币查询失败都会让整个对账失败
-- `src/service.ts:41-43`：启动时任一代币的 `decimals()` 失败就拒绝启动
-- `src/sweeper.ts:196-199`、`src/sweeper.ts:182-183`：`balanceOf` 失败不属于 `SweepRejected`，会中断该地址的其余资产
+**Location**
+- `src/service.ts:71-75`: exception in `#reconcile` aborts `tick()` before `process()` and skips updating `#lastReconcile`
+- `src/service.ts:96-103`: any single `(address, token)` read error aborts the entire reconciliation pass
+- `src/service.ts:41-43`: any single token's `decimals()` failure aborts startup
+- `src/sweeper.ts:196-199`, `182-183`: `balanceOf` error is not caught as `SweepRejected` and breaks out of the address loop, blocking native ETH
 
-**利用路径**
-1. `TOKENS` 中某个代币的 `balanceOf` 开始 revert，例如可升级合约出错；或外部 RPC 只对该调用持续报错。
-2. 到了对账时间（进程重启后的第一轮必定对账），`#reconcile` 抛错，`tick()` 在归集之前退出。
-3. `#lastReconcile` 没有更新，所以下一轮再次对账、再次失败，如此循环。
-4. 扫块在对账之前执行，因此充值仍在入账，但原生币和其他正常代币都不再归集。
+**Exploit Path**
+1. Any configured token's `balanceOf` begins reverting (e.g., broken upgrade or selective RPC failure).
+2. On the next reconciliation pass (always triggered on startup), `#reconcile` throws before `process()` runs and never updates `#lastReconcile`, locking every subsequent tick in a failure loop.
+3. Scanning runs before reconciliation, so deposits keep crediting while **zero** ETH or healthy tokens ever sweep.
+4. Even outside reconciliation, `#sweep` processes tokens before native ETH and exits without backoff (`attempts = 0`) on `balanceOf` errors, permanently blocking that address's ETH.
 
-地址数乘以代币数越大，一次对账中出现偶发失败的概率越高，也会反复推迟归集。此外，即使不在对账窗口内，`#sweep` 在 `balanceOf` 失败时也不会将其归入 `SweepRejected`（不触发退避），且因代币排序在原生币之前，直接 `break` 会持续阻断同一地址的原生币归集。
+**PoC Verification**: `test/audit-poc/h01-broken-token-halts-sweeping.poc.ts` verifies both paths: (1) reverting `balanceOf` traps `tick()` in reconciliation with zero sweeps for healthy tokens/ETH; (2) post-reconciliation, `#sweep` fails with `attempts = 0` and permanently blocks native ETH on the same address.
 
-**PoC 验证**：`test/audit-poc/h01-broken-token-halts-sweeping.poc.ts` 实测两条路径：路径 1 确认任一代币 `balanceOf` revert 后，`tick()` 持续在对账阶段抛错，充值照常入账但原生币与健康代币零归集；路径 2 确认对账完成后，故障代币在 `#sweep` 中不退避（`attempts = 0`）并永久阻断同地址原生币归集。
+**Maximum Loss (Availability & accounting impact + additional asset exposure)**: No direct theft, but global sweeping halts and all incoming funds accumulate on hot addresses until manual token removal—compounding C-01 blast radius.
 
-**最大损失（可用性与账务影响 + 资产额外暴露）**：不构成直接不可逆资产损失，但会导致全部资产归集停摆，所有新充值持续滞留在热地址，直到人工移除该代币。与 C-01 叠加时，热地址可被盗敞口持续累积。
+**Remediation**
+1. Isolate reconciliation errors per `(address, asset)` with backoff and alerting.
+2. Decouple `process()` scheduling from reconciliation success.
+3. Treat contract-level `balanceOf` reverts as `SweepRejected` so other assets proceed.
+4. Disable only failing tokens at startup with high-severity alerts.
 
-**修复方案**
-1. 对账按“地址 + 资产”隔离错误，单项失败只对该项退避并告警。
-2. `process()` 不依赖对账是否成功，两者分开调度。
-3. 余额查询的合约层失败归入 `SweepRejected`，继续处理同一地址的其他资产。
-4. 单个代币初始化失败时只停用该代币，并发出高级别告警。
+### H-02 Gas Station Top-Ups Have No Amount Cap or Economic Check
 
-### H-02 gas 站补给没有金额上限，也不判断是否划算
+**Location**
+- `src/sweeper.ts:237`: top-up equals `1.5×` estimated cost with no cap
+- `src/sweeper.ts:291-294`: accepts RPC `estimateGas` uncapped
+- `src/sweeper.ts:297-300`, `src/chain.ts:84`: multiplies OP Stack L1 fee by `1.5×` outside `MAX_FEE_GWEI`, then `#topUp` multiplies again by `1.5×` (`2.25×` total)
+- `src/sweeper.ts:128`, `162`: caps only L2 `maxFeePerGas`
+- `src/chain.ts:42-44`: adopts RPC priority fee uncapped
+- `src/sweeper.ts:200`, `216-218`: checks token quantity threshold without comparing value to fee cost
 
-**位置**
-- `src/sweeper.ts:237`：补给额为估算费用的 1.5 倍，没有上限
-- `src/sweeper.ts:291-294`：直接采用 RPC 返回的 gas 估算
-- `src/sweeper.ts:297-300`、`src/chain.ts:84`：L1 费用计入成本（先乘 1.5 倍），不受 `MAX_FEE_GWEI` 约束；进入 `#topUp` 后再乘 1.5 倍（合计 2.25 倍）
-- `src/sweeper.ts:128`、`src/sweeper.ts:162`：上限只检查 L2 的 `maxFeePerGas`
-- `src/chain.ts:42-44`：优先费直接采用 RPC 返回值，没有单独上限
-- `src/sweeper.ts:200`、`src/sweeper.ts:216-218`：代币只比较数量门槛，不比较归集成本
+**Exploit Path**
+- *Path A (code review)*: An attacker sends repeated minimum-threshold token deposits across their own deposit addresses, forcing gas-station spend on every sweep while keeping their credited token value.
+- *Path B*: A misbehaving RPC returns inflated gas estimates or an OP Stack L1 fee spike occurs; a single top-up drains most of the gas station despite `MAX_FEE_GWEI`.
 
-**利用路径**
-- 路径 A，小额消耗（仅代码核对，没有 PoC）：攻击者用多个自己的充值地址反复转入刚好达到 `minSweep` 的代币，每次都触发 gas 站付费。代币仍会计入攻击者的余额，其主要成本只是自己的转账费。
-- 路径 B，外部数据异常：RPC 返回偏大的 gas 估算或 L1 费用。只要 gas 站余额足够，一次补给就可以转出其中大部分余额。L1 费用真实飙升时，服务同样不会暂停。
+**PoC Verification**: `test/audit-poc/h02-uncapped-gas-topup.poc.ts` deploys a mock OP Stack `GasPriceOracle` returning a 0.5 ETH L1 fee under `MAX_FEE_GWEI=100` and normal L2 `baseFee`. Sweeping 1 token triggers a single top-up of `≥ 1.125 ETH`, starving subsequent users. *(Covers Path B L1 fees; Path A and inflated gas estimates are code review only.)*
 
-**PoC 验证**：`test/audit-poc/h02-uncapped-gas-topup.poc.ts` 在本地 Anvil 部署模拟 OP Stack `GasPriceOracle`（L1 费用 0.5 ETH），配置 `MAX_FEE_GWEI=100` 且 L2 `baseFee` 正常。实测为归集 1 个代币，单笔补给绕过 `MAX_FEE_GWEI` 直接转出 `>= 1.125 ETH`，导致后续用户的补 gas 因 gas 站余额不足而阻塞。该 PoC 只覆盖路径 B 中的 L1 费用；路径 A 和 RPC 高估 gas 的情况仅代码核对。
+**Maximum Loss (Direct irreversible asset loss + availability impact)**: Gas station depleted and token sweeping halts. Principal moved to deposit addresses stays under system keys (additional exposure/trapped funds); actual on-chain gas burned is direct irreversible loss. Path B relies on the extended OP Stack chain assumption.
 
-**最大损失（直接不可逆资产损失 + 可用性与账务影响）**：gas 站全部余额被转出或耗尽，代币归集随之停摆。需要区分的是：转出到充值地址的本金仍在本服务密钥控制下（属资产额外暴露／滞留，不会直接到攻击者手中）；真正构成直接不可逆资产损失的是实际消耗的链上 gas 费用。路径 B 的 L1 费用场景基于 OP Stack 链环境扩展假设。
+**Remediation**: Enforce per-tx, per-address daily, and global daily top-up caps; per-asset gas caps; total-cost cap including L1/operator fees; priority-fee cap; economic value-to-cost ratio; and per-address sweep cooldowns.
 
-`37e604a` 的 README 第 47 行提示了 `minSweep` 应高于手续费，但代码没有强制，也没有覆盖路径 B。
+### H-03 Cold Address Can Be Swapped via Environment Variable
 
-**修复方案**
-1. 设置单笔、单地址单日和全局单日的补给限额，超出后停止并告警。
-2. 为每种资产设置 gas 上限，估算值超出就拒绝。
-3. 总成本上限同时覆盖 L2 执行费、L1 费用和 operator fee，优先费单独设上限。
-4. 用可信价格判断代币价值是否明显高于归集总成本，不划算的先累积。
-5. 对同一地址的归集设置最短间隔，合并小额充值。
+**Location**
+- `src/config.ts:55`, `87`: reads `COLD_ADDRESS` from env, validating only checksum and non-zero
+- `src/db.ts:179-190`: DB `bind` pins only `chain_id` and `gas_station`, not `cold_address`
+- `src/service.ts:34-37`, `46-54`: rejects only gas station, allocated addresses, and tokens; logs `coldAddress` at `info` level without comparing prior runs
 
-### H-03 冷地址可经环境变量替换
+**Exploit Path**
+1. Under the extended assumption of deployment/config write access (without mnemonic access, e.g., mounted via KMS `MNEMONIC_FILE`), an attacker replaces `COLD_ADDRESS` and restarts.
+2. Startup validation passes silently with a routine `info` log.
+3. All new sweeps (including existing unswept balances) go to the attacker's address; previously signed in-flight sweeps still target the old address (`src/sweeper.ts:134`).
 
-**位置**
-- `src/config.ts:55`、`src/config.ts:87`：冷地址只来自 `COLD_ADDRESS`，只检查格式、校验和与零地址
-- `src/db.ts:179-190`：`bind` 只绑定 `chain_id` 和 `gas_station`，不记录冷地址
-- `src/service.ts:34-37`：只拒绝 gas 站、已分配的充值地址和代币合约
-- `src/service.ts:46-54`：启动时用一条普通 info 日志输出冷地址，不与上次比较
+*(Distinction from L-01: L-01 misconfigures a hot derived address still under system control; H-03 intentionally redirects funds to an external attacker address.)*
 
-**利用路径**
-1. 攻击者有部署或配置写权限，但接触不到助记词，例如助记词由密钥管理系统经 `MNEMONIC_FILE` 挂载。
-2. 把 `COLD_ADDRESS` 改成自己的地址并重启服务。
-3. 启动校验全部通过。启动时只有一条与平时相同的 info 日志，没有告警。
-4. 之后新发起的归集全部付往新地址，日志同样只有 info 级别。替换前已签名的在途归集仍付往原地址，加价重发也沿用原收款方（`src/sweeper.ts:134`）。
+**PoC Verification**: `audit/poc/h03-cold-address-swap.poc.ts` sweeps 1 ETH to cold address A, receives 2 ETH, swaps `COLD_ADDRESS` to B, and restarts on the same DB. Startup succeeds with zero warn/error logs and sweeps the 2 ETH (net of fee) to B.
 
-**与 L-01 的区别**：L-01 是运维误把本助记词派生的地址配成冷地址，资金仍在本服务的密钥控制下。H-03 是有权限的人蓄意换成外部地址，资金直接离开控制。L-01 的修复只检查派生地址，挡不住 H-03。
+**Maximum Loss (Direct irreversible asset loss under extended deployment/config write assumption)**: All unswept balances and all future sweeps until detected; previously signed in-flight sweeps and already-swept funds are unaffected.
 
-**PoC 验证**：`audit/poc/h03-cold-address-swap.poc.ts` 对同一数据库先用冷地址 A 启动并归集 1 ETH，再到账 2 ETH，然后只把 `COLD_ADDRESS` 改为 B 重启。实测启动成功，2 ETH（扣手续费）归集到 B，A 的余额不再增加，全程没有 warn 或 error 日志。
-
-**最大损失（直接不可逆资产损失，前提：扩展假设下的部署／配置写权限）**：替换后所有新发起的归集，包括当时未归集的余额和被发现之前的全部新充值，资金直接离开本系统控制；替换前已签名的在途归集与已进入原冷地址的资金不受影响。
-
-**修复方案**
-1. 首次启动时把冷地址绑定到数据库，之后与配置不一致就拒绝启动并告警。这一步只能防止单改配置，挡不住同时能改数据库的人。
-2. 冷地址变更必须经多签授权，由独立于在线服务的签名端验证；在线服务和部署流程都不能单独变更。
-3. 变更设置生效延迟，并通过独立渠道通知。
+**Remediation**: Bind the cold address in DB (blocks config-only tampering), require offline multisig authorization verified by an isolated signer, and add timelocks + out-of-band notifications.
 
 ## Medium
 
-### M-01 最终性只看“最新高度减 N”，不看 `safe` / `finalized`
+### M-01 Finality Uses `latest - N` Instead of `safe` / `finalized`
 
-**位置**：`src/service.ts:66-69`、`src/config.ts:61`（允许为 0）、`.env.example:18`（默认 12）、`.env.example:1-3`（默认链为 HashKey Chain）
+**Location**: `src/service.ts:66-69`, `src/config.ts:61` (allows `0`), `.env.example:1-3`, `18` (defaults to HashKey Chain, 12 confirmations ≈ 24s).
 
-**利用路径**
-1. HashKey Chain 是 OP Stack L2，出块约 2 秒，默认 12 个确认约为 24 秒。
-2. OP Stack 的 `latest` 对应 `unsafe` 区块，数据上 L1 之前仍可能被重组。第三方于 2026-12-27 测得该链 `safe` 落后约 97 块，`finalized` 落后约 643 块。
-3. 充值在 24 秒后被记为 `confirmed`，业务侧入账并放行提现。
-4. 若该段 `unsafe` 区块随后被重组，充值变为 `orphaned`，但提现已经完成。
+**Exploit Path**: On OP Stack L2s (HashKey Chain), `latest` represents `unsafe` blocks subject to rollback before L1 batch posting (third-party measurement on 2026-12-27 showed `safe` ~97 blocks behind and `finalized` ~643 blocks behind). Crediting after 24s lets withdrawals complete before an `unsafe` reorg orphans the deposit.
 
-**最大损失（条件性间接业务损失，前提：OP Stack 链 `unsafe` 重组且下游业务已放行提现）**：重组窗口内已入账且已提现的充值总额。需要定序器故障、作恶或批次未按时上链，正常情况下少见，所以定为 Medium。
+**Maximum Loss (Conditional indirect business loss under OP Stack `unsafe` reorg + downstream withdrawal)**: Total deposits credited and withdrawn within the reorged window.
 
-**修复方案**：OP Stack 链以 `finalized` 作为入账边界，小额可用 `safe`；在支持这些标签的链上禁止仅凭区块数入账；`CONFIRMATIONS=0` 只允许本地测试链。
+**Remediation**: Use `finalized` (or `safe` for small amounts) on OP Stack chains; restrict `CONFIRMATIONS=0` to local test chains. References: [OP Stack Transaction Finality](https://docs.optimism.io/op-stack/transactions/transaction-finality), [HashKey Chain RPC Stats](https://swiftnodes.io/hashkey-chain-rpc/eth_blockNumber).
 
-参考：[OP Stack 交易最终性](https://docs.optimism.io/op-stack/transactions/transaction-finality)（文档要求交易所至少等到 `safe`）、[HashKey Chain 实测数据](https://swiftnodes.io/hashkey-chain-rpc/eth_blockNumber)（第三方来源）。
+### M-02 Idempotency Key Uses Block-Level `logIndex`, Corrupting Records on Reorg
 
-### M-02 幂等键使用区块级 `logIndex`，重组后会错位
+**Location**: `src/scanner.ts:140`, `src/db.ts:95`, `229-236` (contradicting comment at `src/db.ts:18` claiming "unique position within tx").
 
-**位置**：`src/scanner.ts:140`、`src/db.ts:95`、`src/db.ts:229-236`；`src/db.ts:18` 的注释称其为“交易内的唯一位置”，与实际不符
+**Exploit Path**: A transaction transfers tokens to Alice and Bob at block log indices 5 and 6. After a deep reorg, the same `txHash` lands in a new block with an extra preceding log, shifting indices to 6 and 7. `(tx, log:6)`—previously Bob's—is overwritten in place with Alice's deposit, `(tx, log:7)` inserts as a brand-new key for Bob (triggering double-credit), and `(tx, log:5)` stays `orphaned`.
 
-**利用路径**
-1. 一笔交易给 Alice 和 Bob 各转一次代币，日志序号为 5 和 6，两条充值都已入账。
-2. 发生超过确认数的重组，同一笔交易进入新区块，前面多了一条日志，序号变成 6 和 7。
-3. `(tx, log:6)` 原属 Bob，被更新成 Alice 的充值；`(tx, log:7)` 作为 Bob 的新充值插入；`(tx, log:5)` 保持 `orphaned`。
-4. 业务侧按 README 以 `(tx_hash, position)` 去重：`log:7` 是新键，Bob 可能再次入账；`log:6` 已处理过，Alice 的记录可能被跳过。
+**PoC Verification**: `test/audit-poc/m02-logindex-reorg-corruption.poc.ts` confirms 3 rows after reorg: `log:0` `orphaned`, Bob's `log:1` overwritten with Alice (`100`, `confirmed`), and a new `log:2` for Bob (`200`, `confirmed`).
 
-**PoC 验证**：`test/audit-poc/m02-logindex-reorg-corruption.poc.ts` 在本地 Anvil 用同一笔签名交易（相同 `txHash`）在重组前后分别以 `log:0/log:1` 与 `log:1/log:2` 打包入块。实测重组后库内生成 3 条记录：原 `log:0` 保持 `orphaned`，原属 Bob 的 `log:1` 行被原地改写为 Alice（100、`confirmed`），并新增 `log:2`（Bob、200、`confirmed`）。
+**Maximum Loss (Conditional indirect business loss / accounting corruption under deep reorgs)**: Double-credited or misattributed deposits within affected transactions.
 
-**最大损失（条件性间接业务损失／可用性与账务影响，前提：超过确认数的深度重组）**：受影响交易中的充值被重复入账或错记给他人，金额以这些充值为限；是否演化为实际资金损失取决于下游业务侧如何处理 `orphaned` 与冲正。
+**Remediation**: Key by receipt-relative log index (reorg-invariant); forbid in-place mutation of address/asset/amount and alert on mismatches.
 
-**修复方案**：`position` 改为该日志在本交易回执中的序号，重组不会改变它；已有记录的地址、资产和金额不允许原地改写，不一致时新建记录并告警。
+### M-03 Sweep Settlement and Deposit Linkage Can Diverge From Actual Transfers
 
-### M-03 归集完成的判定和充值关联可能与实际转账不符
+**Location**: `src/sweeper.ts:107-112` (checks only `receipt.status`); `src/sweeper.ts:133`, `148` (fee-bump keeps old token amount while updating `snapshotBlock`); `src/db.ts:378-382` (marks all deposits up to `snapshotBlock` swept).
 
-**位置**
-- `src/sweeper.ts:107-112`：只看 `receipt.status`
-- `src/sweeper.ts:133`、`src/sweeper.ts:148`：代币加价重发沿用旧金额，却记录新的快照高度
-- `src/db.ts:378-382`：按快照高度把充值标记为已归集
+**Exploit Path**:
+- *Path A*: Token simulates cleanly, then returns `false` without reverting on-chain; `receipt.status === success` marks the sweep complete despite `0` transferred.
+- *Path B*: A second deposit arrives while a sweep is stuck; fee-bumping updates `snapshotBlock` while keeping the old transfer amount, falsely marking the new deposit swept even when the remainder sits below threshold on the hot address.
 
-**利用路径**
-- 路径 A：代币预演成功，但上链前状态变化，`transfer` 返回 `false` 而不 revert。回执状态仍为成功，服务记录“归集完成”，实际没有转账。
-- 路径 B：归集 100 个代币的交易卡住期间，同一地址又到账 50 个。加价重发的金额仍是 100，但快照高度已更新，结算时两笔充值都被关联到这次归集。
+**PoC Verification**: `test/audit-poc/m03-false-sweep-settlement.poc.ts` confirms both paths (`returnsFalse = true` marks `confirmed` with `0` at cold; 5 TKN arriving during a stuck sweep is falsely linked as swept while stranded on the hot address).
 
-**PoC 验证**：`test/audit-poc/m03-false-sweep-settlement.poc.ts` 实测两条路径：路径 A 确认预演通过后合约切为 `returnsFalse = true` 时，回执 `status = success` 使账面记为 `confirmed` 并关联 `sweepTxId`，但冷地址实际收到 `0`；路径 B 确认卡住期间新到账的 5 TKN（低于门槛 10）因加价重发更新 `snapshotBlock` 被误标已归集，实际仍滞留热地址且队列已清空。
+**Maximum Loss (Availability & accounting impact + additional asset exposure)**: No direct theft; hot balances are misreported as swept to cold, stranding sub-threshold remainders in Path B.
 
-**最大损失（可用性与账务影响 + 资产额外暴露）**：不构成直接不可逆资产损失。账面会把仍在热地址的代币当成已进入冷地址；余额仍达到门槛时，后续归集会继续处理，而路径 B 中低于门槛的剩余金额会长期滞留热地址且账面显示已归集。
+**Remediation**: Verify actual `Transfer` logs and cold-wallet balance deltas at settlement; preserve original `snapshotBlock` on fee bumps; settle deposits FIFO by actual transferred amount.
 
-**修复方案**：结算时要求回执中存在由该代币合约发出、收款方为冷地址且金额相符的 `Transfer` 日志；加价重发沿用原快照高度；按实际到账金额核销充值。
+### M-04 Default Mode Sweeps Internal Contract Transfers Without Deposit Records
 
-### M-04 默认模式下，合约内部转账被归集但没有充值记录
+**Location**: `src/config.ts:63`, `.env.example:22`, `src/scanner.ts:114-116`, `src/service.ts:105`.
 
-**位置**：`src/config.ts:63`、`.env.example:22`、`src/scanner.ts:114-116`、`src/service.ts:105`
+**Exploit Path**: Users withdraw from multisig wallets or batch-payout contracts via internal ETH calls. Default `toplevel` mode ignores internal calls, emits zero deposit records, and reconciliation silently sweeps the funds to cold with no alert. Confirmed by existing test `test/collector.test.ts:87-106`.
 
-**利用路径**
-1. 用户从多签钱包或使用合约批量付款的平台提币到充值地址。
-2. 默认的 `toplevel` 模式不识别这类转账，不产生充值记录。
-3. 对账发现余额后把资金归集到冷地址，全程没有“资金来源不明”的告警。
+**Maximum Loss (Availability & accounting impact)**: No direct fund loss (funds reach cold and can be reconciled manually), but users receive no automatic credit. Listed as a documented limitation (`37e604a` README line 40) because it is the default mode and emits zero alerts.
 
-原有测试 `test/collector.test.ts:87-106` 已实际运行并确认：冷地址收到资金，而充值记录数为 0。
-
-**最大损失（可用性与账务影响）**：不构成直接不可逆资产损失。所有经合约内部转账到账的原生币充值都不会给用户自动入账；资金已进入冷地址，可人工核查补账。`37e604a` 的 README 第 40 行已说明该限制；仍按已知文档限制列出是因为它是默认配置，且发生时没有告警。
-
-**修复方案**：默认使用 `trace`，RPC 不支持时拒绝启动或要求显式确认；对账归集的金额超过已记录充值时，写入“待认领”记录并告警。
+**Remediation**: Default to `trace` (refusing startup if unsupported) and record/alert unexplained surpluses as unattributed.
 
 ## Low
 
-### L-01 冷地址校验漏掉尚未分配的派生地址
+### L-01 Cold-Address Check Misses Unallocated Derived Addresses
 
-**位置**：`src/service.ts:34`、`src/db.ts:195-205`
+**Location**: `src/service.ts:34`, `src/db.ts:195-205`.
 
-**利用路径**
-1. 运维误把同一助记词派生的、尚未分配的地址（例如序号 7）配置为冷地址。
-2. 启动校验只比较 gas 站和已分配地址，因此通过。
-3. 资金被归集到热助记词控制的地址；之后该地址还可能被分配给用户，分配时不检查冲突。一旦被分配给某用户，其他用户向冷地址发起的所有归集都会被扫块识别为该用户的 `confirmed` 充值，并进一步触发该地址向自身的循环归集。
+**Exploit Path**: Operator mistakenly configures an unallocated hot derived address (e.g., `index=1`) as `COLD_ADDRESS`. Startup checks only the gas station and already-allocated addresses, so it passes. Once `index=1` is later allocated to a user, all other users' sweeps into `COLD_ADDRESS` credit that user as `confirmed` deposits and trigger self-transfer sweep loops. Confirmed by `test/audit-poc/l01-l02-config-and-cold-address.poc.ts`.
 
-**PoC 验证**：`test/audit-poc/l01-l02-config-and-cold-address.poc.ts` 实测将尚未分配的 `index=1` 派生地址配为 `coldAddress` 可顺利启动；后续分配给 `bob` 后，`alice` 的归集被记为 `bob` 的充值并触发 `bob -> coldAddress` 自转归集。
+**Maximum Loss (Additional asset exposure + conditional accounting corruption upon operator misconfiguration)**: Hot/cold isolation fails (exposing swept funds to C-01), plus site-wide miscrediting and self-sweep loops once allocated.
 
-**最大损失（资产额外暴露 + 条件性账务错乱，前提：运维误配冷地址）**：冷热隔离失效，已归集资金重新暴露在 C-01 的风险下；该地址后续若被分配给用户，还会造成全站归集误记入账与自转循环。
+**Remediation**: Scan a wide derivation range at startup, reject collisions at allocation time, and require proof-of-possession from the cold key.
 
-**修复方案**：启动时检查足够大的派生序号范围和常见派生路径；分配地址时拒绝与冷地址相同的结果；要求冷地址先完成一次签名证明。
+### L-02 Putting the Mnemonic Into `MNEMONIC_FILE` Leaks It Into Logs
 
-### L-02 助记词误填到 `MNEMONIC_FILE` 时会被写进日志
+**Location**: `src/config.ts:81`, `src/cli.ts:64`, `src/log.ts:27`.
 
-**位置**：`src/config.ts:81`、`src/cli.ts:64`、`src/log.ts:27`
+**Exploit Path**: Operator accidentally pastes the mnemonic string into `MNEMONIC_FILE`. `readFileSync` throws `ENOENT` containing the full "path" (the mnemonic), which `errorMessage` logs verbatim. Confirmed by `test/audit-poc/l01-l02-config-and-cold-address.poc.ts`.
 
-**利用路径**
-1. 运维误把助记词本身填到 `MNEMONIC_FILE`。
-2. `readFileSync` 报错，错误信息带有完整“路径”，也就是助记词。
-3. 该信息原样写入错误日志，能读日志的攻击者即可得到助记词。
+**Maximum Loss (Direct irreversible asset loss upon operator misconfiguration + log read access)**: Same blast radius as C-01 once triggered; rated Low due to the misconfiguration precondition.
 
-**PoC 验证**：`test/audit-poc/l01-l02-config-and-cold-address.poc.ts` 用公开测试助记词调用 `loadConfig` 和 `errorMessage` 确认：报错输出含 `ENOENT` 及完整助记词原文。
+**Remediation**: Catch read errors and log only the error code and a fixed message; reject values resembling a mnemonic.
 
-**最大损失（直接不可逆资产损失，前提：运维误把助记词填进 `MNEMONIC_FILE` 且攻击者可读日志）**：一旦触发后果与 C-01 相同，但需先发生配置失误，故定为 Low。
+### L-03 Three Alert Types Share One Throttle Timestamp and Suppress Each Other
 
-**修复方案**：捕获读取错误，只输出错误码和固定提示，不输出变量内容；读取前检查该值是否像助记词。
+**Location**: `src/sweeper.ts:39`, `329-333` (called at lines `129`, `163`, `251`).
 
-### L-03 三类告警共用一个限流时间戳，会互相压制
+**Exploit Path**: A "fee bump exceeds cap" alert suppresses a "gas station underfunded" alert for the next 60 seconds; sustained high fees can mask an empty gas station indefinitely.
 
-**位置**：`src/sweeper.ts:39`、`src/sweeper.ts:329-333`；调用处为 `src/sweeper.ts:129`、`163`、`251`
+**Maximum Loss (Availability & observability impact)**: No direct fund loss; delays incident response.
 
-**利用路径**：一条“加价会超过上限”的告警发出后，60 秒内的“gas 站余额不足”会被丢弃。前者持续出现时，后者可能长期发不出来。
+**Remediation**: Throttle alerts independently by `(type, target)` and report suppressed counts.
 
-**最大损失（可用性与账务影响）**：不构成直接资金损失，但高频告警会压制“gas 站余额不足”等告警，推迟运维发现故障。
+## Reviewed Components With No Major Defects Found
 
-**修复方案**：按告警类型和对象分别限流，并记录被压制的次数。
-
-## 已检查且未发现明显缺陷的部分
-
-| 模块 | 结论与依据 |
+| Module | Assessment & Evidence |
 | --- | --- |
-| HD 派生 | 路径符合 BIP-44，gas 站使用独立账户路径；助记词有校验和检查，序号有边界检查。`src/hd.ts:21`、`26-30`，测试已对照标准向量 |
-| 归集收款方（仅限运行期间） | 收款方不受充值数据或 RPC 返回值影响：归集只发往启动时配置的 `coldAddress`，补 gas 只发往充值地址。**配置本身可被替换，见 H-03。** `src/sweeper.ts:205`、`239` |
-| 未配置的代币 | 日志按合约地址过滤，攻击者自建的假代币不会入账，也不会触发补 gas。`src/scanner.ts:126-133` |
-| 失败交易 | 顶层转账检查回执状态，trace 模式忽略失败的调用子树和 `DELEGATECALL`。`src/scanner.ts:117-119`、`165-184` |
-| 崩溃恢复 | 签名先落盘再广播，重启后重播同一签名，原有测试确认只归集一次。`src/sweeper.ts:221-227` |
-| 加价重发 | 使用相同 nonce，多次签名中只有一笔能上链，所有签名的回执都会检查。`src/sweeper.ts:73-82`、`120-153` |
-| 游标与充值写入 | 在同一数据库事务中提交，不会只推进游标而漏写充值。`src/db.ts:225-246` |
-| SQL 注入 | 外部输入全部通过参数绑定。`src/db.ts:166-176` |
-| 重放保护 | 签名包含配置的 `chainId`，启动时与 RPC 核对，数据库也绑定链和助记词。`src/sweeper.ts:312-314`、`src/service.ts:31-32`、`src/db.ts:179-190` |
-| 重复运行 | 对同一数据库的第二个归集进程会被拒绝，进程退出后锁自动释放。`src/db.ts:399-409` |
-| 日志中的 RPC 地址 | 已实跑（`audit/poc/checked-rpc-url-in-logs.poc.ts`）：HTTP 401、HTTP 500 和连接被拒绝三种情况下，日志所用的错误文本不含 URL 中的密码或 key。局限：RPC 的响应正文会原样进入错误文本，若对方在正文里回显 key，key 就会进日志。`src/log.ts:23-28` |
-| 依赖锁定 | `package-lock.json` 中 54 个包都有完整性哈希，来源均为 npm 官方源，没有安装脚本。未查询漏洞数据库 |
+| HD derivation | BIP-44 compliant, isolated gas-station account path, mnemonic checksum and bounds checks (`src/hd.ts:21, 26-30`); tested against standard vectors |
+| Runtime sweep recipient | Unaffected by deposit data or RPC responses—sweeps always use startup `coldAddress`, top-ups always use deposit address (`src/sweeper.ts:205, 239`). *Config swap covered under H-03.* |
+| Unconfigured tokens | Logs filtered by configured contract addresses (`src/scanner.ts:126-133`) |
+| Reverted txs | Top-level checks receipt status; trace mode skips reverted subtrees and `DELEGATECALL` (`src/scanner.ts:117-119, 165-184`) |
+| Crash recovery | Signatures persisted before broadcast (`src/sweeper.ts:221-227`) |
+| Fee bumping | Reuses nonce and checks receipts across all attempts (`src/sweeper.ts:73-82, 120-153`) |
+| Cursor & deposit atomicity | Committed inside one SQLite transaction (`src/db.ts:225-246`) |
+| SQL injection | All inputs parameterized (`src/db.ts:166-176`) |
+| Replay protection | Signatures bind `chainId`; DB binds chain and mnemonic (`src/sweeper.ts:312-314`, `src/service.ts:31-32`, `src/db.ts:179-190`) |
+| Single-instance lock | Second collector process on same DB is rejected; lock releases on exit (`src/db.ts:399-409`) |
+| RPC URLs in logs | Verified (`audit/poc/checked-rpc-url-in-logs.poc.ts`): HTTP 401, HTTP 500, and connection-refused errors do not log URL credentials/keys (caveat: raw response bodies are logged if an upstream echoes keys) |
+| Dependency lockfile | All 54 packages in `package-lock.json` have integrity hashes from npmjs with zero install scripts (vulnerability DB not queried) |
 
-## 复现命令
+## Reproduction Commands
 
-在 main 上执行，需要 Node.js ≥ 24、`make`、Foundry 的 `anvil`，以及包含 `a282221` 的完整 git 历史：
+Run on `main` (requires Node.js ≥ 24, `make`, Foundry `anvil`, and git history containing `a282221`):
 
 ```bash
 make audit-poc
 ```
 
-它在临时 git worktree 中检出 `a282221`，复制 `audit/poc/` 下的新 PoC，执行 `npm ci` 和 `npm run test:poc`，结束后（包括失败和中断）删除 worktree，失败时返回非零退出码。除 `npm ci` 下载依赖外不访问外网。
-
-手动方式只运行 `a282221` 自带的 9 个用例，不含 `audit/poc/`：
+Checks out `a282221` in a temporary worktree, copies `audit/poc/`, runs `npm ci` and `npm run test:poc`, and cleans up automatically (including on failure/interrupt). To run only the 9 original `a282221` PoCs manually:
 
 ```bash
 git checkout a282221 && npm ci && npm run test:poc
 ```
 
-实测输出摘要：
+Observed results:
+- `make audit-poc`: **`tests 11 / pass 11 / fail 0`**
+  - `test/audit-poc/c02-forged-rpc-deposit.poc.ts` (1/1)
+  - `test/audit-poc/h01-broken-token-halts-sweeping.poc.ts` (2/2)
+  - `test/audit-poc/h02-uncapped-gas-topup.poc.ts` (1/1)
+  - `audit/poc/h03-cold-address-swap.poc.ts` (1/1)
+  - `test/audit-poc/m02-logindex-reorg-corruption.poc.ts` (1/1)
+  - `test/audit-poc/m03-false-sweep-settlement.poc.ts` (2/2)
+  - `test/audit-poc/l01-l02-config-and-cold-address.poc.ts` (2/2)
+  - `audit/poc/checked-rpc-url-in-logs.poc.ts` (1/1, verification check)
+- `a282221` `npm run typecheck`: exit `0`
+- `a282221` `npm test`: **`tests 26 / pass 26 / fail 0`**
 
-- `make audit-poc`：`tests 11 / pass 11 / fail 0`
-  - `test/audit-poc/c02-forged-rpc-deposit.poc.ts`（1/1 pass）
-  - `test/audit-poc/h01-broken-token-halts-sweeping.poc.ts`（2/2 pass）
-  - `test/audit-poc/h02-uncapped-gas-topup.poc.ts`（1/1 pass）
-  - `audit/poc/h03-cold-address-swap.poc.ts`（1/1 pass）
-  - `test/audit-poc/m02-logindex-reorg-corruption.poc.ts`（1/1 pass）
-  - `test/audit-poc/m03-false-sweep-settlement.poc.ts`（2/2 pass）
-  - `test/audit-poc/l01-l02-config-and-cold-address.poc.ts`（2/2 pass）
-  - `audit/poc/checked-rpc-url-in-logs.poc.ts`（1/1 pass，核对项，不是漏洞）
-- `a282221` 上的 `npm run typecheck`：退出码 `0`
-- `a282221` 上的 `npm test`：`tests 26 / pass 26 / fail 0`
+## Recommended Remediation Order
 
-## 建议修复顺序
-
-1. C-01、C-02、H-03：密钥移出在线进程，入账改为多来源核对，冷地址变更改由独立签名端验证多签授权。H-03 与 C-01 一起做，因为两者都依赖独立的签名端。
-2. H-01、H-02：隔离单个代币的失败，给 gas 站加硬性限额。
-3. M-01、M-02：上线入账功能之前完成，否则会影响账务正确性。
-4. 其余各项。
+1. **C-01, C-02, H-03**: Extract signing to an isolated Policy Signer, require multi-RPC + balance verification, and move cold-address rotation to offline multisig (H-03 pairs with C-01).
+2. **H-01, H-02**: Isolate per-token failures and enforce hard gas-station caps.
+3. **M-01, M-02**: Required before enabling live user crediting.
+4. Remaining items.

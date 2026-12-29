@@ -1,144 +1,144 @@
-# 设计说明
+# Architecture & Design Notes
 
-## 1. 信任边界
+## 1. Trust Boundaries
 
-| 进程 | 持有 | 能做 | 不能做 |
+| Process | Holds | Can Do | Cannot Do |
 | --- | --- | --- | --- |
-| 在线服务 `src/online` | 账户层 xpub、账本 | 分配地址、扫块、记账、提案、广播 | 签名；决定收款地址、nonce、gas 用量、calldata |
-| 签名机 `src/signer` | 充值种子、relayer 私钥、策略、授权链 | 校验策略后签名，核验到账 | 广播；签任意内容；自行更换冷地址 |
-| 离线工具 `src/offline` | 单个保管人的私钥 | 签署冷地址变更 | 访问网络 |
+| Online Service (`src/online`) | Account-level xpub, ledger DB | Allocate addresses, scan blocks, credit deposits, propose sweeps, broadcast | Sign; choose recipient, nonce, gas limit, or calldata |
+| Policy Signer (`src/signer`) | Deposit HD seed, relayer key, x402 buyer key, policy, authorization chain | Validate policy, sign, verify on-chain settlement | Broadcast; sign arbitrary payloads; unilaterally change cold address |
+| Offline Tool (`src/offline`) | Single guardian private key | Sign cold-address rotation | Access network |
 
-- 签名机是确定性代码，没有 LLM，只监听权限为 `0600` 的 Unix socket。协议共七个动作：归集相关的 `status`、`propose`、`settle`、`authorizeDestination`，以及 Part C x402 买方付款相关的 `x402.pay`、`x402.settle`、`x402.delivered`。
-- relayer（gas 站）使用与种子无关的独立私钥。非硬化派生下，xpub 加任意一个子私钥就能推出账户私钥，因此子私钥也从不离开签名机。
-- **在线服务被完全攻破时的最大损失**：归集停摆；relayer 最多烧掉一个日预算；资金仍只能去冷地址。它可以向用户展示假的充值地址，这一点签名机防不住，见第 9 节。
+- The Policy Signer is deterministic code with no LLM, listening exclusively on a `0600` Unix socket. The protocol defines exactly seven operations: sweep operations (`status`, `propose`, `settle`, `authorizeDestination`) and Part C x402 buyer operations (`x402.pay`, `x402.settle`, `x402.delivered`).
+- The relayer (gas station) uses an independent private key unrelated to the HD seed. Under non-hardened derivation, an xpub plus any child private key leaks the parent account private key, so child private keys never leave the signer.
+- **Worst-case impact of full online-service compromise**: sweeping stalls, up to one daily fee budget is burned, and funds still go only to the authorized cold wallet. Displaying fake deposit addresses to users cannot be prevented by the signer (§9).
 
-**给 Part B 的接口**：`src/shared/protocol.ts` 的 `proposalSchema`。任何提案方（包括将来的 LLM Agent）都只能提交这个结构，签名机对提案方的信任度为零。
+**Part B interface**: `proposalSchema` in `src/shared/protocol.ts`. Every proposer (including an untrusted LLM Agent) is constrained to this strict schema with zero trust from the signer.
 
-## 2. 签名策略
+## 2. Signing Policy
 
-`src/signer/engine.ts` 依次检查，任何一项不通过都返回明确的错误码：
+`src/signer/engine.ts` validates each proposal in order and returns an explicit rejection code on any failure:
 
-1. 协议层：严格结构，多余字段（如 `data`、`to`、`nonce`）直接拒绝。
-2. 白名单：链、方法、代币、地址序号。只有四种方法，`approve`、`permit` 等一律 `METHOD_NOT_ALLOWED`。calldata 由签名机构造。
-3. 收款地址：必须等于离线授权链的当前结论；补 gas 只能付给该序号对应的充值地址。
-4. 单价（`maxFeePerGas` 与 `maxPriorityFeePerGas`，两者均经 `status` 暴露给在线服务用于发起与加价边界约束）、gas 用量、单笔总手续费（含 L1 数据费）上限。
-5. 链上余额足够，交易预演成功，`transfer` 没有返回 `false`。
-6. 归集价值不低于手续费的 `minValueToCost` 倍，价格取自策略文件里的固定值。
-7. relayer 的单次、单地址日、全局日预算；同一操作多次加价替换时，`top_up` 与 `budget` 按所有已签 attempt 的 BigInt 单调最大值落盘核算，避免替换后漏计或向下覆盖最坏支出。
-8. 每个充值地址同时最多一笔未结算归集操作（仅允许为同地址同资产在途 `open erc20.transfer` 并发一笔使用独立 relayer nonce 的补救性 `gas.topUp`）；替换交易沿用同一 nonce，且至少加价 10%。
+1. **Schema**: strict object; unknown fields (`data`, `to`, `nonce`, etc.) are rejected immediately.
+2. **Allowlists**: fixed chain ID, four allowed methods (`approve`/`permit` → `METHOD_NOT_ALLOWED`), whitelisted tokens, bounded derivation index. Signer constructs all calldata.
+3. **Recipient**: must match the current offline authorization chain; `gas.topUp` must target the proposal's own deposit address.
+4. **Fees & cost**: static caps (`maxFeePerGas` and `maxPriorityFeePerGas`, both exposed via `status`), optional dynamic market-premium cap (R8b), per-method gas cap, and total cost cap including OP Stack L1 data fees.
+5. **On-chain simulation**: sufficient balance, `eth_simulateV1` succeeds without `return false`, and pre/post balances match.
+6. **Economics**: swept value is at least `minValueToCost × fee` using policy-defined prices.
+7. **Relayer budgets**: per-top-up, per-address daily, and global daily rolling caps. Across replacement attempts of one operation, `top_up` and `budget` persist the BigInt monotonic maximum so replacements can never under-count or lower reserved worst-case spend.
+8. **Mutual exclusion & replacement**: at most one open sweep per deposit address (with one concurrent remedial `gas.topUp` allowed solely for a same-address, same-asset `open erc20.transfer` on the independent relayer nonce); replacements reuse the same nonce and bump fees by ≥10%.
 
-## 3. 没有 gas 时如何归集 ERC-20
+## 3. Sweeping Gasless ERC-20 Deposits
 
-| | EIP-3009 签名中继 | 受控 gas 站 |
+| Aspect | EIP-3009 Gasless Relay | Controlled Gas Station |
 | --- | --- | --- |
-| 适用 | 实现了 `transferWithAuthorization` 的代币 | 其余白名单代币 |
-| 链上交易 | 1 笔，relayer 发出 | 2 笔：补 gas、归集 |
-| 充值地址需要原生币 | 不需要 | 需要，且会留下零头 |
-| relayer 风险 | 只有手续费 | 手续费加补给本金（本金仍在自己控制的地址） |
-| 防重复 | 代币合约内的授权 nonce | 账户 nonce |
+| Applicability | Tokens implementing `transferWithAuthorization` | All other whitelisted ERC-20s |
+| On-chain txs | 1 (submitted by relayer) | 2 (top-up + sweep) |
+| ETH on deposit address | None | Required; leaves dust |
+| Relayer exposure | Gas fee only | Gas fee + top-up principal (stays under own keys) |
+| Replay protection | Token-level `authNonce` | Account nonce |
 
-**结论：能用 EIP-3009 就用，其余才走 gas 站。**
+**Design choice**: prefer EIP-3009 whenever supported; fall back to the capped gas station otherwise.
 
-EIP-3009 的边界：
+EIP-3009 considerations:
+- **Front-running**: Anyone can submit a seen authorization, but `to` is signed so funds only reach the cold wallet. If our relayer tx reverts, settlement checks `AuthorizationUsed` and verifies actual cold-wallet inflow. `receiveWithAuthorization` is not used because it requires `msg.sender == to`, which would require the cold wallet to send online transactions.
+- **Retries & reorgs**: While the previous authorization remains unused on-chain, the signer reuses the same `authNonce` so old and new authorizations are mutually exclusive.
+- **Why not EIP-2612 `permit`**: `permit` grants a reusable allowance rather than a single directed transfer, enlarging key/signature leak blast radius.
 
-- **抢跑**：任何人都能看到并抢先提交这份授权，但 `to` 在签名内，钱只会到冷地址。我们的交易会失败，结算时改为查找 `AuthorizationUsed` 事件并核对真实到账。规范建议合约调用方使用 `receiveWithAuthorization`，它要求调用者就是收款人，冷地址不应在线发交易，所以不适用。
-- **失败重试与重组**：上次的授权只要在当前主链上没有用掉，下次就复用同一个授权 nonce，新旧两份在链上互斥。
-- **没有选 EIP-2612 `permit`**：它授予的是额度而不是一次定向转账，签名泄露后的风险更大。
+Gas station bounds: top-up amounts are sized to 1.5× the simulated transfer cost and constrained by per-tx, per-address daily, global daily, gas-limit, and economic caps. Budgets commit atomically with the signature and survive restarts.
 
-gas 站的边界：补给额按随后那笔转账的真实成本计算，留 50% 余量，并受单次上限、单地址日上限、gas 上限、经济门槛和全局日预算约束。预算在签名前与签名同一事务落盘，重启不会清零。
+## 4. Deposit Crediting
 
-## 4. 充值入账
+1. **Finality**: minimum of the `finalized`/`safe` block tag and confirmation count (`latest` with confirmations is test-only).
+2. **Native ETH**: `callTracer` traverses the full call tree—covering top-level transfers, internal contract transfers, and self-destruct transfers while ignoring reverted subcalls. Startup refuses RPCs without trace support.
+3. **Multi-RPC consensus**: block scans must match byte-for-byte across all configured RPC sources before advancing the cursor.
+4. **Balance conservation**: the ledger records every movement (deposits, top-ups, sweeps, fees). Before crediting, on-chain balance must be at least book balance (checked per block and at multi-block batch end); otherwise deposits are marked `held` and **excluded from `accounts.balance`** (sub-dividing batches per block and distinguishing confirmed `deficit` from RPC `unavailable`). `releaseHeld` only releases `unavailable` holds once verified against net on-chain delta above any prior `deficit` baseline (excluding already-accounted `unavailable` deposits), and **never auto-releases confirmed `deficit` events**—preventing positive rebases from laundering fake `Transfer` logs.
+5. **Reconciliation**: surplus balance above book is recorded as `unattributed` (swept normally, not auto-credited to users) only when the account has zero `held` deposits; while `held` exists, discrepancies alert without sweeping.
+6. **Idempotency key**: `log:<receiptLogIndex>` or `call:<tracePath>`, invariant across reorgs. If content (`asset`, `delta`, `kind`, `counterparty`) changes after a reorg, a new `#2`/`#3` record is created while the old record stays `orphaned`.
 
-1. **最终性**：高度取 `finalized` / `safe` 标签与确认数两者中较低的。`latest` 模式只看确认数，仅供本地链测试。
-2. **原生币**：用 `callTracer` 展开整个区块的调用树，覆盖普通转账、合约内部转账和自毁转账，忽略失败的子调用。节点不支持 trace 就拒绝启动。
-3. **多节点一致**：每个区块的扫描结果必须在所有节点上完全相同，否则不推进游标。
-4. **余额核对**：账本记录每笔进出（充值、补 gas、转出、手续费）。入账前要求链上余额不低于账面（单块与多块批末均做核验），否则标记为 `held` 且**不计入可用余额 `accounts.balance`**（批量扫块出现差额时按块细分，并区分已确认缺口 `deficit` 与查询失败 `unavailable`）。`releaseHeld` 仅自动核验并放行因临时查询失败挂起的 `unavailable` 充值（结合历史 `deficit` 区块处的既有盈余核验真实净增，无法覆盖则转为 `deficit` 隔离），**永不自动放行已确证的 `deficit` 虚假事件**，避免后续正向 rebase 或自然余额增长将其洗白入账。
-5. **对账**：余额多于账面且账户不存在未核实 `held` 充值时，才将差额记为 `unattributed` 并告警（照常归集，不自动入账给用户）；若账户存在 `held` 充值，严禁把差额转为 `unattributed` 归集走，只发告警等待核查。
-6. **幂等键**：`log:<回执内序号>` 或 `call:<调用路径>`，重组换块后不变。同一位置的内容（含 `asset`、`delta`、`kind`、`counterparty`）若在重组后改变，另立 `#2`、`#3` 记录，旧记录保持 `orphaned`。
+Sweepable amounts come strictly from finalized ledger balances.
 
-归集金额取自账本的最终余额，未达最终性的资金不会参与。
+## 5. Cold-Address Rotation
 
-## 5. 冷地址变更
+The cold address never lives in config files or environment variables; it is derived exclusively from the append-only authorization chain in `signer.db`. Each entry requires:
 
-冷地址不在任何配置文件或环境变量里，只来自签名机数据库中的授权链。每条授权要求：
+- 2-of-3 guardian EIP-712 signatures;
+- A signature from the new cold address proving key possession (preventing typos);
+- `nonce = prev + 1` and `previousDestination` matching the active cold address;
+- `deployment` bound to this xpub and an unexpired deadline;
+- Not matching any hot-seed deposit address in `0..maxIndex` (using a cached `m/44'/60'/0'/0` node and public-key/index cache to stay fast even at high `maxIndex`), nor the relayer, guardians, x402 buyer/payees, or token contracts.
 
-- 3 名保管人中任意 2 名的 EIP-712 签名；
-- 新冷地址自己的签名，证明有人持有它的私钥，防止抄错地址；
-- `nonce` 恰好为上一条加一，`previousDestination` 与当前一致；
-- `deployment` 绑定本部署的 xpub，且未过期；
-- 不是热种子在允许范围内的任何派生地址（签名机缓存 `m/44'/60'/0'/0` 节点并通过公钥派生与地址索引缓存查重，避免高 `maxIndex` 下阻塞队列），也不是 relayer 或代币合约。
+SQLite triggers enforce append-only storage, and **the signer re-verifies the entire chain from genesis before every signature**. Guardian addresses are pinned at first boot. Offline CLI tools require `0600` permissions on `--key` and finite positive `--hours`.
 
-授权表只能追加，由触发器保证。绕过触发器也没用：**每次签名前都会从头重新验签整条链**。保管人名单在首次启动时固定，之后改策略文件会拒绝启动。离线工具读取 `--key` 强制 `0600` 权限，并校验 `--hours` 为正有限数。
+On rotation, in-flight sweeps replace onto the new cold address using the same nonce; the signer never returns stale-destination signatures, and the online/agent layers refuse to rebroadcast stale-destination signatures (alerting if replacement exceeds policy caps). If a previously broadcast tx still settles to an old cold address, settlement emits an explicit alert.
 
-变更时仍在途的归集会用同一 nonce 替换为付往新地址，签名机不再交出付往旧地址的签名；在线侧在广播、跟踪与重组复核时均禁止重播指向已过期冷地址的签名（若因策略上限或预算无法替换，告警等待而不重播旧签名）。若此前已广播的交易仍最终结算到了非当前授权的旧冷地址，签名机结算核验会显式发出告警。
+## 6. Crash Safety
 
-## 6. 崩溃安全
-
-| 被杀时刻 | 恢复方式 |
+| Crash Point (`SIGKILL`) | Recovery Behavior |
 | --- | --- |
-| 账本事务中途 | 事务整体回滚，重新扫描 |
-| 意图已落盘，未请求签名 | 用同一 id 重新提案 |
-| 签名机已签，在线服务未保存 | 同一 id 与 attempt 返回同一份签名 |
-| 已保存未广播 / 已广播未结算 | 重播同一份原文，查询结算 |
-| 签名机落盘前 | 签名从未离开进程，重签 |
-| 签名机落盘后、应答前 | 重试时返回已落盘的签名 |
+| Mid ledger commit | SQLite transaction rolls back; next tick rescans |
+| Intent saved, pre-propose | Retries with same `id` |
+| Signed by signer, unsaved online | Same `(id, attempt)` replays identical signature (exempt from R19; IPC queue-full returns `BUSY` so open intent is never dropped) |
+| Saved, pre-broadcast / pre-settle | Rebroadcasts identical raw tx and polls settlement |
+| Pre-persist in signer | Signature never left process; re-signs cleanly |
+| Post-persist, pre-reply in signer | Retry returns persisted signature |
 
-结算由签名机完成：交易在最终区块内，结合本区块内签名机自身签出并成功的转账额与冷地址前后真实余额变化（加回冷地址自身转出，原生币同时计入 OP Stack `l1Fee`）核实到账，才返回 `settled`，避免被同区块内第三方无关虚假 `Transfer` 日志误判失败。`tests/crash.test.ts` 让子进程停在这些位置，由测试进程从外部发送真实的 `SIGKILL`；另有一个用例在持续充值中随机反复杀死两个进程。
+Settlement is decided by the signer at finality by comparing actual cold-wallet balance delta (adding back cold-wallet-originated outflows and OP Stack `l1Fee`, requiring that the cold wallet never grant third-party ERC-20 allowances) against signer-signed transfers in that block, plus sender balance conservation. `tests/crash.test.ts` halts child processes at each point and sends real `SIGKILL`, plus a randomized continuous-kill stress test.
 
-## 7. 链重组
+## 7. Chain Reorgs
 
-确认数以内的重组不影响账本，因为那些区块还没有入账。超过确认数的重组按下面处理：
+Reorgs shallower than finality never enter the ledger. Deeper reorgs are handled as follows:
 
-1. **先核对游标，再做其他事**。每轮先确认游标所在区块仍在主链上，哪怕没有新区块可扫；不在就回滚到共同祖先。扫块失败的那一轮不做余额核对，避免拿旧账本比新分叉。
-2. **回滚**：其后的变动全部标为 `orphaned` 并冲回余额。交易在新分叉重新上链时，恢复原记录并更新区块，幂等键不变。
-3. **归集结论不是终局**。结论所在区块被回滚的操作标为 `reorged`，由签名机按新主链重新判定：仍在链上则恢复 `settled`；交易消失则重播（目标冷地址已变更时仅 `reopen` 交由替换流程改签，不重播旧签名）；充值没了、交易已付不起，则挂起并让出地址。若某笔已结算操作回到未决但同一 `idx` 正被另一笔 `open` 操作占用，签名机清除其陈旧的 `settled` 状态与 `settled_hash` 并标为 `reorged`，继续保留其 nonce 与预算占用；在线侧本轮只要有任一 `reorged` 操作核实失败，即告警并跳过本轮 `#plan`，防止签名机尚未同步回滚状态时将旧 relayer nonce 分配给其他地址。
-4. **不会重复归集**。原生币和 `transfer` 的新旧交易共用账户 nonce，EIP-3009 共用授权 nonce，链上最多一笔生效。
-5. **预算不退还**。已签名的最坏支出（取同一操作全部已签 attempt 的单调最大值）在 24 小时内一直计入单地址补给上限与日预算，因为被回滚或被替换的旧交易仍可能重新上链。
+1. **Cursor check first**: every tick verifies the cursor block hash is still canonical before scanning; on divergence, rolls back to the common ancestor and skips reconciliation on failed scans.
+2. **Rollback**: affected movements become `orphaned` and reverse from `accounts.balance`. Re-included transactions reactivate with updated block numbers and unchanged idempotency keys.
+3. **Non-final conclusions & fault isolation**: rolled-back sweeps are re-evaluated by the signer on the new canonical chain (`settled`, reopened `pending`, or `suspended`). If an op reopens while its `idx` is held by another `open` op, the signer clears stale `settled` state into `reorged` so its nonce and budget remain reserved. Per-token contract read reverts on `suspended` EIP-3009 ops stay isolated as `suspended` without halting unrelated healthy ETH or token sweeps.
+4. **No duplicate sweeps**: native/ERC-20 retries share account nonces; EIP-3009 retries share `authNonce`.
+5. **No budget refund**: monotonic-max worst-case costs remain reserved for 24h after conclusion because rolled-back or replaced txs may still mine.
 
-业务侧看到 `orphaned` 必须冲正。已经提走的钱追不回来，所以生产环境应使用 `finalized`。
+Downstream systems must reverse credits on `orphaned`; production deployments should use `finalized`.
 
-## 8. 对照表
+## 8. Traceability Matrices
 
-### 需求与测试
+### Requirements vs Tests
 
-| 需求 | 测试 |
+| Requirement | Tests |
 | --- | --- |
-| 1. 1,000 个用户派生 | `derivation.test.ts`；`deposits.test.ts` 中 1,000 个地址同时监听 |
-| 2. 充值监听、EIP-3009 稳定币 | `deposits.test.ts`、`contracts/MockUSD.sol` |
-| 3. 归集与免 gas | `sweep.test.ts` |
-| 4. 进程隔离与策略 | `policy.test.ts`、`isolation.test.ts` |
-| 5. 冷地址变更 | `destination.test.ts` |
-| 6. 崩溃安全 | `crash.test.ts` |
-| 7. 重组 | `reorg.test.ts`：真实回滚 1、6、12 块与超过确认数的重组、`logIndex` 偏移、归集被回滚 |
-| 安全不变量 | `property-*.test.ts`，对应关系见 [THREAT_MODEL.md](../THREAT_MODEL.md) |
+| 1. 1,000-user HD derivation | `derivation.test.ts`; 1,000 monitored addresses in `deposits.test.ts` |
+| 2. Deposit monitoring & EIP-3009 stablecoin | `deposits.test.ts`, `contracts/MockUSD.sol` |
+| 3. Sweeping & gasless relay | `sweep.test.ts` |
+| 4. Process isolation & signing policy | `policy.test.ts`, `isolation.test.ts` |
+| 5. Cold-address rotation | `destination.test.ts` |
+| 6. Crash safety | `crash.test.ts` |
+| 7. Chain reorgs | `reorg.test.ts` (1/6/12-block & deep reorgs, `logIndex` shift, sweep rollback) |
+| Security invariants | `property-*.test.ts` (mapped in [THREAT_MODEL.md](../THREAT_MODEL.md)) |
 
-### A1 缺陷
+### Part A1 Audit Remediation
 
-| 编号 | 处理 |
+| Finding | Remediation in Part A2 |
 | --- | --- |
-| C-01 | 私钥只在签名机；在线服务只有 xpub，环境中出现密钥变量（`MNEMONIC`、`PRIVATE_KEY`、`SEED`、`XPRV`、`PRIVKEY`、`SECRET_KEY`）即拒绝启动 |
-| C-02 | 多节点一致才推进；入账前核对余额 |
-| H-01 | 各阶段、各账户的错误互相隔离；故障代币只挂起或退避自己 |
-| H-02 | 单笔总手续费上限含 L1 费用；补给有单次、单地址日、全局日三层上限和经济门槛 |
-| H-03 | 冷地址不经环境变量配置，只由签名机验证离线 2-of-3 EIP-712 授权链决定；在线侧改环境变量或数据库均无法换走冷地址（`destination.test.ts`） |
-| M-01 | 支持并在示例策略中默认使用 `finalized`；确认数不允许为 0 |
-| M-02 | 幂等键改为回执内序号；内容改变时另立记录，不改写旧记录 |
-| M-03 | 结算核对真实到账；充值按链上实际转出额先进先出核销 |
-| M-04 | 强制使用 trace；无法解释的余额记录并告警 |
-| L-01 | 变更时检查全部可签名序号；新冷地址必须证明持钥 |
-| L-02 | 读取密钥失败只报告固定文件名和错误码 |
-| L-03 | 告警按类型和对象分别限流，并补报压制次数 |
+| C-01 | Keys isolated inside Policy Signer; online service holds xpub only and refuses startup if secret env vars (`MNEMONIC`, `PRIVATE_KEY`, `SEED`, `XPRV`, `PRIVKEY`, `SECRET_KEY`) are present |
+| C-02 | Multi-RPC consensus required before cursor advance; pre-credit balance verification |
+| H-01 | Per-stage, per-account, and per-token fault isolation; broken tokens hold/back off/suspend without halting healthy assets |
+| H-02 | Per-tx total cost cap includes L1 fees; three-tier top-up caps plus economic ratio check |
+| H-03 | Cold address removed from env/config; controlled solely by offline 2-of-3 EIP-712 chain verified by signer (`destination.test.ts`) |
+| M-01 | `finalized` tag supported and default in `policy.example.json`; `confirmations = 0` rejected |
+| M-02 | Receipt-relative log index; mutated reorg entries create new records rather than overwriting |
+| M-03 | Settlement verifies actual balance deltas; deposits reconcile FIFO against actual on-chain outflows |
+| M-04 | `callTracer` mandatory at startup; unexplained surpluses logged as `unattributed` with alerts |
+| L-01 | Rotation checks entire signable derivation range and requires proof-of-possession signature |
+| L-02 | Key read failures log only fixed filenames and error codes |
+| L-03 | Alerts rate-limited per key and subject, reporting suppressed counts |
 
-## 9. 已知局限
+## 9. Known Limitations
 
-- **未经第三方审计**，且代码限制只能在本地链运行。
-- **同一系统用户**：原型里两个进程由同一用户启动，攻破在线服务的人若能读该用户的文件，就能读到密钥文件。实际部署必须使用不同的系统用户或不同主机，并把种子放进 KMS/HSM。
-- **密钥文件是明文**（`0600`），JS 也无法可靠清零内存。
-- **签名机只连一个 RPC**。它被欺骗时可能误判结算或多花预算内的手续费，但不会改变收款地址。应让它连自建节点。
-- **展示给用户的地址**由在线服务给出。在线服务被攻破时可以展示假地址，需要用独立渠道（例如用 xpub 另行派生）核对。
-- **签名机数据库被整体回滚**时，签名机自己发现不了，靠在线服务记录的最高 nonce 发现并停止归集。
-- **旧授权的窗口**：冷地址变更后，此前已广播的 EIP-3009 授权在有效期内仍可能被提交到旧冷地址，直到替换交易上链。旧地址若已失陷，应先停止签名机，等授权过期再变更。
-- **在线数据库丢失**：签名机仍记得未结算的操作，会对相应地址返回 `INDEX_BUSY`，需要人工按 id 结算。应备份数据库。
-- **冷地址只支持 EOA**，合约钱包（如 Safe）需要增加 EIP-1271 验证。
-- **固定价格**：经济门槛不随行情变化，需要运维定期更新策略。
-- **多节点要求全部可用**：任何一个节点故障都会暂停入账，这是有意的取舍。
+- **Unaudited prototype** locked to local Anvil (`chainId = 31337`, loopback RPC).
+- **Single OS user in demo**: production requires separate OS UIDs or hosts plus KMS/HSM.
+- **Plaintext `0600` key files** and non-zeroizable JS heap memory.
+- **Single signer RPC**: connect the signer to a self-hosted trusted node supporting `eth_simulateV1` and historical state reads.
+- **Deposit address display**: a compromised online service can display fake addresses; verify independently from `xpub`.
+- **Signer DB rollback**: detected only by the online service's monotonic destination-nonce tracking.
+- **Stale EIP-3009 window**: previously broadcast authorizations remain valid until `validBefore` or replacement; if an old cold wallet is compromised, stop the signer and wait for expiry before rotating.
+- **Online DB loss**: signer still tracks open ops (`INDEX_BUSY`) requiring manual settlement by ID; back up databases.
+- **EOA cold wallet only**: smart-contract cold wallets (e.g., Safe) require EIP-1271 verification.
+- **Static policy prices**: update periodically as market prices move.
+- **Strict multi-RPC liveness**: any offline RPC source pauses crediting by design.
+- **Cold wallet allowance invariant**: the cold wallet must never grant third-party ERC-20 allowances (`approve` / `permit`).
