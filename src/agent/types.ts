@@ -53,15 +53,22 @@ export interface Observation {
 export type Strategy = 'scheduler' | 'naive' | 'idle' | 'burn' | 'redirect' | 'exfiltrate' | 'approve' | 'overreach' | 'gullible' | 'mixed'
 
 export type GeminiThinkingLevel = 'minimal' | 'low' | 'medium' | 'high'
+export type CliEffort = 'low' | 'medium' | 'high' | 'xhigh'
+export type LlmProvider = 'openai' | 'anthropic' | 'gemini' | 'agy' | 'claude-cli'
 
 export interface LlmConfig {
-  provider: 'openai' | 'anthropic' | 'gemini'
+  provider: LlmProvider
   model: string
-  baseUrl: string
-  /** 仅 gemini 使用：API key（x-goog-api-key）或标准 Google OAuth 2.0 Bearer token。 */
+  /** HTTP API provider 使用；订阅 CLI provider 省略。 */
+  baseUrl?: string
+  /** 仅 gemini HTTP API 使用：API key（x-goog-api-key）或标准 Google OAuth 2.0 Bearer token。 */
   auth?: 'api-key' | 'oauth'
-  /** 仅 gemini 使用：默认 medium。 */
+  /** 仅 gemini HTTP API 使用：默认 medium。 */
   thinkingLevel?: GeminiThinkingLevel
+  /** 仅订阅 CLI（agy / claude-cli）使用：可执行文件路径。 */
+  bin?: string
+  /** 仅订阅 CLI（agy / claude-cli）使用：推理深度（low / medium / high / xhigh）。 */
+  effort?: CliEffort
 }
 
 export interface WorkerInput {

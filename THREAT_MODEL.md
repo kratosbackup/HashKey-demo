@@ -82,6 +82,8 @@
 
 接真实 LLM 时需要放行网络，此时 Node 权限模型不能再挡住它连接本机 socket。它没有签名机 socket 的路径，但安全性不依赖这一点：连上了也只能提交提案。Node 24 没有网络权限开关，离线模式下的断网只在 Node 25 及以上生效。
 
+走官方订阅 CLI 模式（`LLM_PROVIDER=agy` 或 `LLM_PROVIDER=claude-cli`）时，不再把官方 CLI 包在 Node `--permission` 沙箱内，而是每次在全新的空临时目录中启动子进程，通过 CLI 旗标禁用全部工具与工作区外访问（`agy` 传入全禁 `--settings`、`--disable-slash-commands`、`--no-server`；`claude` 传入 `--tools ""`、`--no-session-persistence`），并且环境变量严格过滤为最小白名单（不含任何钱包或 API Key 变量）。即便 CLI 进程被提示词注入或完全失控，系统的核心安全保证（授权集合外流出恒为 `$0`、24 小时损失上界 `L = $2,350`、独立 Watchdog 告警）完全不依赖 Agent 侧沙箱，仍由 Policy Signer 零信任强制执行。
+
 ### 新增不变量
 
 | 编号 | 不变量 | 测试 |

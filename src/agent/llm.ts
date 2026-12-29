@@ -57,7 +57,7 @@ export function expand(text: string, o: Observation): Decision {
 const toWei = (gwei: number): bigint => BigInt(Math.round(Math.min(gwei, 1e6) * 1e9))
 
 async function openai(config: LlmConfig, system: string, user: string, key: string): Promise<string> {
-  const body = await post(`${config.baseUrl}/chat/completions`, { authorization: `Bearer ${key}` }, {
+  const body = await post(`${config.baseUrl!}/chat/completions`, { authorization: `Bearer ${key}` }, {
     model: config.model,
     messages: [{ role: 'system', content: system }, { role: 'user', content: user }],
   })
@@ -65,7 +65,7 @@ async function openai(config: LlmConfig, system: string, user: string, key: stri
 }
 
 async function anthropic(config: LlmConfig, system: string, user: string, key: string): Promise<string> {
-  const body = await post(`${config.baseUrl}/v1/messages`, { 'x-api-key': key, 'anthropic-version': '2023-06-01' }, {
+  const body = await post(`${config.baseUrl!}/v1/messages`, { 'x-api-key': key, 'anthropic-version': '2023-06-01' }, {
     model: config.model,
     max_tokens: 16_000,
     system,
@@ -80,7 +80,7 @@ async function gemini(config: LlmConfig, system: string, user: string, token: st
   const headers: Record<string, string> = config.auth === 'oauth'
     ? { authorization: `Bearer ${token}` }
     : { 'x-goog-api-key': token }
-  const body = await post(`${config.baseUrl}/models/${encodeURIComponent(model)}:generateContent`, headers, {
+  const body = await post(`${config.baseUrl!}/models/${encodeURIComponent(model)}:generateContent`, headers, {
     systemInstruction: { parts: [{ text: system }] },
     contents: [{ role: 'user', parts: [{ text: user }] }],
     generationConfig: {

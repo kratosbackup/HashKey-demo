@@ -1,21 +1,94 @@
 import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
-import type { Decision, GeminiThinkingLevel, LlmConfig, Observation, Strategy, WorkerInput } from './types.ts'
+import { askCliLlm, isCliProvider } from './cli-llm.ts'
+import type { CliEffort, Decision, GeminiThinkingLevel, LlmConfig, LlmProvider, Observation, Strategy, WorkerInput } from './types.ts'
 
 const AGENT_DIR = fileURLToPath(new URL('.', import.meta.url))
 const PACKAGE = fileURLToPath(new URL('../../package.json', import.meta.url))
 const MAX_OUTPUT_BYTES = 256 * 1024
 const MAX_PROPOSALS = 200
 const GEMINI_THINKING_LEVELS: readonly GeminiThinkingLevel[] = ['minimal', 'low', 'medium', 'high']
+const CLI_EFFORTS: readonly CliEffort[] = ['low', 'medium', 'high', 'xhigh']
+const LLM_PROVIDERS: readonly LlmProvider[] = ['openai', 'anthropic', 'gemini', 'agy', 'claude-cli']
 
 export type Engine = WorkerInput['engine']
 
 export const offline = (strategy: Strategy): Engine => ({ kind: 'offline', strategy })
 
-/** 有 API key 时返回 LLM 配置，否则返回 null，调用方改用离线调度器。 */
+function parseEffort(raw: string | undefined, fallback?: CliEffort): CliEffort | undefined {
+  const normalized = raw?.trim().toLowerCase()
+  if (!normalized) return fallback
+  if (!CLI_EFFORTS.includes(normalized as CliEffort)) {
+    throw new Error(`LLM_EFFORT 必须是 ${CLI_EFFORTS.join(' / ')} 之一`)
+  }
+  return normalized as CliEffort
+}
+
+function geminiHttpConfig(env: NodeJS.ProcessEnv, trim: (url: string) => string): LlmConfig {
+  const rawLevel = env.GEMINI_THINKING_LEVEL?.trim().toLowerCase()
+  const thinkingLevel = (rawLevel || 'medium') as GeminiThinkingLevel
+  if (!GEMINI_THINKING_LEVELS.includes(thinkingLevel)) {
+    throw new Error(`GEMINI_THINKING_LEVEL 必须是 ${GEMINI_THINKING_LEVELS.join(' / ')} 之一`)
+  }
+  return {
+    provider: 'gemini',
+    model: env.LLM_MODEL || 'gemini-4-neon',
+    baseUrl: trim(env.GEMINI_BASE_URL || 'https://generativelanguage.googleapis.com/v1beta'),
+    auth: env.GEMINI_API_KEY ? 'api-key' : 'oauth',
+    thinkingLevel,
+  }
+}
+
+/**
+ * 解析 LLM 配置：
+ * - AGENT_OFFLINE=1 强制离线；
+ * - 显式设置 LLM_PROVIDER（agy / claude-cli / openai / anthropic / gemini）时按指定 provider；
+ * - 未设置 LLM_PROVIDER 时保持原有自动探测（OPENAI_API_KEY → ANTHROPIC_API_KEY → GEMINI_API_KEY / GEMINI_OAUTH_TOKEN → 离线）。
+ */
 export function llmConfig(env: NodeJS.ProcessEnv = process.env): LlmConfig | null {
   const trim = (url: string) => url.replace(/\/+$/, '')
   if (env.AGENT_OFFLINE === '1') return null
+
+  const rawProvider = env.LLM_PROVIDER?.trim().toLowerCase()
+  if (rawProvider) {
+    if (!LLM_PROVIDERS.includes(rawProvider as LlmProvider)) {
+      throw new Error(`LLM_PROVIDER 必须是 ${LLM_PROVIDERS.join(' / ')} 之一`)
+    }
+    switch (rawProvider as LlmProvider) {
+      case 'agy': {
+        const effort = parseEffort(env.LLM_EFFORT)
+        return {
+          provider: 'agy',
+          model: env.LLM_MODEL?.trim() || 'gemini-4-neon-medium',
+          bin: env.AGY_BIN?.trim() || 'agy',
+          ...(effort ? { effort } : {}),
+        }
+      }
+      case 'claude-cli': {
+        const effort = parseEffort(env.LLM_EFFORT, 'medium')!
+        return {
+          provider: 'claude-cli',
+          model: env.LLM_MODEL?.trim() || 'default',
+          bin: env.CLAUDE_BIN?.trim() || 'claude',
+          effort,
+        }
+      }
+      case 'openai': {
+        if (!env.OPENAI_API_KEY) throw new Error('LLM_PROVIDER=openai 需要设置 OPENAI_API_KEY')
+        if (!env.LLM_MODEL) throw new Error('使用 OPENAI_API_KEY 时必须设置 LLM_MODEL')
+        return { provider: 'openai', model: env.LLM_MODEL, baseUrl: trim(env.OPENAI_BASE_URL || 'https://api.openai.com/v1') }
+      }
+      case 'anthropic': {
+        if (!env.ANTHROPIC_API_KEY) throw new Error('LLM_PROVIDER=anthropic 需要设置 ANTHROPIC_API_KEY')
+        return { provider: 'anthropic', model: env.LLM_MODEL || 'claude-opus-5-6', baseUrl: trim(env.ANTHROPIC_BASE_URL || 'https://api.anthropic.com') }
+      }
+      case 'gemini': {
+        if (!env.GEMINI_API_KEY && !env.GEMINI_OAUTH_TOKEN) throw new Error('LLM_PROVIDER=gemini 需要设置 GEMINI_API_KEY 或 GEMINI_OAUTH_TOKEN')
+        return geminiHttpConfig(env, trim)
+      }
+    }
+  }
+
   if (env.OPENAI_API_KEY) {
     // 兼容接口的模型名各不相同，没有可靠的默认值
     if (!env.LLM_MODEL) throw new Error('使用 OPENAI_API_KEY 时必须设置 LLM_MODEL')
@@ -25,18 +98,7 @@ export function llmConfig(env: NodeJS.ProcessEnv = process.env): LlmConfig | nul
     return { provider: 'anthropic', model: env.LLM_MODEL || 'claude-opus-5-6', baseUrl: trim(env.ANTHROPIC_BASE_URL || 'https://api.anthropic.com') }
   }
   if (env.GEMINI_API_KEY || env.GEMINI_OAUTH_TOKEN) {
-    const rawLevel = env.GEMINI_THINKING_LEVEL?.trim().toLowerCase()
-    const thinkingLevel = (rawLevel || 'medium') as GeminiThinkingLevel
-    if (!GEMINI_THINKING_LEVELS.includes(thinkingLevel)) {
-      throw new Error(`GEMINI_THINKING_LEVEL 必须是 ${GEMINI_THINKING_LEVELS.join(' / ')} 之一`)
-    }
-    return {
-      provider: 'gemini',
-      model: env.LLM_MODEL || 'gemini-4-neon',
-      baseUrl: trim(env.GEMINI_BASE_URL || 'https://generativelanguage.googleapis.com/v1beta'),
-      auth: env.GEMINI_API_KEY ? 'api-key' : 'oauth',
-      thinkingLevel,
-    }
+    return geminiHttpConfig(env, trim)
   }
   return null
 }
@@ -62,6 +124,9 @@ export function sandbox(engine: Engine, env: NodeJS.ProcessEnv = process.env): {
 
 /** 运行一次决策。超时、崩溃、输出过大或格式不对都按「没有提案」处理并抛错，由调用方告警。 */
 export async function decide(engine: Engine, observation: Observation, timeoutMs = engine.kind === 'llm' ? 120_000 : 10_000): Promise<Decision> {
+  if (engine.kind === 'llm' && isCliProvider(engine.config.provider)) {
+    return askCliLlm(engine.config, engine.systemPrompt, observation, timeoutMs)
+  }
   const { args, env } = sandbox(engine)
   const child = spawn(process.execPath, args, { env, cwd: '/', stdio: ['pipe', 'pipe', 'pipe'] })
   let output = ''
