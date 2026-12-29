@@ -1074,7 +1074,7 @@ contract EvilSuspendedShadowUSD {
   }
 })
 
-test('R5-CRIT-1：TOCTOU 发送方扣费（Sender-Side Tax）erc20.transfer 首轮立即熔断，且同块 fakeTransfer(from,1) 不误伤健康代币', async (t) => {
+test('R5-CRIT-1 & SURGICAL-2：TOCTOU 发送方扣费（含同块真实充值掩护）erc20.transfer 首轮立即熔断，且同块正常充值不误伤健康代币', async (t) => {
   const EVIL_SENDER_TAX_SOL = `
 pragma solidity ^0.8.20;
 contract EvilSenderTaxERC20 {
@@ -1136,7 +1136,41 @@ contract EvilSenderTaxERC20 {
   await rejects(env.signer.propose({ ...p0, id: randomUUID(), index: u1.index }), 'TOKEN_PAUSED')
   assert.equal(await env.tokenBalance(evilPlain, attacker.address), parseEther('500') + 1n)
 
-  // 健康 PlainToken 在同区块被外部夹入 fakeTransfer(from, 1) 时不得误触发熔断
+  // SURGICAL-2：同区块夹带合法用户真实充值（+500）掩护发送方扣费（-1000）仍必须首轮立即熔断
+  const env2 = await setup(t, { authorize: true, plain: 'EdgeToken', policy: (base) => referencePolicy(base) })
+  await env2.processes.signer.kill9()
+  const evilPlain2 = getAddress((await env2.wait(await env2.chain.deployContract({ abi, bytecode, args: [] } as never))).contractAddress!)
+  const pol2 = JSON.parse(readFileSync(env2.paths.policy, 'utf8'))
+  pol2.tokens[1].address = evilPlain2
+  pol2.guards.cooldownSeconds = 0
+  writeFileSync(env2.paths.policy, JSON.stringify(pol2))
+  await env2.restartSigner()
+  const attacker2 = privateKeyToAccount(generatePrivateKey())
+  await env2.call(evilPlain2, 'setSink', [attacker2.address], 0n, abi)
+  await env2.call(evilPlain2, 'mint', [attacker2.address, 1n], 0n, abi)
+  const [v0, v1] = [env2.user('v0'), env2.user('v1')]
+  for (const u of [v0, v1]) {
+    await env2.send(u.address, parseEther('0.05'))
+    await env2.call(evilPlain2, 'mint', [u.address, parseEther('500')], 0n, abi)
+  }
+  await env2.mine(CONFIRMATIONS + 1)
+  const sp0: Proposal = {
+    id: randomUUID(), attempt: 0, chainId: 31337, method: 'erc20.transfer', index: v0.index, asset: evilPlain2,
+    amount: parseEther('500').toString(), destination: env2.cold.address,
+    maxFeePerGas: parseGwei('5').toString(), maxPriorityFeePerGas: parseGwei('1').toString(),
+  }
+  const ss0 = await env2.signer.propose(sp0)
+  await env2.chain.setAutomine(false)
+  await env2.chain.writeContract({ address: evilPlain2, abi, functionName: 'mint', args: [v0.address, parseEther('500')] } as never)
+  await env2.chain.sendRawTransaction({ serializedTransaction: ss0.raw })
+  await env2.mine(CONFIRMATIONS + 1)
+  await env2.chain.setAutomine(true)
+  await env2.signer.settle(sp0.id)
+  assert.equal((await env2.signer.status()).tokens.find((x) => x.address === evilPlain2)!.paused, true, 'SURGICAL-2：同块充值掩护下仍须首轮熔断')
+  await rejects(env2.signer.propose({ ...sp0, id: randomUUID(), index: v1.index }), 'TOKEN_PAUSED')
+  assert.equal(await env2.tokenBalance(evilPlain2, attacker2.address), parseEther('500') + 1n)
+
+  // 健康 PlainToken 在同区块有真实充值（mint）与归集并发时不得误触发熔断
   const healthy = await setup(t, { authorize: true })
   const alice = healthy.user('alice')
   await healthy.send(alice.address, parseEther('0.1'))
@@ -1150,11 +1184,11 @@ contract EvilSenderTaxERC20 {
   const hs = await healthy.signer.propose(hp)
   await healthy.chain.setAutomine(false)
   await healthy.chain.sendRawTransaction({ serializedTransaction: hs.raw })
-  await healthy.chain.writeContract({ address: healthy.plain, abi: tokenAbi, functionName: 'fakeTransfer', args: [alice.address, 1n] })
+  await healthy.chain.writeContract({ address: healthy.plain, abi: tokenAbi, functionName: 'mint', args: [alice.address, parseEther('50')] })
   await healthy.mine(CONFIRMATIONS + 1)
   await healthy.chain.setAutomine(true)
   assert.equal((await healthy.signer.settle(hp.id)).status, 'settled')
-  assert.equal((await healthy.signer.status()).tokens.find((x) => x.address === healthy.plain)!.paused, false, '外部 fakeTransfer 不得误熔断健康代币')
+  assert.equal((await healthy.signer.status()).tokens.find((x) => x.address === healthy.plain)!.paused, false, '同块真实充值不得误熔断健康代币')
 })
 
 test('R5-MED-1：X402Guard.#pay() 必须尊重 SignerStore.paused(token) 熔断状态并立即返回 TOKEN_PAUSED', async (t) => {

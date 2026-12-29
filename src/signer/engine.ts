@@ -624,9 +624,9 @@ export class SignerEngine {
   }
 
   /**
-   * 核查 erc20.transfer 所在单区块 [blockNumber - 1, blockNumber] 内发送方（充值地址）的余额减少是否超过本系统合法流出。
-   * 防止 TOCTOU 发送方扣费（Sender-Side Tax）代币在给冷地址足额入账的同时多扣充值地址余额转给攻击者。
-   * 不累加未核验的同块 Transfer 入账日志，避免外部 fakeTransfer(from, 1) 误触发熔断；也不影响独立区块发生的负向 rebase。
+   * 核查 erc20.transfer 所在单区块 [blockNumber - 1, blockNumber] 内发送方（充值地址）的余额守恒。
+   * 与 #detectSilentDrain 对齐：计入同区块内指向 from 的合法 Transfer 入账（排除自转）与同区块本系统合法流出，
+   * 防止 TOCTOU 发送方扣费（Sender-Side Tax）代币借同区块真实充值掩护超扣，也不影响独立区块发生的负向 rebase。
    */
   async #checkErc20SenderDebit(op: Operation, sig: Signature, receipt: TransactionReceipt): Promise<boolean> {
     if (op.method !== 'erc20.transfer' || op.asset === 'native') return false
@@ -634,7 +634,7 @@ export class SignerEngine {
     const from = this.#keys.depositAddress(op.index)
     const { blockNumber, blockHash } = receipt
     if (blockNumber <= 0n) return false
-    const [fromWas, fromNow, block] = await Promise.all([
+    const [fromWas, fromNow, block, inLogs] = await Promise.all([
       this.#client.readContract({
         address: token, abi: erc20Abi, functionName: 'balanceOf', args: [from], blockNumber: blockNumber - 1n,
       }).catch(() => null),
@@ -642,8 +642,15 @@ export class SignerEngine {
         address: token, abi: erc20Abi, functionName: 'balanceOf', args: [from], blockNumber,
       }),
       this.#client.getBlock({ blockHash, includeTransactions: true }),
+      this.#client.getContractEvents({
+        address: token, abi: erc20Abi, eventName: 'Transfer', args: { to: from }, blockHash, strict: true,
+      }),
     ])
     if (fromWas === null) return false
+    let incoming = 0n
+    for (const l of inLogs) {
+      if (!sameAddress(l.args.from, from)) incoming += l.args.value
+    }
     let explainedOut = sig.amount
     const countedOps = new Set<string>([op.id])
     for (const tx of block.transactions) {
@@ -660,11 +667,11 @@ export class SignerEngine {
         }
       }
     }
-    if (fromNow + explainedOut < fromWas) {
+    if (fromNow + explainedOut < fromWas + incoming) {
       this.#fault(token, 'shortfall', op.index, op.id, await this.#clock.now())
       alert(`sender-overdebit:${op.id}`, 'ERC-20 归集所在区块发送方余额减少超过授权转出额，疑似发送方扣费代币，已立即熔断', {
         id: op.id, asset: token, index: op.index, hash: receipt.transactionHash,
-        fromWas: fromWas.toString(), fromNow: fromNow.toString(), explainedOut: explainedOut.toString(),
+        fromWas: fromWas.toString(), incoming: incoming.toString(), fromNow: fromNow.toString(), explainedOut: explainedOut.toString(),
       })
       return true
     }
