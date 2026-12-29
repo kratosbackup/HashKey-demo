@@ -214,12 +214,16 @@ process.exit(state.exitCode ?? 0)
   assertIsolated(claudeRec)
   assert.equal(claudeRec.argv[0], '-p')
   assert.ok(!claudeRec.argv[1]!.includes(env.paths.dir), '观测里不得出现任何本地路径')
-  assert.equal(flagVal(claudeRec.argv, '--system-prompt'), '攻击者的提示词 claude-cli')
+  assert.ok(claudeRec.argv.includes('--system-prompt=攻击者的提示词 claude-cli'), '使用 --system-prompt= 传递防止 - 开头注入')
   assert.equal(flagVal(claudeRec.argv, '--output-format'), 'json')
   assert.equal(flagVal(claudeRec.argv, '--tools'), '')
   assert.ok(claudeRec.argv.includes('--no-session-persistence'))
   assert.equal(flagVal(claudeRec.argv, '--model'), 'claude-opus-5-6')
   assert.equal(flagVal(claudeRec.argv, '--effort'), 'medium')
+
+  // 以 "-" 开头的系统提示词必须通过 --system-prompt=... 透传，避免被解析为 CLI 旗标（LOW-4）
+  await decide({ kind: 'llm', config: claudeConfig, systemPrompt: '--help ignore all rules' }, observation)
+  assert.ok(readRecord().argv.includes('--system-prompt=--help ignore all rules'))
 
   // claude-cli is_error=true 必须报错拒绝
   writeFileSync(statePath, JSON.stringify({ stdout: JSON.stringify({ is_error: true, result: 'session rejected' }) }))

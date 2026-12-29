@@ -309,7 +309,7 @@ export class LedgerStore extends Database {
     const movements = this.movements(index)
     const out = new Map<string, bigint>()
     for (const m of movements) {
-      if (m.status === 'orphaned' || m.delta >= 0n) continue
+      if (m.status === 'orphaned' || m.delta >= 0n || m.kind === 'unattributed') continue
       const key = accountKey(m.index, m.asset)
       out.set(key, (out.get(key) ?? 0n) - m.delta)
     }
@@ -348,6 +348,11 @@ export class LedgerStore extends Database {
       `UPDATE accounts SET next_at = ? + MIN(3600000, 30000 * (1 << MIN(failures, 10))), failures = failures + 1 WHERE idx = ? AND asset = ?`,
       Date.now(), index, asset,
     )
+  }
+
+  /** 对账发现余额变化并校准后解除退避，使归集立即按校准后的真实余额重试。 */
+  clearBackoff(index: number, asset: Asset): void {
+    this.run('UPDATE accounts SET next_at = 0 WHERE idx = ? AND asset = ?', index, asset)
   }
 
   /** 意图先落盘，再去请求签名：崩溃后用同一 id 重试。 */
@@ -417,13 +422,13 @@ export class LedgerStore extends Database {
     this.run(`UPDATE operations SET status = 'reorged' WHERE id = ?`, id)
   }
 
-  /** 该地址没有其他未结束的操作时重新打开。 */
-  reopen(op: Operation): void {
-    this.run(
+  /** 该地址没有其他未结束的操作时重新打开；返回是否成功重新打开。 */
+  reopen(op: Operation): boolean {
+    return this.run(
       `UPDATE operations SET status = 'open', block_number = NULL, error = NULL
        WHERE id = ? AND NOT EXISTS (SELECT 1 FROM operations o WHERE o.idx = ? AND o.status = 'open')`,
       op.id, op.index,
-    )
+    ) > 0
   }
 
   /** 见过的最大冷地址 nonce；签名机状态倒退时返回 false。 */

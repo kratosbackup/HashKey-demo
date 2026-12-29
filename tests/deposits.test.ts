@@ -143,7 +143,7 @@ test('A1 C-02：即使只有一个节点且它伪造充值，与余额不符也�
   assert.equal(env.store.operations().length, 0)
 })
 
-test('代币合约只发事件不转账：挂起；余额真的补齐后才放行', async (t) => {
+test('代币合约只发事件不转账：确证 deficit 挂起后，不因后续余额自然增加或存储覆写而被错误放行（MED-2）', async (t) => {
   const env = await setup(t)
   const alice = env.user('alice')
   await env.call(env.plain, 'fakeTransfer', [alice.address, 100n])
@@ -151,8 +151,9 @@ test('代币合约只发事件不转账：挂起；余额真的补齐后才放�
   const service = await env.online()
   await service.tick()
   assert.equal(env.store.deposits()[0]!.status, 'held')
+  assert.equal(env.store.deposits()[0]!.holdReason, 'deficit')
 
-  // 用存储覆写模拟余额到账但没有新事件
+  // 即使后续链上余额因非 Transfer 原因增加（如存储变动或正向 rebase），已被确证为 deficit 的假事件也不得晋升为 final
   await env.chain.setStorageAt({
     address: env.plain,
     index: keccak256(encodeAbiParameters([{ type: 'address' }, { type: 'uint256' }], [alice.address, 1n])),
@@ -160,8 +161,9 @@ test('代币合约只发事件不转账：挂起；余额真的补齐后才放�
   })
   await env.mine(CONFIRMATIONS + 1)
   await service.tick()
-  assert.equal(env.store.deposits()[0]!.status, 'final')
-  assert.equal(env.store.balance(alice.index, env.plain), 100n)
+  assert.equal(env.store.deposits()[0]!.status, 'held')
+  assert.equal(env.store.deposits()[0]!.holdReason, 'deficit')
+  assert.equal(env.store.balance(alice.index, env.plain), 0n)
 })
 
 test('先 fakeTransfer 后真实 mint：虚假事件保持 held 不污染余额，后续真实充值正常入账并归集', async (t) => {

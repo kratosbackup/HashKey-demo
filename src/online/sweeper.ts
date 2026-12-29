@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import type { Address } from 'viem'
-import { currentFees, LOCAL_CHAIN_ID, type Fees } from '../shared/chain.ts'
+import { LOCAL_CHAIN_ID, type Fees } from '../shared/chain.ts'
 import { crashpoint } from '../shared/crashpoint.ts'
 import { alert, errorMessage, log } from '../shared/log.ts'
 import { Rejection, type Asset, type Method, type Proposal, type SignerClient, type SignerStatus } from '../shared/protocol.ts'
@@ -17,12 +17,14 @@ export class Sweeper {
   readonly #store: LedgerStore
   readonly #config: Config
   readonly #signer: SignerClient
+  readonly #onBalanceMismatch?: () => void
 
-  constructor(sources: Sources, store: LedgerStore, config: Config, signer: SignerClient) {
+  constructor(sources: Sources, store: LedgerStore, config: Config, signer: SignerClient, onBalanceMismatch?: () => void) {
     this.#sources = sources
     this.#store = store
     this.#config = config
     this.#signer = signer
+    if (onBalanceMismatch) this.#onBalanceMismatch = onBalanceMismatch
   }
 
   async run(): Promise<void> {
@@ -65,7 +67,7 @@ export class Sweeper {
   async #plan(status: SignerStatus): Promise<void> {
     const accounts = this.#store.sweepable(Date.now())
     if (accounts.length === 0) return
-    const fees = await currentFees(this.#sources.primary)
+    const fees = await this.#sources.currentFees()
     if (
       fees.maxFeePerGas > BigInt(status.maxFeePerGas) ||
       fees.maxPriorityFeePerGas > BigInt(status.maxPriorityFeePerGas) ||
@@ -166,6 +168,7 @@ export class Sweeper {
       return
     }
     if (err.code === 'GAS_NOT_NEEDED') return
+    if (err.code === 'INSUFFICIENT_BALANCE') this.#onBalanceMismatch?.()
     this.#store.backoff(op.index, op.asset)
     // 金额太小是正常情况，不需要人工处理
     if (err.code === 'BELOW_MINIMUM' || err.code === 'UNECONOMIC') return
@@ -204,7 +207,7 @@ export class Sweeper {
     const currentDestination = status.destination!.address
     const moved = op.method !== 'gas.topUp' && last.proposal.destination.toLowerCase() !== currentDestination.toLowerCase()
     if (moved || Date.now() - last.createdAt >= this.#config.stuckAfterMs) {
-      const now = await currentFees(this.#sources.primary)
+      const now = await this.#sources.currentFees()
       const fees = nextFees(last.proposal, status, now)
       if (fees) {
         this.#store.addAttempt({
@@ -232,14 +235,20 @@ export class Sweeper {
   async #recheck(op: Operation, status: SignerStatus): Promise<void> {
     const result = await this.#signer.settle(op.id)
     if (result.status === 'pending') {
-      this.#store.reopen(op)
+      const reopened = this.#store.reopen(op)
       const currentDestination = status.destination!.address
       const last = this.#store.attempts(op.id).findLast((a) => a.raw !== null)
       if (op.method !== 'gas.topUp' && last && last.proposal.destination.toLowerCase() !== currentDestination.toLowerCase()) {
         // 目标冷地址已变更：只 reopen 交由替换流程改签新冷地址，不再重播旧签名
         return
       }
-      // 该地址已有新操作时不重新打开，但仍要重播，避免 relayer 的 nonce 出现空洞
+      const relayed = op.method === 'gas.topUp' || op.method === 'erc3009.transferWithAuthorization'
+      if (!reopened && !relayed) {
+        // 充值地址自付手续费的旧操作与同地址当前 open 操作共用同一地址 nonce，禁止重播劫持新操作
+        log.warn('同地址已有活跃操作，跳过重播已挂起的旧签名', { id: op.id, method: op.method, index: op.index })
+        return
+      }
+      // relayer 发出的操作即使暂时未能 reopen，仍要重播以避免 relayer 的 nonce 出现空洞
       await this.#broadcast(op, currentDestination)
     } else if (result.status === 'settled' && result.blockNumber <= (this.#store.cursor()?.number ?? -1)) {
       this.#store.settle(op, result.hash, result.blockNumber, BigInt(result.received))
@@ -285,7 +294,10 @@ function nextFees(last: Proposal, status: SignerStatus, now?: Fees): Fees | null
   const maxFeeCap = BigInt(status.maxFeePerGas)
   const maxTipCap = BigInt(status.maxPriorityFeePerGas)
   if (now && (now.maxFeePerGas > maxFeeCap || now.maxPriorityFeePerGas > maxTipCap)) return null
-  const minBump = (v: string) => (BigInt(v) * 11n + 9n) / 10n
+  const minBump = (v: string) => {
+    const n = BigInt(v)
+    return n === 0n ? 1n : (n * 11n + 9n) / 10n
+  }
   const minFee = minBump(last.maxFeePerGas)
   const minTip = minBump(last.maxPriorityFeePerGas)
   if (minFee > maxFeeCap || minTip > maxTipCap || minTip > maxFeeCap) return null

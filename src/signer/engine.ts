@@ -117,6 +117,8 @@ export class SignerEngine {
     const target = auth.change.newDestination
     if (target === this.#keys.relayer.address) throw reject('冷地址不能是 relayer')
     if (target === this.#keys.buyer?.address) throw reject('冷地址不能是 x402 付款账户')
+    if (this.#policy.guardians.includes(target)) throw reject('冷地址不能是保管人地址')
+    if (this.#policy.x402?.resources.some((r) => r.payTo === target)) throw reject('冷地址不能是 x402 收款地址')
     if (this.#policy.tokens.some((t) => t.address === target)) throw reject('冷地址不能是代币合约')
     // 覆盖全部可签名的序号，包括尚未分配给用户的
     if (this.#keys.hasDepositAddress(target, this.#policy.maxIndex)) {
@@ -165,6 +167,12 @@ export class SignerEngine {
   }
 
   async #propose(p: Proposal): Promise<SignedOperation> {
+    const now = await this.#clock.now()
+    const { guards } = this.#policy
+    if (!this.#store.admitProposal(now, HOUR_MS, guards.maxProposalsPerHour)) {
+      alert('rate-limited', '提案频率超过上限，疑似提案方失控', { limit: guards.maxProposalsPerHour })
+      throw new Rejection('RATE_LIMITED', '一小时内的提案数已达上限')
+    }
     const cold = await this.destination()
     const existing = this.#store.operation(p.id)
     const signatures = existing ? this.#store.signatures(p.id) : []
@@ -180,12 +188,6 @@ export class SignerEngine {
       return { hash: replay.hash, raw: replay.raw, amount: replay.amount.toString() }
     }
 
-    const now = await this.#clock.now()
-    const { guards } = this.#policy
-    if (!this.#store.admitProposal(now, HOUR_MS, guards.maxProposalsPerHour)) {
-      alert('rate-limited', '提案频率超过上限，疑似提案方失控', { limit: guards.maxProposalsPerHour })
-      throw new Rejection('RATE_LIMITED', '一小时内的提案数已达上限')
-    }
     const { method, token } = this.#checkStatic(p, cold?.address)
     if (token && this.#store.paused(token.address)) throw new Rejection('TOKEN_PAUSED', '该代币已熔断，等待人工排查')
     const amount = BigInt(p.amount)
@@ -206,6 +208,10 @@ export class SignerEngine {
     if (existing && (await this.#client.getTransactionCount({ address: sender })) > nonce) {
       throw new Rejection('NONCE_CONSUMED', '该操作的 nonce 已上链，无法替换')
     }
+    if (existing?.authNonce && token) {
+      const used = await this.#read(() => this.#authorizationUsed(token.address, source.address, existing.authNonce!))
+      if (used) throw new Rejection('NONCE_CONSUMED', '该操作的 EIP-3009 授权已在链上使用，无法替换')
+    }
 
     // 低于当前 base fee 的交易上不了链，却会占住 relayer 的 nonce，堵死后面所有归集
     const { baseFeePerGas } = await this.#client.getBlock({ blockTag: 'latest' })
@@ -220,7 +226,8 @@ export class SignerEngine {
       topUp = await this.#topUpAmount(token!, source.address, cold!.address, amount, fees)
       draft.call.value = topUp
     }
-    const cost = await this.#cost(draft.call, nonce, gas, fees)
+    const callForCost = method === 'native.transfer' ? { ...draft.call, value: worstByteValue(amount) } : draft.call
+    const cost = await this.#cost(callForCost, nonce, gas, fees)
 
     let sent = amount
     if (method === 'native.transfer') {
@@ -310,7 +317,7 @@ export class SignerEngine {
     if (existing.method !== method || existing.index !== p.index || existing.asset !== p.asset || existing.amount !== BigInt(p.amount)) {
       throw new Rejection('ID_REUSED', '替换交易不能改变方法、地址、资产或数量')
     }
-    const enough = (next: bigint, prev: bigint) => next * 10n >= prev * 11n
+    const enough = (next: bigint, prev: bigint) => (prev === 0n ? next > 0n : next * 10n >= prev * 11n)
     if (!enough(fees.maxFeePerGas, last!.maxFeePerGas) || !enough(fees.maxPriorityFeePerGas, last!.maxPriorityFeePerGas)) {
       throw new Rejection('FEE_BUMP_TOO_SMALL', '替换交易至少加价 10%')
     }
@@ -520,11 +527,18 @@ export class SignerEngine {
       const authorized = await this.#authorizationResult(op, signatures, final)
       if (authorized) return authorized
       await this.#reverted(op, sig, receipt)
+      // EIP-3009 授权在 validBefore 之前仍可被任意 EOA 上链执行，不得提前结案或释放 inFlight 敞口
+      if (await this.#authorizationStillValid(op, signatures, final)) return { status: 'pending' }
       return failed('交易执行失败')
     }
 
     const mined = await this.#client.getTransactionCount({ address: op.sender, blockNumber: BigInt(final) })
-    if (mined > op.nonce) return (await this.#authorizationResult(op, signatures, final)) ?? failed('nonce 被其他交易占用')
+    if (mined > op.nonce) {
+      const authorized = await this.#authorizationResult(op, signatures, final)
+      if (authorized) return authorized
+      if (await this.#authorizationStillValid(op, signatures, final)) return { status: 'pending' }
+      return failed('nonce 被其他交易占用')
+    }
     return { status: (await this.#executable(op, signatures)) ? 'pending' : 'suspended' }
   }
 
@@ -553,19 +567,37 @@ export class SignerEngine {
     })
   }
 
+  /** EIP-3009 授权尚未在最终区块消费且最终区块时间仍早于任一 attempt 的 validBefore 时，授权仍可执行。 */
+  async #authorizationStillValid(op: Operation, signatures: Signature[], final: number): Promise<boolean> {
+    if (op.method !== 'erc3009.transferWithAuthorization' || !op.authNonce || op.asset === 'native') return false
+    const from = this.#keys.depositAddress(op.index)
+    if (await this.#authorizationUsed(op.asset, from, op.authNonce, BigInt(final))) return false
+    const maxValidBefore = signatures.reduce((max, s) => {
+      const { args } = decodeFunctionData({ abi: eip3009Abi, data: parseTransaction(s.raw).data! })
+      const vb = args[4] as bigint
+      return vb > max ? vb : max
+    }, 0n)
+    const { timestamp } = await this.#client.getBlock({ blockNumber: BigInt(final) })
+    return timestamp < maxValidBefore
+  }
+
   /** EIP-3009 授权若已被用掉（无论由谁提交），按那笔交易核实到账；没有用掉返回 null。 */
   async #authorizationResult(op: Operation, signatures: Signature[], final: number): Promise<Settlement | null> {
     if (!op.authNonce || op.asset === 'native') return null
     const from = this.#keys.depositAddress(op.index)
     if (!(await this.#authorizationUsed(op.asset, from, op.authNonce))) return null
+    const fromBlock = BigInt(Math.min(Math.max(op.startBlock - REORG_MARGIN, 0), final))
     const [event] = await this.#client.getContractEvents({
       address: op.asset, abi: eip3009Abi, eventName: 'AuthorizationUsed',
-      args: { authorizer: from, nonce: op.authNonce }, fromBlock: BigInt(Math.max(op.startBlock - REORG_MARGIN, 0)), toBlock: BigInt(final),
+      args: { authorizer: from, nonce: op.authNonce }, fromBlock, toBlock: BigInt(final),
     })
     if (!event) return { status: 'pending' }
-    // 重组后新旧操作可能共用一个授权 nonce，同一笔转账只能归属其中一个
-    if (this.#store.claimedByOther(op.id, event.transactionHash)) return null
-    return this.#arrival(op, signatures, (await this.#receipt(event.transactionHash))!)
+    // 重组后新旧操作可能共用一个授权 nonce，同一份授权只能归属其中一个；
+    // 但外部 Multicall 将不同授权打包进同一笔交易时，各操作按 (asset, authNonce) 独立归属，互不排斥。
+    if (this.#store.claimedAuthorizationByOther(op.id, op.asset, op.authNonce, event.transactionHash)) return null
+    return (await this.#arrival(op, signatures, (await this.#receipt(event.transactionHash))!)) ?? {
+      status: 'failed', reason: '收款地址没有收到对应金额', blockNumber: final,
+    }
   }
 
   async #arrival(op: Operation, candidates: Signature[], receipt: TransactionReceipt): Promise<Settlement | null> {
@@ -637,18 +669,30 @@ export class SignerEngine {
         : Promise.resolve([]),
     ])
 
-    // 参照原生币核验逻辑：仅累计本区块内签名机自身签出并成功的转账额，加回冷地址自身发起的真实转出
+    // 参照原生币核验逻辑：仅累计本区块内签名机自身签出并成功的转账额，加回冷地址自身发起的真实转出；
+    // 按操作 ID 与 (asset, authorizer, authNonce) 去重，避免外部 Multicall 打包多笔 EIP-3009 时漏算预期到账。
     let expected = sig.amount
     let outflow = 0n
-    const counted = new Set<Hash>([receipt.transactionHash])
+    const authKey = (authorizer: Address, nonce: Hex) => `${token.toLowerCase()}:${authorizer.toLowerCase()}:${nonce.toLowerCase()}`
+    const countedOps = new Set<string>([op.id])
+    const countedAuths = new Set<string>(op.authNonce ? [authKey(from, op.authNonce)] : [])
+    const countedDirectTxs = new Set<Hash>(
+      this.#store.operationByHash(receipt.transactionHash)?.operation.id === op.id ? [receipt.transactionHash] : [],
+    )
     for (const tx of block.transactions) {
-      if (!counted.has(tx.hash)) {
+      if (!countedDirectTxs.has(tx.hash)) {
         const own = this.#store.operationByHash(tx.hash)
-        if (own && own.operation.asset === token && sameAddress(own.signature.destination, target)) {
-          const r = await this.#receipt(tx.hash)
-          if (r?.status === 'success' && hasTransfer(r.logs, this.#keys.depositAddress(own.operation.index), target, own.signature.amount)) {
-            expected += own.signature.amount
-            counted.add(tx.hash)
+        if (own && !countedOps.has(own.operation.id) && own.operation.asset === token && sameAddress(own.signature.destination, target)) {
+          const ownFrom = this.#keys.depositAddress(own.operation.index)
+          const ownAuth = own.operation.authNonce ? authKey(ownFrom, own.operation.authNonce) : null
+          if (!ownAuth || !countedAuths.has(ownAuth)) {
+            const r = await this.#receipt(tx.hash)
+            if (r?.status === 'success' && hasTransfer(r.logs, ownFrom, target, own.signature.amount)) {
+              expected += own.signature.amount
+              countedDirectTxs.add(tx.hash)
+              countedOps.add(own.operation.id)
+              if (ownAuth) countedAuths.add(ownAuth)
+            }
           }
         }
       }
@@ -664,16 +708,22 @@ export class SignerEngine {
       }
     }
     for (const al of authLogs) {
-      if (counted.has(al.transactionHash)) continue
-      const r = await this.#receipt(al.transactionHash)
+      const key = authKey(al.args.authorizer, al.args.nonce)
+      if (countedAuths.has(key)) continue
+      const r = al.transactionHash === receipt.transactionHash ? receipt : await this.#receipt(al.transactionHash)
       if (r?.status !== 'success') continue
       for (const other of this.#store.operationsByAuthNonce(token, al.args.nonce)) {
-        const matched = this.#store.signatures(other.id).find(
-          (s) => sameAddress(s.destination, target) && hasTransfer(r.logs, this.#keys.depositAddress(other.index), target, s.amount),
-        )
+        if (countedOps.has(other.id)) continue
+        const otherFrom = this.#keys.depositAddress(other.index)
+        if (!sameAddress(al.args.authorizer, otherFrom)) continue
+        const otherSigs = this.#store.signatures(other.id)
+        const matched =
+          otherSigs.find((s) => sameAddress(s.destination, target) && hasTransfer(r.logs, otherFrom, target, s.amount)) ??
+          (otherSigs.length > 0 && otherSigs.every((s) => sameAddress(s.destination, target)) ? otherSigs[0] : undefined)
         if (matched) {
           expected += matched.amount
-          counted.add(al.transactionHash)
+          countedAuths.add(key)
+          countedOps.add(other.id)
           break
         }
       }
@@ -705,4 +755,11 @@ function sum(list: bigint[]): bigint {
 
 function maxBigInt(a: bigint, b: bigint): bigint {
   return a > b ? a : b
+}
+
+/** 构造与 n 等字节长度的全 0xff 上界值，确保 native.transfer 的 L1 数据费预估不低于最终实际发送值的编码成本。 */
+function worstByteValue(n: bigint): bigint {
+  if (n <= 0n) return 0n
+  const bytes = Math.ceil(n.toString(16).length / 2)
+  return BigInt(`0x${'ff'.repeat(bytes)}`)
 }

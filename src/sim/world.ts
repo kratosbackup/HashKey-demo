@@ -98,8 +98,9 @@ export class World {
     await env.send(env.relayer, parseEther('5'))
     const users = Array.from({ length: options.users ?? 8 }, (_, i) => env.user(`u${i}`))
     const policy = loadPolicy(env.paths.policy)
+    const watched = Array.from({ length: policy.maxIndex + 1 }, (_, index) => ({ index, address: env.book.address(index) }))
     const watchdog = new SlaWatchdog(connect(env.rpcUrl), {
-      addresses: users,
+      addresses: watched,
       assets: [
         { asset: 'native', symbol: 'ETH', threshold: policy.nativeMinSweep },
         ...policy.tokens.map((x) => ({ asset: x.address, symbol: x.symbol, threshold: x.minSweep })),

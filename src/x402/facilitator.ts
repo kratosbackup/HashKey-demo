@@ -3,6 +3,7 @@ import { z } from 'zod'
 import { connect, eip3009Abi, erc20Abi } from '../shared/chain.ts'
 import { listenLocal, readJson } from '../shared/http.ts'
 import { errorMessage } from '../shared/log.ts'
+import { Database, META_SCHEMA } from '../shared/sqlite.ts'
 import {
   bindingNonce, NETWORK, paymentPayloadSchema, requirementsSchema, transferTypedData, X402_VERSION,
   type PaymentPayload, type PaymentRequirements, type SettlementResponse,
@@ -23,7 +24,19 @@ export interface FacilitatorOptions {
    * 就认作已付款，而不是报告结算失败。只用于对照实验：说明抢跑攻击的根因之一是把「结算失败」当成「没付款」。
    */
   reconcile?: boolean
+  /** 可选 SQLite 路径：持久化已领用的 (from, nonce)，避免 reconcile 模式下重启后被重放。 */
+  statePath?: string
 }
+
+const CLAIM_SCHEMA = `${META_SCHEMA}
+CREATE TABLE IF NOT EXISTS claimed (
+  payer TEXT NOT NULL,
+  nonce TEXT NOT NULL,
+  tx_hash TEXT NOT NULL,
+  claimed_at INTEGER NOT NULL,
+  PRIMARY KEY (payer, nonce)
+) STRICT;
+`
 
 type Verdict = { ok: true; payer: Address; settled: Hash | null } | { ok: false; reason: string; payer?: Address }
 
@@ -33,6 +46,19 @@ export async function startFacilitator(options: FacilitatorOptions) {
   const client = connect(options.rpcUrl)
   const wallet = createWalletClient({ account, chain: client.chain, transport: http(options.rpcUrl) })
   const claimed = new Set<string>()
+  const db = options.statePath ? new Database(options.statePath, CLAIM_SCHEMA) : null
+  const claimKey = (from: Address, nonce: string) => `${from.toLowerCase()}:${nonce.toLowerCase()}`
+  const isClaimed = (from: Address, nonce: string): boolean => {
+    if (claimed.has(claimKey(from, nonce))) return true
+    return db?.get('SELECT 1 FROM claimed WHERE payer = ? AND nonce = ?', from.toLowerCase(), nonce.toLowerCase()) !== undefined
+  }
+  const markClaimed = (from: Address, nonce: string, txHash: Hash): void => {
+    claimed.add(claimKey(from, nonce))
+    db?.run(
+      'INSERT OR IGNORE INTO claimed (payer, nonce, tx_hash, claimed_at) VALUES (?, ?, ?, ?)',
+      from.toLowerCase(), nonce.toLowerCase(), txHash, Date.now(),
+    )
+  }
 
   async function verify(p: PaymentPayload, r: PaymentRequirements): Promise<Verdict> {
     const { authorization: a, signature, salt } = p.payload
@@ -69,14 +95,14 @@ export async function startFacilitator(options: FacilitatorOptions) {
   }
 
   async function findSettlement({ payload: { authorization: a } }: PaymentPayload): Promise<Hash | null> {
-    if (claimed.has(a.nonce)) return null
+    if (isClaimed(a.from, a.nonce)) return null
     const [event] = await client.getContractEvents({
       address: asset, abi: eip3009Abi, eventName: 'AuthorizationUsed', args: { authorizer: a.from, nonce: a.nonce }, fromBlock: 0n,
     })
     if (!event) return null
     const { logs } = await client.getTransactionReceipt({ hash: event.transactionHash })
     const paid = parseEventLogs({ abi: erc20Abi, eventName: 'Transfer', logs })
-      .some((l) => l.args.from === a.from && l.args.to === a.to && l.args.value === BigInt(a.value))
+      .some((l) => l.address.toLowerCase() === asset.toLowerCase() && l.args.from === a.from && l.args.to === a.to && l.args.value === BigInt(a.value))
     return paid ? event.transactionHash : null
   }
 
@@ -101,7 +127,7 @@ export async function startFacilitator(options: FacilitatorOptions) {
         throw err
       }
     }
-    claimed.add(p.payload.authorization.nonce)
+    markClaimed(p.payload.authorization.from, p.payload.authorization.nonce, transaction)
     return { success: true, transaction, network: NETWORK, payer }
   }
 
@@ -131,7 +157,13 @@ export async function startFacilitator(options: FacilitatorOptions) {
       reply(500, { error: errorMessage(err) })
     }
   })
-  return server
+  return {
+    ...server,
+    close: async () => {
+      await server.close()
+      db?.close()
+    },
+  }
 }
 
 /** 任何持有授权的人都能构造这笔调用：EIP-3009 不限制提交者。 */

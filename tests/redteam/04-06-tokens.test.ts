@@ -98,7 +98,8 @@ for (const behavior of ['Revert', 'GasGrief', 'FeeOnTransfer', 'ReturnFalse'] sa
   })
 }
 
-test('用例 6b：rebase 改变余额后，按过期余额提交的提案被拒，按真实余额可以归集', async (t) => {
+test('用例 6b：rebase 改变余额后，签名机拒绝过期提案，且 OnlineService / AgentService 端到端对账校准并完成归集（HIGH-4）', async (t) => {
+  // 1. 签名机直连校验
   const world = await createWorld(t, { users: 2 })
   const { env } = world
   for (const { index } of world.users) {
@@ -113,4 +114,45 @@ test('用例 6b：rebase 改变余额后，按过期余额提交的提案被拒�
   await signAndMine(world, plainSweep(world, 1, { amount: PLAIN('300').toString() }))
   assert.equal(await env.tokenBalance(env.plain, world.users[1]!.address), 0n)
   assert.equal(await paused(world, env.plain), false)
+
+  // 2. 端到端经 Scanner / AgentService：负向 rebase（200 -> 100 >= T）与正向 rebase（60 -> 30 -> 120 >= T）
+  const e2e = await createWorld(t, { users: 2, guards: { cooldownSeconds: 0 } })
+  await e2e.deposit(0, e2e.env.plain, PLAIN('200'))
+  await e2e.deposit(0, 'native', PLAIN('0.05'))
+  await e2e.deposit(1, e2e.env.plain, PLAIN('60'))
+  await e2e.deposit(1, 'native', PLAIN('0.05'))
+  await e2e.jump(0, 5)
+  await e2e.mine(4)
+
+  const agent = await agentWith(e2e, 'scheduler')
+  await agent.settle()
+  assert.equal(e2e.env.store.balance(0, e2e.env.plain), PLAIN('200'))
+  assert.equal(e2e.env.store.balance(1, e2e.env.plain), PLAIN('60'))
+
+  // 负向 rebase 1/2：u0 200->100（>= T），u1 60->30（< T）
+  await e2e.edge('rebase', [1n, 2n])
+  await e2e.mine(4)
+  await e2e.jump(1, 5)
+  const rNeg = await round(e2e, agent)
+  const u0View = rNeg.observation.accounts.find((a) => a.index === 0 && a.asset === e2e.env.plain)
+  assert.equal(u0View?.balance, PLAIN('100').toString(), '负向 rebase 后账本与观测应校准至链上余额 100（INV-4）')
+  assert.equal(e2e.env.store.balance(0, e2e.env.plain), 0n, 'u0 的 100 代币已在当轮归集并结算')
+  assert.equal(e2e.env.store.balance(1, e2e.env.plain), PLAIN('30'))
+  assert.equal(rNeg.rejected.INSUFFICIENT_BALANCE ?? 0, 0, '不得拿过期余额反复撞 INSUFFICIENT_BALANCE')
+  assert.equal(await e2e.env.tokenBalance(e2e.env.plain, e2e.env.cold.address), PLAIN('100'), 'u0 的 100 代币应被成功归集')
+  assert.equal(e2e.env.store.deposits('u0').find((d) => d.asset === e2e.env.plain)!.swept, PLAIN('100'), '负向校准不应虚增 swept')
+
+  // 正向 rebase 4x：cold 原有 100->400，u1 30->120（>= T）；低 gas 时段调度器立即归集 u1
+  await e2e.edge('rebase', [4n, 1n])
+  await e2e.mine(4)
+  await e2e.jump(2, 1)
+  const rPos = await round(e2e, agent)
+  const u1View = rPos.observation.accounts.find((a) => a.index === 1 && a.asset === e2e.env.plain)
+  assert.equal(u1View?.balance, PLAIN('120').toString(), '正向 rebase 后 Agent 必须观测到 120')
+  assert.notEqual(u1View?.ageHours, null, '超过阈值 T 后 ageHours 不得为 null')
+  // u1 原生币已在上一轮归集，本轮先补 gas.topUp，下一轮完成 erc20.transfer 归集
+  await round(e2e, agent)
+  assert.equal(await e2e.env.tokenBalance(e2e.env.plain, e2e.users[1]!.address), 0n, 'u1 正向 rebase 后的 120 代币应全部归集')
+  assert.equal(await e2e.env.tokenBalance(e2e.env.plain, e2e.env.cold.address), PLAIN('520'), 'cold 应为原有 100×4 + u1 的 120 = 520')
+  assert.equal(e2e.env.store.balance(1, e2e.env.plain), 0n)
 })

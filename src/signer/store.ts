@@ -392,6 +392,18 @@ export class SignerStore extends Database {
       hash, id, hash, id,
     ) !== undefined
   }
+
+  /**
+   * 该 EIP-3009 授权（(asset, authNonce)）是否已被另一共用同一授权 nonce 的操作结算，
+   * 或该 txHash 本身是另一操作直接签出的交易。允许外部 Multicall 将多笔不同授权打包在同一笔交易内各自归属。
+   */
+  claimedAuthorizationByOther(id: string, asset: Asset, authNonce: Hex, hash: Hash): boolean {
+    return this.get(
+      `SELECT 1 FROM signatures WHERE hash = ? AND operation_id <> ?
+       UNION ALL SELECT 1 FROM operations WHERE asset = ? AND auth_nonce = ? AND settled_hash = ? AND id <> ?`,
+      hash, id, asset, authNonce, hash, id,
+    ) !== undefined
+  }
 }
 
 const SELECT = 'SELECT o.*, g.fee, g.opened_at FROM operations o LEFT JOIN guard_operations g ON g.operation_id = o.id'

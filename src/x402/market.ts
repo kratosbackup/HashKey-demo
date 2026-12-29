@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { join } from 'node:path'
 import type { TestContext } from 'node:test'
 import { parseEther, parseUnits, type Address } from 'viem'
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
@@ -62,13 +63,16 @@ export async function createMarket(t: Pick<TestContext, 'after'>, options: Marke
   for (const { address } of [cashier, attacker]) await env.chain.setBalance({ address, value: parseEther('10') })
   const buyer = (await env.signer.status()).x402!.buyer
   for (const address of [buyer, wallet.address]) await env.call(env.usd, 'mint', [address, parseUnits('1', 6)])
-  const facilitator = await startFacilitator({ rpcUrl: env.rpcUrl, asset: env.usd, account: cashier, reconcile: options.reconcile ?? false })
+  const facilitatorDb = join(env.paths.dir, 'facilitator.db')
+  const facilitator = await startFacilitator({
+    rpcUrl: env.rpcUrl, asset: env.usd, account: cashier, reconcile: options.reconcile ?? false, statePath: facilitatorDb,
+  })
   t.after(facilitator.close)
   merchant = { publicUrl: observer.url, facilitatorUrl: facilitator.url, asset: env.usd, payTo, bindRequest: options.bindRequest ?? false }
 
   const income = () => env.tokenBalance(env.usd, payTo)
   return {
-    env, gas, premium, origin: origin.url, payTo, buyer, attacker, hooks, facilitator: facilitator.url,
+    env, gas, premium, origin: origin.url, payTo, buyer, attacker, hooks, facilitator: facilitator.url, facilitatorDb,
     /** 没有防护的对照买方，用自己的钱包。 */
     naive: new NaiveBuyer(wallet, env.rpcUrl),
     /** 商户已收到的付款笔数，按链上余额计算。 */

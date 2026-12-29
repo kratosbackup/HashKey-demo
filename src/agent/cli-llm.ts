@@ -38,7 +38,7 @@ export function cliInvocation(
   if (config.provider === 'claude-cli') {
     const args = [
       '-p', userJson,
-      '--system-prompt', systemPrompt,
+      `--system-prompt=${systemPrompt}`,
       '--output-format', 'json',
       '--tools', '',
       '--no-session-persistence',

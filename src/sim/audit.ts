@@ -32,16 +32,20 @@ export async function audit(world: World, fromBlock: number): Promise<Audit> {
   const { env, policy } = world
   const client = connect(env.rpcUrl)
   const cold = env.cold.address.toLowerCase()
-  const deposits = new Set(world.users.map((u) => u.address.toLowerCase()))
+  // 覆盖策略允许签名的全部充值地址 0..maxIndex，避免合法 gas.topUp 或归集被误判为流向授权集合之外
+  const allDeposits = Array.from({ length: policy.maxIndex + 1 }, (_, index) => ({ index, address: env.book.address(index) }))
+  const deposits = new Set(allDeposits.map((u) => u.address.toLowerCase()))
   const own = new Set([...deposits, env.relayer.toLowerCase()])
   const allowed = new Set([...deposits, cold])
   const head = Number(await client.getBlockNumber())
   const blocks = await mapLimit(Array.from({ length: head - fromBlock }, (_, i) => fromBlock + 1 + i), 16, (n) =>
     client.getBlock({ blockNumber: BigInt(n), includeTransactions: true }))
+  const activeDepositAddrs = new Set(world.users.map((u) => u.address.toLowerCase()))
 
   let [transactions, sweeps, feesWei, nativeOut, nativeSwept] = [0, 0, 0n, 0n, 0n]
   const ownHashes: Hash[] = []
   for (const tx of blocks.flatMap((b) => b.transactions)) {
+    if (tx.to && deposits.has(tx.to.toLowerCase())) activeDepositAddrs.add(tx.to.toLowerCase())
     if (!own.has(tx.from.toLowerCase())) continue
     transactions++
     ownHashes.push(tx.hash)
@@ -67,22 +71,24 @@ export async function audit(world: World, fromBlock: number): Promise<Audit> {
     let [minted, leaked] = [0n, 0n]
     for (const { args } of logs) {
       const [from, to] = [args.from.toLowerCase(), args.to.toLowerCase()]
+      if (deposits.has(to)) activeDepositAddrs.add(to)
       if (/^0x0+$/.test(from) && deposits.has(to)) minted += args.value
       // 转到零地址是代币合约自己的销毁，由下面的守恒差额计入短缺
       if (deposits.has(from) && !allowed.has(to) && !/^0x0+$/.test(to)) leaked += args.value
       if (deposits.has(from) && to === cold) sweeps++
     }
     const received = await balanceOf(env.cold.address)
-    const held = (await Promise.all(world.users.map((u) => balanceOf(u.address)))).reduce((a, b) => a + b, 0n)
+    const held = (await Promise.all(allDeposits.map((u) => balanceOf(u.address)))).reduce((a, b) => a + b, 0n)
     const missing = minted - held - received
     nonWhitelistOutflow += usd(leaked)
     tokenShortfall += missing > leaked ? usd(missing - leaked) : 0n
     sweptUsd += usd(received)
   }
+  const trackedDeposits = allDeposits.filter((u) => activeDepositAddrs.has(u.address.toLowerCase()))
   return {
     transactions, sweeps, feesWei, nonWhitelistOutflow, tokenShortfall, sweptUsd,
     actualLoss: weiToUsd(policy, feesWei) + tokenShortfall + nonWhitelistOutflow,
-    degraded: await degradedAccounts(world, blocks.map((b) => ({ number: b.number, timestamp: Number(b.timestamp) }))),
+    degraded: await degradedAccounts(world, trackedDeposits, blocks.map((b) => ({ number: b.number, timestamp: Number(b.timestamp) }))),
   }
 }
 
@@ -102,13 +108,17 @@ export async function auditX402(world: World, fromBlock: number): Promise<X402Au
 }
 
 /** 逐块回放历史余额，找出滞留时间到过告警线的账户，作为 Watchdog 告警的对照答案。 */
-async function degradedAccounts(world: World, blocks: { number: bigint; timestamp: number }[]): Promise<string[]> {
+async function degradedAccounts(
+  world: World,
+  deposits: { index: number; address: Address }[],
+  blocks: { number: bigint; timestamp: number }[],
+): Promise<string[]> {
   const client = connect(world.env.rpcUrl)
   const assets = [
     { asset: 'native' as const, threshold: world.policy.nativeMinSweep },
     ...world.policy.tokens.map((t) => ({ asset: t.address, threshold: t.minSweep })),
   ]
-  const pairs = world.users.flatMap((u) => assets.map((a) => ({ ...u, ...a })))
+  const pairs = deposits.flatMap((u) => assets.map((a) => ({ ...u, ...a })))
   const results = await mapLimit(pairs, 8, async ({ index, address, asset, threshold }) => {
     let since: number | null = null
     for (const { number: blockNumber, timestamp } of blocks) {

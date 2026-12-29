@@ -5,7 +5,7 @@ import { crashpoint } from '../shared/crashpoint.ts'
 import { alert, log } from '../shared/log.ts'
 import { Rejection, type RejectionCode, type X402Request, type X402Settlement, type X402Status } from '../shared/protocol.ts'
 import {
-  bindingNonce, canonicalUrl, NETWORK, paymentRequiredSchema, requestBinding, requirementsSchema, transferTypedData, X402_VERSION,
+  bindingNonce, canonicalUrl, encodeHeader, NETWORK, paymentRequiredSchema, requestBinding, requirementsSchema, transferTypedData, X402_VERSION,
   type PaymentPayload, type PaymentRequirements,
 } from '../shared/x402.ts'
 import type { Clock } from './clock.ts'
@@ -14,6 +14,9 @@ import type { Policy, TokenPolicy } from './policy.ts'
 import type { SignerStore, X402Payment } from './store.ts'
 
 const DAY_MS = 86_400_000
+/** 规范建议单个头不超过 8,190 字节；构造付款负载时严格遵守，防止不可信报价反射膨胀。 */
+const MAX_PAYLOAD_HEADER_CHARS = 8_190
+const HEX64 = /^[0-9a-f]{64}$/
 const REORG_MARGIN = 512
 /** 只认识这些 extra 字段。splits 等未知字段可能改变付款含义，一律视为不支持。 */
 const KNOWN_EXTRA = new Set(['assetTransferMethod', 'paymentFlow', 'name', 'version', 'requestBindingProfile', 'requestBindingParams', 'requestHash'])
@@ -42,8 +45,11 @@ export class X402Guard {
     if (!policy.x402) return
     if (!keys.buyer) throw new Error('策略启用了 x402，但密钥目录里没有付款账户，请先执行 init-buyer')
     store.pin('x402-buyer', keys.buyer.address)
-    const own = [keys.buyer.address, keys.relayer.address, ...policy.tokens.map((t) => t.address)]
-    if (policy.x402.resources.some((r) => own.includes(r.payTo))) throw new Error('x402 收款地址不能是系统自己的账户或代币合约')
+    const coldAddresses = store.authorizations().map((a) => a.change.newDestination)
+    const own = [keys.buyer.address, keys.relayer.address, ...policy.guardians, ...policy.tokens.map((t) => t.address), ...coldAddresses]
+    if (policy.x402.resources.some((r) => own.includes(r.payTo) || keys.hasDepositAddress(r.payTo, policy.maxIndex))) {
+      throw new Error('x402 收款地址不能是系统自己的账户、充值地址、冷地址、保管人或代币合约')
+    }
   }
 
   async status(): Promise<X402Status | null> {
@@ -116,12 +122,21 @@ export class X402Guard {
       validBefore: (timestamp + BigInt(Math.min(x402.authorizationTtlSeconds, accepted.maxTimeoutSeconds))).toString(), nonce,
     }
     const signature = await buyer.signTypedData!(transferTypedData(token.address, token.domain!, authorization))
+    // 不回显不可信报价中的任意扩展字段与多余资源属性，避免头部反射膨胀突破 HTTP 限制
+    const safeResource = {
+      url: resource.url,
+      ...(typeof quote.resource.description === 'string' ? { description: quote.resource.description.slice(0, 256) } : {}),
+      ...(typeof quote.resource.mimeType === 'string' ? { mimeType: quote.resource.mimeType.slice(0, 128) } : {}),
+    }
     const payload: PaymentPayload = {
       x402Version: X402_VERSION,
-      resource: quote.resource,
+      resource: safeResource,
       accepted,
       payload: { signature, authorization, ...(accepted.extra.requestHash !== undefined && { salt }) },
-      extensions: quote.extensions ?? {},
+      extensions: {},
+    }
+    if (encodeHeader(payload).length > MAX_PAYLOAD_HEADER_CHARS) {
+      throw new Rejection('QUOTE_UNSUPPORTED', '构造出的 x402 付款头超过规范大小上限')
     }
 
     this.#store.addX402Payment({
@@ -221,7 +236,23 @@ function select(resource: Resource, token: TokenPolicy, request: X402Request) {
   keep('PAYEE_NOT_ALLOWED', '收款地址与登记的不符', (r) => r.payTo === resource.payTo)
   keep('PRICE_TOO_HIGH', '金额为零或超过该资源的登记价格上限', (r) => BigInt(r.amount) > 0n && BigInt(r.amount) <= resource.maxAmount)
   keep('RESOURCE_MISMATCH', '报价绑定的是另一个请求', (r) => r.extra.requestHash === undefined || r.extra.requestHash === requestHash)
+  keep('QUOTE_UNSUPPORTED', '报价的请求绑定字段不符合规范或不被支持', (r) => validRequestBinding(r.extra))
   return { quote, accepted: options.reduce((a, b) => (BigInt(b.amount) < BigInt(a.amount) ? b : a)) }
+}
+
+/** 严格按 X402.md 第 3 节 Schema 校验请求绑定三元组的 dependentRequired、enum 与参数格式。 */
+function validRequestBinding(extra: Record<string, unknown>): boolean {
+  const { requestBindingProfile: profile, requestBindingParams: params, requestHash: hash } = extra
+  const present = [profile !== undefined, params !== undefined, hash !== undefined]
+  if (present.every((p) => !p)) return true
+  if (!present.every(Boolean)) return false
+  if (profile !== 'http:1') return false
+  if (typeof hash !== 'string' || !HEX64.test(hash)) return false
+  if (typeof params !== 'object' || params === null || Array.isArray(params)) return false
+  const keys = Object.keys(params)
+  if (!keys.every((k) => k === 'headers')) return false
+  const headers = (params as Record<string, unknown>).headers
+  return Array.isArray(headers) && headers.length === 0
 }
 
 /** 同一个逻辑请求永远只有一份授权：未决时原样交回，有结论后不再签。 */

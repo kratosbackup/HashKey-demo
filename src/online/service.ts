@@ -17,12 +17,12 @@ export class OnlineService {
   readonly #sweeper: Sweeper
   #lastReconcile = 0
 
-  private constructor(sources: Sources, config: Config, finality: Finality, scanner: Scanner, sweeper: Sweeper) {
+  private constructor(sources: Sources, config: Config, finality: Finality, scanner: Scanner, sweeper: (onMismatch: () => void) => Sweeper) {
     this.#sources = sources
     this.#config = config
     this.#finality = finality
     this.#scanner = scanner
-    this.#sweeper = sweeper
+    this.#sweeper = sweeper(() => { this.#lastReconcile = 0 })
   }
 
   static async create(config: Config, store: LedgerStore): Promise<OnlineService> {
@@ -43,7 +43,7 @@ export class OnlineService {
     return new OnlineService(
       sources, config, status.finality,
       new Scanner(sources, store, config, status),
-      new Sweeper(sources, store, config, signer),
+      (onMismatch) => new Sweeper(sources, store, config, signer, onMismatch),
     )
   }
 

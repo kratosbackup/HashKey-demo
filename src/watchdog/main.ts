@@ -17,11 +17,17 @@ async function main(): Promise<void> {
       interval: { type: 'string', default: '30000' },
     },
   })
-  const users = Number(values.users)
-  if (!values.policy || !values.xpub || !values.state || !Number.isInteger(users) || users < 1) {
-    throw new Error('用法: node src/watchdog/main.ts --policy <文件> --xpub <xpub> --users <数量> --state <文件> [--interval <毫秒>]')
+  if (!values.policy || !values.xpub || !values.state) {
+    throw new Error('用法: node src/watchdog/main.ts --policy <文件> --xpub <xpub> --state <文件> [--users <数量>] [--interval <毫秒>]')
   }
   const policy = loadPolicy(values.policy)
+  const users = values.users === undefined ? policy.maxIndex + 1 : Number(values.users)
+  if (!Number.isInteger(users) || users < 1 || users > policy.maxIndex + 1) {
+    throw new Error(`--users 必须是 1..${policy.maxIndex + 1} 之间的整数`)
+  }
+  if (users < policy.maxIndex + 1) {
+    log.warn('Watchdog 仅覆盖部分可签名序号范围', { users, signableMax: policy.maxIndex + 1 })
+  }
   const client = connect(policy.rpcUrl)
   await assertLocalChain(client)
   const book = new AddressBook(values.xpub)

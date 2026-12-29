@@ -78,22 +78,30 @@ export class Dispatcher {
     }
   }
 
-  /** 推进所有未结算的操作，并复查近期结论是否被重组推翻。cursor 是账本已扫到的高度。 */
-  async track(status: SignerStatus, cursor: number): Promise<void> {
+  /** 推进所有未结算的操作，并复查近期结论是否被重组推翻。返回所有重组/历史复查是否全部成功。 */
+  async track(status: SignerStatus, cursor: number): Promise<boolean> {
+    let recheckFailed = false
     for (const op of this.#journal.operations('settled', 'failed', 'suspended')) {
       if (op.status !== 'suspended' && (op.blockNumber === null || op.blockNumber < cursor - RECHECK_DEPTH)) continue
-      await this.#isolated(op, async () => {
+      const ok = await this.#isolated(op, async () => {
         if (op.status === 'suspended' || (await this.#blockHash(op.blockNumber!)) !== op.blockHash) await this.#settle(op, status, cursor)
       })
+      if (!ok) recheckFailed = true
     }
     for (const op of this.#journal.operations('open')) await this.#isolated(op, () => this.#settle(op, status, cursor))
+    if (recheckFailed) {
+      alert('recheck-failed', '重组操作核实未全部完成，暂停本轮 Agent 决策以避免 nonce 冲突')
+    }
+    return !recheckFailed
   }
 
-  async #isolated(op: JournalOperation, fn: () => Promise<void>): Promise<void> {
+  async #isolated(op: JournalOperation, fn: () => Promise<void>): Promise<boolean> {
     try {
       await fn()
+      return true
     } catch (err) {
       log.warn('操作处理失败，稍后重试', { id: op.id, error: errorMessage(err) })
+      return false
     }
   }
 
@@ -109,6 +117,7 @@ export class Dispatcher {
         // 等账本也扫到该区块再关闭，否则 Agent 会看到过期余额
         if (result.blockNumber > cursor) return
         const blockHash = await this.#blockHash(result.blockNumber)
+        if (!blockHash) throw new Error(`区块 ${result.blockNumber} 已在短分叉中回滚，稍后重试`)
         if (result.status === 'settled') this.#journal.conclude(op.id, 'settled', { ...result, blockHash })
         else {
           this.#journal.conclude(op.id, 'failed', { ...result, blockHash })
@@ -118,9 +127,20 @@ export class Dispatcher {
       }
       case 'suspended':
         return this.#journal.conclude(op.id, 'suspended')
-      case 'pending':
-        if (op.status !== 'open') this.#journal.conclude(op.id, 'open')
+      case 'pending': {
+        const indexBusy = this.#journal.operations('open').some(
+          (o) => o.id !== op.id && this.#journal.attempts(o.id)[0]?.proposal.index === last.proposal.index,
+        )
+        const relayed = last.proposal.method === 'gas.topUp' || last.proposal.method === 'erc3009.transferWithAuthorization'
+        if (op.status !== 'open') {
+          if (indexBusy && !relayed) {
+            log.warn('同地址已有活跃操作，跳过重播已挂起的旧签名', { id: op.id, method: last.proposal.method, index: last.proposal.index })
+            return
+          }
+          if (!indexBusy) this.#journal.conclude(op.id, 'open')
+        }
         return this.#push(attempts, status)
+      }
     }
   }
 
@@ -128,9 +148,9 @@ export class Dispatcher {
   async #push(attempts: JournalAttempt[], status: SignerStatus): Promise<void> {
     const { proposal, raw } = attempts.at(-1)!
     const moved = proposal.method !== 'gas.topUp' && proposal.destination !== status.destination!.address
-    const { baseFeePerGas } = await this.#sources.primary.getBlock({ blockTag: 'latest' })
-    if (moved || (baseFeePerGas ?? 0n) > BigInt(proposal.maxFeePerGas)) {
-      const next = bump(proposal, status, baseFeePerGas ?? 0n)
+    const baseFeePerGas = await this.#sources.latestBaseFee()
+    if (moved || baseFeePerGas > BigInt(proposal.maxFeePerGas)) {
+      const next = bump(proposal, status, baseFeePerGas)
       if (next) {
         if (moved) next.destination = status.destination!.address
         this.#journal.record(next)
@@ -155,14 +175,17 @@ export class Dispatcher {
     }
   }
 
-  async #blockHash(number: number) {
-    return (await this.#sources.primary.getBlock({ blockNumber: BigInt(number) })).hash
+  #blockHash(number: number) {
+    return this.#sources.blockHash(number)
   }
 }
 
 function bump(p: Proposal, status: SignerStatus, baseFee: bigint): Proposal | null {
   const min = (a: bigint, b: bigint) => (a < b ? a : b)
-  const raise = (v: string) => (BigInt(v) * 11n + 9n) / 10n
+  const raise = (v: string) => {
+    const n = BigInt(v)
+    return n === 0n ? 1n : (n * 11n + 9n) / 10n
+  }
   const tip = raise(p.maxPriorityFeePerGas)
   const floor = raise(p.maxFeePerGas)
   const [feeCap, tipCap] = [BigInt(status.maxFeePerGas), BigInt(status.maxPriorityFeePerGas)]

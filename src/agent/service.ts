@@ -1,3 +1,4 @@
+import type { Hash } from 'viem'
 import type { Config } from '../online/config.ts'
 import { assertTraceSupport, Scanner } from '../online/scanner.ts'
 import { Sources } from '../online/sources.ts'
@@ -38,12 +39,18 @@ export class AgentService {
   readonly #context: ContextBuilder
   readonly #engine: Engine
   readonly #finality: SignerStatus['finality']
+  readonly #reconcileIntervalMs: number
+  #lastReconcileAt = 0
+  #lastReconcileBlock = -1
+  #lastReconcileHash: Hash | null = null
+  #reconcileRequested = false
 
   private constructor(config: Config, agent: AgentConfig, ledger: LedgerStore, journal: Journal, signer: SignerClient, status: SignerStatus) {
     this.#sources = new Sources(config.rpcUrls)
     this.#ledger = ledger
     this.#signer = signer
     this.#finality = status.finality
+    this.#reconcileIntervalMs = config.reconcileIntervalMs
     this.#scanner = new Scanner(this.#sources, ledger, config, status)
     this.#dispatcher = new Dispatcher(this.#sources, journal, signer)
     const paid = agent.gasApiPaid && agent.gasApiUrl ? new PaidFeed(signer, agent.gasApiUrl) : null
@@ -73,6 +80,21 @@ export class AgentService {
     const final = await this.#sources.finalHeight(this.#finality)
     if (final >= 0) await this.#scanner.scan(final)
     await this.#scanner.releaseHeld()
+    const cursor = this.#ledger.cursor()
+    const cursorMoved = cursor !== undefined && (cursor.number !== this.#lastReconcileBlock || cursor.hash !== this.#lastReconcileHash)
+    const shouldReconcile = cursor !== undefined && (
+      this.#reconcileRequested ||
+      Date.now() - this.#lastReconcileAt >= this.#reconcileIntervalMs ||
+      (cursorMoved && this.#ledger.addresses().length <= 64)
+    )
+    if (shouldReconcile) {
+      if (await this.#scanner.reconcile()) {
+        this.#lastReconcileAt = Date.now()
+        this.#lastReconcileBlock = cursor.number
+        this.#lastReconcileHash = cursor.hash
+        this.#reconcileRequested = false
+      }
+    }
     const status = await this.#signer.status()
     if (!status.destination) {
       alert('no-destination', '签名机尚未设置冷地址，归集暂停')
@@ -82,7 +104,8 @@ export class AgentService {
       alert('destination-rollback', '签名机的冷地址授权 nonce 倒退，疑似数据库被回滚，归集暂停', { nonce: status.destination.nonce })
       return null
     }
-    await this.#dispatcher.track(status, this.#ledger.cursor()?.number ?? -1)
+    const tracked = await this.#dispatcher.track(status, this.#ledger.cursor()?.number ?? -1)
+    if (!tracked) return null
     return status
   }
 
@@ -96,7 +119,9 @@ export class AgentService {
       alert('agent-failed', 'Agent 决策失败，本轮没有提案', { error: errorMessage(err) })
       decision = { proposals: [], note: errorMessage(err) }
     }
-    return { observation, decision, ...(await this.#dispatcher.submit(decision.proposals)) }
+    const outcome = await this.#dispatcher.submit(decision.proposals)
+    if ((outcome.rejected.INSUFFICIENT_BALANCE ?? 0) > 0) this.#reconcileRequested = true
+    return { observation, decision, ...outcome }
   }
 
   async tick(): Promise<Round | null> {

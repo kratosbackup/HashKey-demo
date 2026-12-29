@@ -85,6 +85,13 @@ const opOracleAbi = parseAbi([
   'function getOperatorFee(uint256) view returns (uint256)',
 ])
 
+/** OP Stack getL1Fee 估算用的 65 字节非零虚拟签名，避免未签名序列化的字节长度被严重低估。 */
+const ROLLUP_DUMMY_SIGNATURE = {
+  yParity: 1,
+  r: '0x123456789abcdef0112233445566778899aabbccddeeff0123456789abcdef01',
+  s: '0x7fedcba987654321fedcba9876543210abcdef0123456789fedcba9876543210',
+} as const
+
 /** OP Stack 在 gas * price 之外收取的 L1 数据费与 operator fee，含 50% 余量；其他链为 0。 */
 export async function rollupFee(
   client: Client,
@@ -97,7 +104,7 @@ export async function rollupFee(
     client.readContract({
       ...oracle,
       functionName: 'getL1Fee',
-      args: [serializeTransaction({ type: 'eip1559', chainId: LOCAL_CHAIN_ID, ...tx })],
+      args: [serializeTransaction({ type: 'eip1559', chainId: LOCAL_CHAIN_ID, ...tx }, ROLLUP_DUMMY_SIGNATURE)],
     }),
     // Isthmus 升级之前没有该方法
     client.readContract({ ...oracle, functionName: 'getOperatorFee', args: [tx.gas] }).catch((err: unknown) => {

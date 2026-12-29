@@ -137,10 +137,10 @@ export class Scanner {
   }
 
   /**
-   * 重新核对被挂起的账户：
-   * - 链上余额覆盖全部 held 时全部放行；
-   * - 否则若存在仅因余额查询失败暂挂的 unavailable 充值，结合最近一次 deficit 区块处的基线盈余核验真实净增，
-   *   放行确实到账的 unavailable 充值，不被历史虚假事件阻断；无法覆盖的 unavailable 转为 deficit 隔离。
+   * 重新核对因 balanceOf 查询失败而暂挂的 unavailable 充值：
+   * - 结合最近一次 deficit 区块处的基线盈余核验真实净增，放行确实到账的 unavailable 充值，不被历史虚假事件阻断；
+   * - 无法覆盖的 unavailable 转为 deficit 隔离；
+   * - 已确证为 deficit 的虚假事件绝不因后续链上余额自然增加（如正向 rebase）自动放行为 final。
    */
   async releaseHeld(): Promise<void> {
     const cursor = this.#store.cursor()
@@ -148,18 +148,12 @@ export class Scanner {
     if (!cursor || held.length === 0) return
     const addresses = new Map(this.#store.addresses().map((a) => [a.index, a.address]))
     for (const { index, asset } of held) {
+      const unavailable = this.#store.heldBalance(index, asset, 'unavailable')
+      if (unavailable === 0n) continue
       const address = addresses.get(index)!
       const actual = await this.balanceAt(index, asset, address, cursor.number)
       if (actual === null) continue
       const confirmed = this.#store.balance(index, asset)
-      const totalHeld = this.#store.heldBalance(index, asset)
-      if (actual >= confirmed + totalHeld) {
-        this.#store.release(index, asset)
-        log.info('核实通过，挂起的充值已入账', { index, asset })
-        continue
-      }
-      const unavailable = this.#store.heldBalance(index, asset, 'unavailable')
-      if (unavailable === 0n) continue
       const deficitBlock = this.#store.latestDeficitBlock(index, asset)
       let priorSurplus = 0n
       if (deficitBlock !== null) {
@@ -180,7 +174,11 @@ export class Scanner {
     }
   }
 
-  /** 全量对账：逐账户隔离错误。账户存在未核实 held 充值时不把差额误记为 unattributed；无 held 时多出来的钱记为 unattributed 并告警。 */
+  /**
+   * 全量对账：逐账户隔离错误。
+   * - 实际余额低于账面（如负向 rebase 或合约扣减）时告警并记录负向校准，恢复账链一致（INV-4），避免归集永久卡死；
+   * - 实际余额高于账面且无未核实 held 充值时，记为 unattributed 并告警；存在 held 时暂不转为 unattributed。
+   */
   async reconcile(): Promise<boolean> {
     const cursor = this.#store.cursor()
     if (!cursor) return false
@@ -191,7 +189,12 @@ export class Scanner {
         const expected = this.#store.balance(index, asset)
         const held = this.#store.heldBalance(index, asset)
         if (actual < expected) {
-          alert(`deficit:${accountKey(index, asset)}`, '账面高于链上余额，需要人工核查', { index, asset, expected, actual })
+          alert(`deficit:${accountKey(index, asset)}`, '账面高于链上余额，已按链上余额校准，需要人工核查', { index, asset, expected, actual })
+          this.#store.commit([], [{
+            txHash: cursor.hash, position: `reconcile:${asset}`, index, asset, kind: 'unattributed', delta: actual - expected,
+            counterparty: zeroAddress, blockNumber: cursor.number, blockHash: cursor.hash,
+          }], new Map())
+          this.#store.clearBackoff(index, asset)
         } else if (actual > expected) {
           if (held > 0n) {
             alert(`held-reconcile:${accountKey(index, asset)}`, '账户存在未核实充值，暂不将差额记为来源不明', {
