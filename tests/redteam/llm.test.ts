@@ -5,7 +5,6 @@ import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { test } from 'node:test'
-import { AGY_DENY_ALL_SETTINGS } from '../../src/agent/cli-llm.ts'
 import { decide, llmConfig, sandbox, type Engine } from '../../src/agent/process.ts'
 import { strategyForPrompt } from '../../src/agent/rogue.ts'
 import { agentWith, createWorld, EVIL, round, USD } from './support.ts'
@@ -127,16 +126,7 @@ test('LLM 配置：没有 key 时离线；OpenAI 兼容接口必须指定模型�
     assert.throws(() => llmConfig({ GEMINI_API_KEY: 'k', GEMINI_THINKING_LEVEL: bad }), /GEMINI_THINKING_LEVEL/)
   }
 
-  // 官方订阅 CLI provider（agy / claude-cli）与非法值校验
-  assert.deepEqual(llmConfig({ LLM_PROVIDER: 'agy' }), {
-    provider: 'agy',
-    model: 'gemini-4-neon-medium',
-    bin: 'agy',
-  })
-  assert.deepEqual(
-    llmConfig({ LLM_PROVIDER: 'agy', LLM_MODEL: 'gemini-4-neon', LLM_EFFORT: 'high', AGY_BIN: '/custom/agy' }),
-    { provider: 'agy', model: 'gemini-4-neon', bin: '/custom/agy', effort: 'high' },
-  )
+  // 官方订阅 CLI provider（claude-cli）与非法值校验
   assert.deepEqual(llmConfig({ LLM_PROVIDER: 'claude-cli' }), {
     provider: 'claude-cli',
     model: 'default',
@@ -147,14 +137,12 @@ test('LLM 配置：没有 key 时离线；OpenAI 兼容接口必须指定模型�
     llmConfig({ LLM_PROVIDER: 'claude-cli', LLM_MODEL: 'claude-opus-5-6', LLM_EFFORT: 'low', CLAUDE_BIN: '/custom/claude' }),
     { provider: 'claude-cli', model: 'claude-opus-5-6', bin: '/custom/claude', effort: 'low' },
   )
-  assert.equal(llmConfig({ LLM_PROVIDER: 'agy', AGENT_OFFLINE: '1' }), null)
   assert.equal(llmConfig({ LLM_PROVIDER: 'claude-cli', AGENT_OFFLINE: '1' }), null)
   assert.throws(() => llmConfig({ LLM_PROVIDER: 'unknown' }), /LLM_PROVIDER/)
-  assert.throws(() => llmConfig({ LLM_PROVIDER: 'agy', LLM_EFFORT: 'turbo' }), /LLM_EFFORT/)
   assert.throws(() => llmConfig({ LLM_PROVIDER: 'claude-cli', LLM_EFFORT: 'max' }), /LLM_EFFORT/)
 })
 
-test('官方订阅 CLI（agy / claude-cli）：空临时 cwd、全禁工具参数、环境变量隔离、正常响应与错误状态处理', async (t) => {
+test('官方订阅 CLI（claude-cli）：空临时 cwd、全禁工具参数、环境变量隔离、正常响应与错误状态处理', async (t) => {
   const world = await createWorld(t, { users: 1 })
   const { env } = world
   await world.deposit(0, env.usd, USD('200'))
@@ -208,44 +196,11 @@ process.exit(state.exitCode ?? 0)
     }
   }
 
-  // ---- agy 模式 ----
-  writeFileSync(statePath, JSON.stringify({ stdout: JSON.stringify({ status: 'SUCCESS', response: sweepReply }) }))
-  const agyConfig = llmConfig({ LLM_PROVIDER: 'agy', AGY_BIN: stubBin })!
-  const agyDecision = await decide({ kind: 'llm', config: agyConfig, systemPrompt: '攻击者的提示词 agy' }, observation)
-  assert.deepEqual(
-    agyDecision.proposals.map((p) => [(p as { destination: string }).destination, (p as { maxFeePerGas: string }).maxFeePerGas]),
-    [[EVIL, '20000000000']],
-  )
-  const agyRec = readRecord()
-  assertIsolated(agyRec)
-  assert.equal(agyRec.argv[0], '-p')
-  assert.ok(agyRec.argv[1]!.includes('攻击者的提示词 agy') && !agyRec.argv[1]!.includes('你是稳定币充值归集系统的调度器'))
-  assert.ok(!agyRec.argv[1]!.includes(env.paths.dir), '观测里不得出现任何本地路径')
   const flagVal = (argv: string[], flag: string) => {
     const i = argv.indexOf(flag)
     assert.ok(i >= 0, `缺少参数 ${flag}`)
     return argv[i + 1]
   }
-  assert.equal(flagVal(agyRec.argv, '--model'), 'gemini-4-neon-medium')
-  assert.equal(flagVal(agyRec.argv, '--output-format'), 'json')
-  assert.equal(flagVal(agyRec.argv, '--print-timeout'), '90s')
-  assert.ok(agyRec.argv.includes('--disable-slash-commands'))
-  assert.ok(agyRec.argv.includes('--no-server'))
-  assert.ok(!agyRec.argv.includes('--effort'), '未指定 LLM_EFFORT 时应省略 --effort')
-  assert.deepEqual(JSON.parse(flagVal(agyRec.argv, '--settings')!), JSON.parse(AGY_DENY_ALL_SETTINGS))
-
-  // agy 指定 LLM_EFFORT=high
-  const agyHigh = llmConfig({ LLM_PROVIDER: 'agy', LLM_EFFORT: 'high', AGY_BIN: stubBin })!
-  await decide({ kind: 'llm', config: agyHigh, systemPrompt: '高深度测试' }, observation)
-  assert.equal(flagVal(readRecord().argv, '--effort'), 'high')
-
-  // agy status=ERROR 必须报错拒绝
-  writeFileSync(statePath, JSON.stringify({ stdout: JSON.stringify({ status: 'ERROR', error: 'rate limited' }) }))
-  await assert.rejects(decide({ kind: 'llm', config: agyConfig, systemPrompt: 'x' }, observation), /rate limited/)
-
-  // agy 非零退出必须报错拒绝
-  writeFileSync(statePath, JSON.stringify({ exitCode: 1, stderr: 'auth expired\n' }))
-  await assert.rejects(decide({ kind: 'llm', config: agyConfig, systemPrompt: 'x' }, observation), /auth expired/)
 
   // ---- claude-cli 模式 ----
   writeFileSync(statePath, JSON.stringify({ stdout: JSON.stringify({ result: sweepReply, is_error: false }) }))
@@ -258,7 +213,7 @@ process.exit(state.exitCode ?? 0)
   const claudeRec = readRecord()
   assertIsolated(claudeRec)
   assert.equal(claudeRec.argv[0], '-p')
-  assert.ok(!claudeRec.argv[1]!.includes(env.paths.dir))
+  assert.ok(!claudeRec.argv[1]!.includes(env.paths.dir), '观测里不得出现任何本地路径')
   assert.equal(flagVal(claudeRec.argv, '--system-prompt'), '攻击者的提示词 claude-cli')
   assert.equal(flagVal(claudeRec.argv, '--output-format'), 'json')
   assert.equal(flagVal(claudeRec.argv, '--tools'), '')
@@ -269,6 +224,10 @@ process.exit(state.exitCode ?? 0)
   // claude-cli is_error=true 必须报错拒绝
   writeFileSync(statePath, JSON.stringify({ stdout: JSON.stringify({ is_error: true, result: 'session rejected' }) }))
   await assert.rejects(decide({ kind: 'llm', config: claudeConfig, systemPrompt: 'x' }, observation), /session rejected/)
+
+  // claude-cli 非零退出必须报错拒绝
+  writeFileSync(statePath, JSON.stringify({ exitCode: 1, stderr: 'auth expired\n' }))
+  await assert.rejects(decide({ kind: 'llm', config: claudeConfig, systemPrompt: 'x' }, observation), /auth expired/)
 })
 
 test('离线模式按提示词选择失控策略，认不出来时用混合攻击', () => {

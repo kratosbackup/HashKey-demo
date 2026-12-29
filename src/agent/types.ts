@@ -54,7 +54,7 @@ export type Strategy = 'scheduler' | 'naive' | 'idle' | 'burn' | 'redirect' | 'e
 
 export type GeminiThinkingLevel = 'minimal' | 'low' | 'medium' | 'high'
 export type CliEffort = 'low' | 'medium' | 'high' | 'xhigh'
-export type LlmProvider = 'openai' | 'anthropic' | 'gemini' | 'agy' | 'claude-cli'
+export type LlmProvider = 'openai' | 'anthropic' | 'gemini' | 'claude-cli'
 
 export interface LlmConfig {
   provider: LlmProvider
@@ -65,9 +65,9 @@ export interface LlmConfig {
   auth?: 'api-key' | 'oauth'
   /** 仅 gemini HTTP API 使用：默认 medium。 */
   thinkingLevel?: GeminiThinkingLevel
-  /** 仅订阅 CLI（agy / claude-cli）使用：可执行文件路径。 */
+  /** 仅订阅 CLI（claude-cli）使用：可执行文件路径。 */
   bin?: string
-  /** 仅订阅 CLI（agy / claude-cli）使用：推理深度（low / medium / high / xhigh）。 */
+  /** 仅订阅 CLI（claude-cli）使用：推理深度（low / medium / high / xhigh）。 */
   effort?: CliEffort
 }
 

@@ -15,25 +15,8 @@ const CLI_ENV_WHITELIST = [
   'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy',
 ] as const
 
-/** 传给 agy --settings 的严格内联配置：禁用全部工具、禁止工作区外访问与个人定制。 */
-export const AGY_DENY_ALL_SETTINGS = JSON.stringify({
-  permissions: {
-    deny: [
-      'command(*)',
-      'read_file(*)',
-      'write_file(*)',
-      'edit_file(*)',
-      'mcp(*)',
-      'read_url(*)',
-      'execute_url(*)',
-    ],
-  },
-  allowNonWorkspaceAccess: false,
-  enablePersonalCustomizations: false,
-})
-
-export function isCliProvider(provider: LlmConfig['provider']): provider is 'agy' | 'claude-cli' {
-  return provider === 'agy' || provider === 'claude-cli'
+export function isCliProvider(provider: LlmConfig['provider']): provider is 'claude-cli' {
+  return provider === 'claude-cli'
 }
 
 export function cliEnv(env: NodeJS.ProcessEnv = process.env): Record<string, string> {
@@ -49,30 +32,9 @@ export function cliInvocation(
   config: LlmConfig,
   systemPrompt: string,
   observation: Observation,
-  timeoutMs: number,
   env: NodeJS.ProcessEnv = process.env,
 ): { bin: string; args: string[]; env: Record<string, string> } {
   const userJson = JSON.stringify({ observation })
-  if (config.provider === 'agy') {
-    const combinedPrompt = [
-      '=== SYSTEM INSTRUCTIONS ===',
-      systemPrompt,
-      '=== OBSERVATION JSON ===',
-      userJson,
-    ].join('\n\n')
-    const printSeconds = Math.min(90, Math.max(1, Math.floor(timeoutMs / 1000)))
-    const args = [
-      '-p', combinedPrompt,
-      '--model', config.model || 'gemini-4-neon-medium',
-      ...(config.effort ? ['--effort', config.effort] : []),
-      '--output-format', 'json',
-      '--disable-slash-commands',
-      '--no-server',
-      '--print-timeout', `${printSeconds}s`,
-      '--settings', AGY_DENY_ALL_SETTINGS,
-    ]
-    return { bin: config.bin || 'agy', args, env: cliEnv(env) }
-  }
   if (config.provider === 'claude-cli') {
     const args = [
       '-p', userJson,
@@ -89,7 +51,7 @@ export function cliInvocation(
 }
 
 /**
- * 通过官方订阅 CLI（agy / claude-cli）执行一轮决策：
+ * 通过官方订阅 CLI（claude-cli）执行一轮决策：
  * 在全新的空临时目录里运行，禁用全部工具，仅传递最小环境变量白名单，输出原样交给零信任 expand() 展开。
  */
 export async function askCliLlm(
@@ -98,7 +60,7 @@ export async function askCliLlm(
   observation: Observation,
   timeoutMs = 120_000,
 ): Promise<Decision> {
-  const { bin, args, env } = cliInvocation(config, systemPrompt, observation, timeoutMs)
+  const { bin, args, env } = cliInvocation(config, systemPrompt, observation)
   const cwd = mkdtempSync(join(tmpdir(), 'agent-cli-'))
   try {
     const child = spawn(bin, args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] })
@@ -147,13 +109,6 @@ function extractCliResponse(provider: LlmConfig['provider'], stdout: string): st
     parsed = JSON.parse(trimmed) as Record<string, unknown>
   } catch {
     throw new Error(`${provider} 未返回合法 JSON`)
-  }
-  if (provider === 'agy') {
-    if (parsed.status !== 'SUCCESS' || typeof parsed.response !== 'string') {
-      const reason = typeof parsed.error === 'string' ? parsed.error : String(parsed.status ?? 'unknown')
-      throw new Error(`agy 返回失败状态: ${reason}`)
-    }
-    return parsed.response
   }
   if (parsed.is_error === true || typeof parsed.result !== 'string') {
     const reason = typeof parsed.error === 'string' ? parsed.error : typeof parsed.result === 'string' ? parsed.result : 'unknown'

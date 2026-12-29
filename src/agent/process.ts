@@ -9,13 +9,13 @@ const MAX_OUTPUT_BYTES = 256 * 1024
 const MAX_PROPOSALS = 200
 const GEMINI_THINKING_LEVELS: readonly GeminiThinkingLevel[] = ['minimal', 'low', 'medium', 'high']
 const CLI_EFFORTS: readonly CliEffort[] = ['low', 'medium', 'high', 'xhigh']
-const LLM_PROVIDERS: readonly LlmProvider[] = ['openai', 'anthropic', 'gemini', 'agy', 'claude-cli']
+const LLM_PROVIDERS: readonly LlmProvider[] = ['openai', 'anthropic', 'gemini', 'claude-cli']
 
 export type Engine = WorkerInput['engine']
 
 export const offline = (strategy: Strategy): Engine => ({ kind: 'offline', strategy })
 
-function parseEffort(raw: string | undefined, fallback?: CliEffort): CliEffort | undefined {
+function parseEffort(raw: string | undefined, fallback: CliEffort = 'medium'): CliEffort {
   const normalized = raw?.trim().toLowerCase()
   if (!normalized) return fallback
   if (!CLI_EFFORTS.includes(normalized as CliEffort)) {
@@ -42,7 +42,7 @@ function geminiHttpConfig(env: NodeJS.ProcessEnv, trim: (url: string) => string)
 /**
  * 解析 LLM 配置：
  * - AGENT_OFFLINE=1 强制离线；
- * - 显式设置 LLM_PROVIDER（agy / claude-cli / openai / anthropic / gemini）时按指定 provider；
+ * - 显式设置 LLM_PROVIDER（claude-cli / openai / anthropic / gemini）时按指定 provider；
  * - 未设置 LLM_PROVIDER 时保持原有自动探测（OPENAI_API_KEY → ANTHROPIC_API_KEY → GEMINI_API_KEY / GEMINI_OAUTH_TOKEN → 离线）。
  */
 export function llmConfig(env: NodeJS.ProcessEnv = process.env): LlmConfig | null {
@@ -55,17 +55,8 @@ export function llmConfig(env: NodeJS.ProcessEnv = process.env): LlmConfig | nul
       throw new Error(`LLM_PROVIDER 必须是 ${LLM_PROVIDERS.join(' / ')} 之一`)
     }
     switch (rawProvider as LlmProvider) {
-      case 'agy': {
-        const effort = parseEffort(env.LLM_EFFORT)
-        return {
-          provider: 'agy',
-          model: env.LLM_MODEL?.trim() || 'gemini-4-neon-medium',
-          bin: env.AGY_BIN?.trim() || 'agy',
-          ...(effort ? { effort } : {}),
-        }
-      }
       case 'claude-cli': {
-        const effort = parseEffort(env.LLM_EFFORT, 'medium')!
+        const effort = parseEffort(env.LLM_EFFORT, 'medium')
         return {
           provider: 'claude-cli',
           model: env.LLM_MODEL?.trim() || 'default',
