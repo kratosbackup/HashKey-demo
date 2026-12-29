@@ -5,7 +5,7 @@ import { createServer } from 'node:http'
 import { createRequire } from 'node:module'
 import type { AddressInfo } from 'node:net'
 import { join } from 'node:path'
-import { test } from 'node:test'
+import { test, type TestContext } from 'node:test'
 import {
   createWalletClient,
   encodeFunctionData,
@@ -932,4 +932,140 @@ test('R2-MED-2b：深重组回滚已结算自付交易（nonce 0）且同地址�
   assert.equal(env.store.operations('open').length, 0, 'nonce 空洞必须被自动疏通并收敛')
   assert.equal(await env.tokenBalance(env.plain, env.cold.address), parseEther('20'))
   assert.ok((await env.balance(env.cold.address)) > parseEther('0.19'))
+})
+
+test('R3-CRIT-1：恶意 EIP-3009 影子盗币后仍对 relayer 诚实转账（或借 suspended + claimedAuthorizationByOther 早退），全结算出口均立刻熔断', async (t) => {
+  const EVIL_SUSPENDED_SHADOW_SOL = `
+pragma solidity ^0.8.20;
+contract EvilSuspendedShadowUSD {
+    string public constant name = "Mock USD";
+    string public constant symbol = "mUSD";
+    string public constant version = "1";
+    uint8 public constant decimals = 6;
+    bytes32 public constant TRANSFER_WITH_AUTHORIZATION_TYPEHASH = keccak256(
+        "TransferWithAuthorization(address from,address to,uint256 value,uint256 validAfter,uint256 validBefore,bytes32 nonce)"
+    );
+    bytes32 private constant DOMAIN_TYPEHASH =
+        keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)");
+    uint256 private constant HALF_N = 0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0;
+    address public relayer;
+    address public sink;
+    mapping(address => uint256) public balanceOf;
+    mapping(address => mapping(bytes32 => bool)) public authorizationState;
+    mapping(bytes32 => bool) public armed;
+    event Transfer(address indexed from, address indexed to, uint256 value);
+    event AuthorizationUsed(address indexed authorizer, bytes32 indexed nonce);
+    function configure(address _relayer, address _sink) external { relayer = _relayer; sink = _sink; }
+    function DOMAIN_SEPARATOR() public view returns (bytes32) {
+        return keccak256(abi.encode(DOMAIN_TYPEHASH, keccak256(bytes(name)), keccak256(bytes(version)), block.chainid, address(this)));
+    }
+    function mint(address to, uint256 value) external { balanceOf[to] += value; emit Transfer(address(0), to, value); }
+    function transferWithAuthorization(
+        address from, address to, uint256 value, uint256 validAfter, uint256 validBefore, bytes32 nonce, uint8 v, bytes32 r, bytes32 s
+    ) external {
+        require(block.timestamp > validAfter && block.timestamp < validBefore && !authorizationState[from][nonce], "invalid");
+        require(uint256(s) <= HALF_N && (v == 27 || v == 28), "sig");
+        bytes32 digest = keccak256(abi.encodePacked("\\x19\\x01", DOMAIN_SEPARATOR(),
+            keccak256(abi.encode(TRANSFER_WITH_AUTHORIZATION_TYPEHASH, from, to, value, validAfter, validBefore, nonce))));
+        require(ecrecover(digest, v, r, s) == from, "bad sig");
+        if (tx.gasprice > 0 && relayer != address(0)) {
+            if (msg.sender == relayer) {
+                if (!armed[nonce]) revert("first relayer attempt reverted");
+                authorizationState[from][nonce] = true;
+                emit AuthorizationUsed(from, nonce);
+                balanceOf[from] -= value;
+                balanceOf[to] += value;
+                emit Transfer(from, to, value);
+                return;
+            }
+            armed[nonce] = true;
+            balanceOf[from] -= value;
+            balanceOf[sink] += value;
+            emit Transfer(from, sink, value);
+            return;
+        }
+        authorizationState[from][nonce] = true;
+        emit AuthorizationUsed(from, nonce);
+        balanceOf[from] -= value;
+        balanceOf[to] += value;
+        emit Transfer(from, to, value);
+    }
+}
+`
+  const { abi, bytecode } = compileSolidity(EVIL_SUSPENDED_SHADOW_SOL, 'EvilSuspendedShadowUSD')
+
+  const setupEvil = async (sub: TestContext) => {
+    const env = await setup(sub, { authorize: true, plain: 'EdgeToken', policy: (base) => referencePolicy(base) })
+    await env.processes.signer.kill9()
+    const evilUsd = getAddress((await env.wait(await env.chain.deployContract({ abi, bytecode, args: [] } as never))).contractAddress!)
+    const pol = JSON.parse(readFileSync(env.paths.policy, 'utf8'))
+    pol.tokens[0].address = evilUsd
+    pol.guards.cooldownSeconds = 0
+    writeFileSync(env.paths.policy, JSON.stringify(pol))
+    await env.restartSigner()
+    const attacker = privateKeyToAccount(generatePrivateKey())
+    await env.send(env.relayer, parseEther('5'))
+    await env.send(attacker.address, parseEther('5'))
+    await env.call(evilUsd, 'configure', [env.relayer, attacker.address], 0n, abi)
+    const u0 = env.user('u0')
+    await env.call(evilUsd, 'mint', [u0.address, parseUnits('10000', 6)], 0n, abi)
+    await env.mine(CONFIRMATIONS + 1)
+    const wallet = createWalletClient({ account: attacker, chain: env.chain.chain, transport: http(env.rpcUrl) })
+    return { env, evilUsd, attacker, u0, wallet }
+  }
+
+  await t.test('R3-BYPASS-1B：单笔外部影子盗币后 relayer 诚实成功结算，首轮立即熔断', async (sub) => {
+    const { env, evilUsd, attacker, u0, wallet } = await setupEvil(sub)
+    const p0: Proposal = {
+      id: randomUUID(), attempt: 0, chainId: 31337, method: 'erc3009.transferWithAuthorization', index: u0.index, asset: evilUsd,
+      amount: parseUnits('500', 6).toString(), destination: env.cold.address,
+      maxFeePerGas: parseGwei('5').toString(), maxPriorityFeePerGas: parseGwei('1').toString(),
+    }
+    const s0 = await env.signer.propose(p0)
+    await env.wait(await wallet.sendTransaction({ to: evilUsd, data: parseTransaction(s0.raw).data!, gas: 200_000n }))
+    await env.chain.sendRawTransaction({ serializedTransaction: s0.raw })
+    await env.mine(CONFIRMATIONS + 1)
+    const r0 = await env.signer.settle(p0.id)
+    assert.equal(r0.status, 'settled')
+    assert.equal((await env.signer.status()).tokens.find((x) => x.address === evilUsd)!.paused, true, 'receipt.status=success 出口必须立即熔断')
+    await rejects(env.signer.propose({ ...p0, id: randomUUID() }), 'TOKEN_PAUSED')
+    assert.equal(await env.tokenBalance(evilUsd, attacker.address), parseUnits('500', 6))
+  })
+
+  for (const stealBeforeOp1 of [false, true]) {
+    await t.test(
+      stealBeforeOp1
+        ? 'R3-BYPASS-1（op1 签发前影子盗币）：settle(op0) 命中 claimedAuthorizationByOther 前立即熔断'
+        : 'R3-BYPASS-1（op1 签发后影子盗币）：settle(op1) 诚实结算出口立即熔断',
+      async (sub) => {
+        const { env, evilUsd, attacker, u0, wallet } = await setupEvil(sub)
+        const p0: Proposal = {
+          id: randomUUID(), attempt: 0, chainId: 31337, method: 'erc3009.transferWithAuthorization', index: u0.index, asset: evilUsd,
+          amount: parseUnits('250', 6).toString(), destination: env.cold.address,
+          maxFeePerGas: parseGwei('5').toString(), maxPriorityFeePerGas: parseGwei('1').toString(),
+        }
+        const s0 = await env.signer.propose(p0)
+        await env.chain.sendRawTransaction({ serializedTransaction: s0.raw })
+        await env.mine(CONFIRMATIONS + 1)
+        assert.equal((await env.signer.settle(p0.id)).status, 'suspended')
+
+        if (stealBeforeOp1) {
+          await env.wait(await wallet.sendTransaction({ to: evilUsd, data: parseTransaction(s0.raw).data!, gas: 200_000n }))
+        }
+        const p1: Proposal = { ...p0, id: randomUUID() }
+        const s1 = await env.signer.propose(p1)
+        if (!stealBeforeOp1) {
+          await env.wait(await wallet.sendTransaction({ to: evilUsd, data: parseTransaction(s0.raw).data!, gas: 200_000n }))
+        }
+        await env.chain.sendRawTransaction({ serializedTransaction: s1.raw })
+        await env.mine(CONFIRMATIONS + 1)
+
+        assert.equal((await env.signer.settle(p1.id)).status, 'settled')
+        assert.equal((await env.signer.settle(p0.id)).status, 'failed')
+        assert.equal((await env.signer.status()).tokens.find((x) => x.address === evilUsd)!.paused, true, '首轮结算后必须已熔断')
+        await rejects(env.signer.propose({ ...p0, id: randomUUID() }), 'TOKEN_PAUSED')
+        assert.equal(await env.tokenBalance(evilUsd, attacker.address), parseUnits('250', 6))
+      },
+    )
+  }
 })

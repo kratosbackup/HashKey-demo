@@ -538,14 +538,23 @@ export class SignerEngine {
       const receipt = await this.#receipt(sig.hash)
       if (!receipt) continue
       if (Number(receipt.blockNumber) > final) return { status: 'pending' }
-      if (receipt.status === 'success') return (await this.#arrival(op, [sig], receipt)) ?? failed('收款地址没有收到对应金额')
+      if (receipt.status === 'success') {
+        const settled = await this.#arrival(op, [sig], receipt)
+        if (!settled) return failed('收款地址没有收到对应金额')
+        if (settled.status === 'settled') {
+          await this.#checkSilentDrain(op, final, {
+            txHash: receipt.transactionHash,
+            blockNumber: Number(receipt.blockNumber),
+            amount: BigInt(settled.received),
+          })
+        }
+        return settled
+      }
       // relayer 的交易失败，可能是别人抢先提交了同一份授权：钱仍然只会到冷地址
       const authorized = await this.#authorizationResult(op, signatures, final)
       if (authorized) return authorized
       // 不轻信代币自报的 authorizationState == false：若充值地址出现未解释余额减少（静默盗币），立即按 shortfall 熔断
-      if (await this.#detectSilentDrain(op, final)) {
-        this.#fault(op.asset as Address, 'shortfall', op.index, op.id, await this.#clock.now())
-        alert(`silent-drain:${op.id}`, 'EIP-3009 授权未正常结算但充值地址余额异常减少，已立即熔断代币', { id: op.id, asset: op.asset, index: op.index })
+      if (await this.#checkSilentDrain(op, final)) {
         return failed('充值地址余额异常减少，疑似恶意代币静默盗币')
       }
       await this.#reverted(op, sig, receipt)
@@ -559,9 +568,7 @@ export class SignerEngine {
     if (mined > op.nonce) {
       const authorized = await this.#authorizationResult(op, signatures, final)
       if (authorized) return authorized
-      if (await this.#detectSilentDrain(op, final)) {
-        this.#fault(op.asset as Address, 'shortfall', op.index, op.id, await this.#clock.now())
-        alert(`silent-drain:${op.id}`, 'EIP-3009 授权未正常结算但充值地址余额异常减少，已立即熔断代币', { id: op.id, asset: op.asset, index: op.index })
+      if (await this.#checkSilentDrain(op, final)) {
         return failed('充值地址余额异常减少，疑似恶意代币静默盗币')
       }
       if (await this.#authorizationStillValid(op, signatures, final)) return { status: 'suspended' }
@@ -570,9 +577,8 @@ export class SignerEngine {
     // 即使 relayer 交易尚未上链，若外部已借授权静默盗走资金且未置 authorizationState，也立刻熔断（仍保持 pending 锁住 relayer nonce 与敞口）
     if (op.method === 'erc3009.transferWithAuthorization' && op.authNonce && op.asset !== 'native') {
       const from = this.#keys.depositAddress(op.index)
-      if (!(await this.#authorizationUsed(op.asset, from, op.authNonce)) && (await this.#detectSilentDrain(op, final))) {
-        this.#fault(op.asset, 'shortfall', op.index, op.id, await this.#clock.now())
-        alert(`silent-drain:${op.id}`, 'EIP-3009 授权未上链但充值地址余额异常减少，已立即熔断代币', { id: op.id, asset: op.asset, index: op.index })
+      if (!(await this.#authorizationUsed(op.asset, from, op.authNonce))) {
+        await this.#checkSilentDrain(op, final)
       }
     }
     return { status: (await this.#executable(op, signatures)) ? 'pending' : 'suspended' }
@@ -611,20 +617,43 @@ export class SignerEngine {
     return true
   }
 
+  /** 在所有 EIP-3009 结算出口执行发送方余额守恒核查；若检测到未解释余额减少则立即按 shortfall 永久熔断。 */
+  async #checkSilentDrain(
+    op: Operation,
+    final: number,
+    selfSettled?: { txHash: Hash; blockNumber: number; amount: bigint },
+  ): Promise<boolean> {
+    if (!(await this.#detectSilentDrain(op, final, selfSettled))) return false
+    this.#fault(op.asset as Address, 'shortfall', op.index, op.id, await this.#clock.now())
+    alert(`silent-drain:${op.id}`, 'EIP-3009 结算核验发现充值地址存在未解释余额减少，已立即熔断代币', {
+      id: op.id, asset: op.asset, index: op.index,
+    })
+    return true
+  }
+
   /**
    * 核查 EIP-3009 操作在 [startBlock, final] 期间充值地址是否存在未经本系统合法归集（且真实到达授权冷地址）解释的余额减少。
-   * 防止恶意代币在外部执行授权盗币时故意不写 authorizationState、不发 AuthorizationUsed，待过期后骗取敞口释放。
+   * 防止恶意代币在外部执行授权盗币时故意不写 authorizationState、不发 AuthorizationUsed，或在影子盗币后仍对 relayer 诚实转账以骗取正常结算与敞口释放。
    * 仅当当前主链已最终确认至 op.startBlock 之后才核查，且按当前主链逐笔核验同账户其他操作（含尚未重新 settle 的重组操作）的真实到账，避免正常重组误熔断。
    */
-  async #detectSilentDrain(op: Operation, final: number): Promise<boolean> {
+  async #detectSilentDrain(
+    op: Operation,
+    final: number,
+    selfSettled?: { txHash: Hash; blockNumber: number; amount: bigint },
+  ): Promise<boolean> {
     if (op.method !== 'erc3009.transferWithAuthorization' || op.asset === 'native') return false
     if (op.startBlock > final) return false
     const token = op.asset
     const from = this.#keys.depositAddress(op.index)
-    const balStart = await this.#client.readContract({
+    let balStart = await this.#client.readContract({
       address: token, abi: erc20Abi, functionName: 'balanceOf', args: [from], blockNumber: BigInt(op.startBlock),
     }).catch(() => null)
-    if (balStart === null) return false
+    if (balStart === null) {
+      // 非 archive 节点裁剪历史状态时回退至签发时落盘的 sourceBalance；若合约在该高度尚未部署则跳过
+      const code = await this.#client.getCode({ address: token, blockNumber: BigInt(op.startBlock) }).catch(() => undefined)
+      if (code === undefined || code === '0x') return false
+      balStart = op.sourceBalance
+    }
     const balFinal = await this.#client.readContract({
       address: token, abi: erc20Abi, functionName: 'balanceOf', args: [from], blockNumber: BigInt(final),
     })
@@ -647,6 +676,11 @@ export class SignerEngine {
       }
       const countedAuth = new Set<string>()
       const countedTx = new Set<string>()
+      if (selfSettled && selfSettled.blockNumber > op.startBlock && selfSettled.blockNumber <= final) {
+        explainedOutflow += selfSettled.amount
+        countedTx.add(selfSettled.txHash.toLowerCase())
+        if (op.authNonce) countedAuth.add(op.authNonce.toLowerCase())
+      }
       for (const other of this.#store.operationsForAccount(op.index, token, op.id)) {
         const otherAuth = other.authNonce?.toLowerCase() ?? null
         if (otherAuth && countedAuth.has(otherAuth)) continue
@@ -711,11 +745,20 @@ export class SignerEngine {
     // 重组后新旧操作可能共用一个授权 nonce，同一份授权只能归属其中一个；
     // 但外部 Multicall 将不同授权打包进同一笔交易时，各操作按 (asset, authNonce) 独立归属，互不排斥。
     if (this.#store.claimedAuthorizationByOther(op.id, op.asset, op.authNonce, event.transactionHash)) {
+      await this.#checkSilentDrain(op, final)
       return { status: 'failed', reason: '授权已由其他操作结算', blockNumber: final }
     }
-    return (await this.#arrival(op, signatures, (await this.#receipt(event.transactionHash))!)) ?? {
-      status: 'failed', reason: '收款地址没有收到对应金额', blockNumber: final,
+    const receipt = (await this.#receipt(event.transactionHash))!
+    const settled = await this.#arrival(op, signatures, receipt)
+    if (!settled) return { status: 'failed', reason: '收款地址没有收到对应金额', blockNumber: final }
+    if (settled.status === 'settled') {
+      await this.#checkSilentDrain(op, final, {
+        txHash: receipt.transactionHash,
+        blockNumber: Number(receipt.blockNumber),
+        amount: BigInt(settled.received),
+      })
     }
+    return settled
   }
 
   async #arrival(op: Operation, candidates: Signature[], receipt: TransactionReceipt): Promise<Settlement | null> {
