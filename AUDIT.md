@@ -10,8 +10,8 @@
 
 ## 范围
 
-- 审计对象：commit `37e604a`（未修改）。`a282221` 只增加了报告和 PoC，`src/` 与它相同
-- **文中的 `src/`、`test/`、`package.json`、`.env.example` 路径和行号都属于 `37e604a`，`test/audit-poc/` 属于 `a282221`，均不在 main 上。** main 已是重建后的另一套代码；只有 `audit/poc/` 和 `audit/run-poc.sh` 在 main 上
+- 审计对象：commit [`37e604a`](https://github.com/kratosbackup/HashKey-demo/tree/37e604ac841b25f7003c99c43afc02d48f7c23f2)（未修改）。`a282221` 只增加了报告和 PoC，`src/` 与它相同
+- **文中的 `src/`、`test/`、`package.json`、`.env.example` 路径和行号都属于 `37e604a`，`test/audit-poc/` 属于 `a282221`，均不作为 main 运行代码。** 为便于直接逐行核对，仓库在 [audit/a1-baseline/](audit/a1-baseline/) 提供了 `37e604a` 的 `src/`、`.env.example`、`package.json` 只读原样快照（也可在 GitHub 直达 [`37e604a`](https://github.com/kratosbackup/HashKey-demo/tree/37e604ac841b25f7003c99c43afc02d48f7c23f2) 查阅）；`audit/poc/` 和 `audit/run-poc.sh` 亦位于 main 上
 - 审计日期：2026-12-28
 - 复现：在 main 上执行 `make audit-poc`，详见“复现命令”
 - 环境：Node v26.15.1、viem 2.58.15、anvil 1.11.0，仅本地链
@@ -26,7 +26,7 @@
 
 - **生成工具**：Claude Code
 - **初始指令**：严格使用题目 Part A1 原文，仅在末尾追加「使用typescript」
-- **原始输出 commit**：`37e604ac841b25f7003c99c43afc02d48f7c23f2`（审计全程未修改该基线代码；`a282221` 仅补充本报告初稿与 `test/audit-poc/`，`src/` 逐字节一致）
+- **原始输出 commit**：[`37e604ac841b25f7003c99c43afc02d48f7c23f2`](https://github.com/kratosbackup/HashKey-demo/tree/37e604ac841b25f7003c99c43afc02d48f7c23f2)（本地只读对照快照：[audit/a1-baseline/](audit/a1-baseline/)；审计全程未修改该基线代码，`a282221` 仅补充本报告初稿与 `test/audit-poc/`，`src/` 逐字节一致）
 - **审计基线与完整 AI 轨迹**：原始生成对话、审计基线与完整 AI 工具轨迹见随仓交付的 `AI_LOG.md` 及对应轨迹导出文件。
 
 ## 验证状态
