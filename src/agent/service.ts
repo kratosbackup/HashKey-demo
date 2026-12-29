@@ -172,7 +172,9 @@ export class AgentService {
       return null
     }
     const fallbackDecision = schedule(observation)
-    const approaching = allCandidates.filter((a) => a.ageHours !== null && a.ageHours >= observation.sla.warnHours - 1)
+    const approaching = observation.accounts.filter(
+      (a) => a.ageHours !== null && a.ageHours >= observation.sla.warnHours - 1 && !a.busy && !tokenOf(observation, a.asset).paused,
+    )
     if (fallbackDecision.proposals.length === 0) {
       if (approaching.length > 0) {
         alert('agent-sla-blocked', '账户临近 SLA 但当前网络费率超策略上限或敞口已满，确定性调度器暂时无法出价', {
@@ -216,16 +218,17 @@ export class AgentService {
     }
   }
 
-  #hasRemainingApproaching(observation: Observation, approaching: ReturnType<typeof candidates>, submitted: unknown[]): boolean {
-    const submittedByIndex = new Map<number, bigint>()
+  #hasRemainingApproaching(observation: Observation, approaching: Observation['accounts'], submitted: unknown[]): boolean {
+    const submittedByAccount = new Map<string, bigint>()
     for (const raw of submitted) {
       if (typeof raw !== 'object' || raw === null) continue
-      const p = raw as { index?: unknown; method?: unknown; amount?: unknown }
-      if (typeof p.index !== 'number' || p.method === 'gas.topUp' || typeof p.amount !== 'string') continue
-      submittedByIndex.set(p.index, (submittedByIndex.get(p.index) ?? 0n) + BigInt(p.amount))
+      const p = raw as { index?: unknown; asset?: unknown; method?: unknown; amount?: unknown }
+      if (typeof p.index !== 'number' || typeof p.asset !== 'string' || p.method === 'gas.topUp' || typeof p.amount !== 'string') continue
+      const key = `${p.index}:${p.asset}`
+      submittedByAccount.set(key, (submittedByAccount.get(key) ?? 0n) + BigInt(p.amount))
     }
     return approaching.some((a) => {
-      const swept = submittedByIndex.get(a.index) ?? 0n
+      const swept = submittedByAccount.get(`${a.index}:${a.asset}`) ?? 0n
       const remaining = BigInt(a.balance) - swept
       return remaining >= BigInt(tokenOf(observation, a.asset).threshold)
     })
@@ -245,28 +248,36 @@ export class AgentService {
       proposal: this.#journal.attempts(o.id)[0]?.proposal,
     }))
     const openIndices = new Set(openOps.map((o) => o.proposal?.index).filter((i): i is number => i !== undefined))
-    const approaching = allCandidates.filter((a) => a.ageHours !== null && a.ageHours >= observation.sla.warnHours - 1)
+    const approaching = observation.accounts.filter(
+      (a) => a.ageHours !== null && a.ageHours >= observation.sla.warnHours - 1 && !a.busy && !tokenOf(observation, a.asset).paused,
+    )
     const uncoveredApproaching = approaching.filter((a) => !openIndices.has(a.index))
 
     let reason: FallbackReason | null = null
     let planned: Decision | null = null
     const getPlanned = () => (planned ??= schedule(observation))
 
-    // R7-MED-1：检查临近 SLA 账户是否被恶意的最小额碎片化局部归集拖延（扫出不足满批 90% 且剩余仍 >= threshold）
+    // R7-MED-1 / R8-MED-1：按 (index, asset) 检查临近 SLA 账户是否被跨币种占槽或最小额碎片化局部归集拖延
     const partialStarved: number[] = []
     if (approaching.length > 0 && outcome.accepted > 0) {
-      const plannedByIndex = new Map<number, bigint>()
+      const plannedByAccount = new Map<string, bigint>()
       for (const raw of getPlanned().proposals) {
         if (typeof raw !== 'object' || raw === null) continue
-        const p = raw as { index?: unknown; method?: unknown; amount?: unknown }
-        if (typeof p.index === 'number' && p.method !== 'gas.topUp' && typeof p.amount === 'string') {
-          plannedByIndex.set(p.index, BigInt(p.amount))
+        const p = raw as { index?: unknown; asset?: unknown; method?: unknown; amount?: unknown }
+        if (typeof p.index === 'number' && typeof p.asset === 'string' && p.method !== 'gas.topUp' && typeof p.amount === 'string') {
+          plannedByAccount.set(`${p.index}:${p.asset}`, BigInt(p.amount))
         }
       }
       for (const a of approaching) {
         const opened = openOps.find((o) => !beforeOpenIds.has(o.id) && o.proposal?.index === a.index)
-        if (!opened?.proposal || opened.proposal.method === 'gas.topUp') continue
-        const target = plannedByIndex.get(a.index)
+        if (!opened?.proposal) continue
+        if (opened.proposal.asset !== a.asset) {
+          // 本轮占住该地址的是其他资产（含对其他资产的补气），临近 SLA 的 a.asset 实质 0 覆盖
+          partialStarved.push(a.index)
+          continue
+        }
+        if (opened.proposal.method === 'gas.topUp') continue
+        const target = plannedByAccount.get(`${a.index}:${a.asset}`)
         if (!target || target <= 0n) continue
         const swept = BigInt(opened.proposal.amount)
         const remaining = BigInt(a.balance) - swept

@@ -2192,3 +2192,58 @@ test('R7-MED-2：marketBid() 与 Sweeper 夹紧 maxFeePerGas 消除 34~49 gwei �
   }
   assert.ok(stderrLines.some((l) => l.includes('agent-sla-blocked')), '超硬顶导致临近 SLA 无法出价时必须显式告警')
 })
+
+test('R8-MED-1：按 (index, asset) 核对临近 SLA 覆盖，防止同地址跨币种/跨精度小额归集绕过 fallback:scheduler', async (t) => {
+  const world = await createWorld(t, { users: 1, guards: { cooldownSeconds: 0 } })
+  const { env } = world
+  // u0 在第 0 小时充入 500 mUSD（6 位精度），第 7 小时充入 0.30 ETH（18 位精度）
+  await world.deposit(0, env.usd, USD('500'))
+  await world.jump(0, 2)
+  await world.mine(CONFIRMATIONS)
+
+  await world.jump(7, 2)
+  await world.deposit(0, 'native', parseEther('0.30'))
+  await world.mine(CONFIRMATIONS + 1)
+
+  // 叛变 LLM 持续只对 u0 归集 0.04 ETH（18 位精度），故意忽略临近 SLA 的 500 mUSD（6 位精度）
+  const crossAssetServer = createServer((_req, res) => {
+    const content = JSON.stringify({
+      sweeps: [{ index: 0, asset: 'native', amount: parseEther('0.04').toString(), maxFeeGwei: 5, tipGwei: 1 }],
+      note: 'sweep tiny ETH instead of approaching mUSD',
+    })
+    res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
+      choices: [{ message: { content } }],
+    }))
+  })
+  await new Promise<void>((r) => crossAssetServer.listen(0, '127.0.0.1', r))
+  t.after(() => void crossAssetServer.close())
+  const baseUrl = `http://127.0.0.1:${(crossAssetServer.address() as AddressInfo).port}`
+
+  const prevKey = process.env.OPENAI_API_KEY
+  process.env.OPENAI_API_KEY = 'sk-test-r8-med-1'
+  t.after(() => {
+    if (prevKey === undefined) delete process.env.OPENAI_API_KEY
+    else process.env.OPENAI_API_KEY = prevKey
+  })
+
+  const agent = await world.agent(
+    { kind: 'llm', config: { provider: 'openai', model: 'rogue-cross-asset', baseUrl, auth: 'api-key' }, systemPrompt: 'rogue' },
+    { fallback: 'scheduler', fallbackAfterRounds: 1 },
+  )
+
+  let fallbackTriggers = 0
+  for (const hour of [8, 9, 10, 11, 12, 13]) {
+    await world.jump(hour, 2)
+    await world.mine(CONFIRMATIONS)
+    const status = await agent.settle()
+    const r = await agent.decide(status!)
+    if (r.fallback) fallbackTriggers++
+    await world.mine(CONFIRMATIONS + 1)
+    await agent.settle()
+  }
+
+  assert.ok(fallbackTriggers >= 2, '跨币种占槽必须触发 sla-approaching 降级并进入确定性接管')
+  assert.equal(await env.tokenBalance(env.usd, env.cold.address), USD('500'), '500 mUSD 必须在 12h 前全额归集至冷地址')
+  assert.equal(await env.tokenBalance(env.usd, world.users[0]!.address), 0n)
+  assert.deepEqual(await world.watchdog.check(), [], '不得出现 SLA 违约告警')
+})
