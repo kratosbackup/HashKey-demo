@@ -51,22 +51,31 @@ export function buildSweep(o: Observation, a: AccountView, bid: Bid, amount = Bi
   }
 }
 
-/** 可以发起归集的账户，按滞留时间从长到短；同一地址每轮只选一个资产，代币优先于原生币。 */
+/** 可以发起归集的账户，按滞留时间从长到短；同一地址每轮只选一个资产，代币优先于原生币，自动跳过退避期内的账户。 */
 export function candidates(o: Observation): AccountView[] {
   const seen = new Set<number>()
+  const nowMs = Date.parse(o.now)
   return o.accounts
-    .filter((a) => a.ageHours !== null && !a.busy && !tokenOf(o, a.asset).paused)
+    .filter((a) =>
+      a.ageHours !== null
+      && !a.busy
+      && !tokenOf(o, a.asset).paused
+      && (!a.retryAfter || Date.parse(a.retryAfter) <= nowMs),
+    )
     .sort((a, b) => b.ageHours! - a.ageHours! || a.index - b.index || Number(a.asset === 'native') - Number(b.asset === 'native'))
     .filter((a) => !seen.has(a.index) && seen.add(a.index))
 }
 
-/** 按单代币在途敞口上限排出本轮的批次。 */
+/** 按单代币在途敞口上限排出本轮的批次（同时计入签名机已锁定的 open / reorged / suspended 在途敞口）。 */
 export function batch(o: Observation, accounts: AccountView[], bid: Bid): RawProposal[] {
   const room = new Map(o.tokens.filter((t) => t.maxUnverified !== null).map((t) => {
-    const inFlight = o.pending
+    const pendingInFlight = o.pending
       .filter((p) => p.proposal.asset === t.asset && p.proposal.method !== 'gas.topUp')
       .reduce((sum, p) => sum + BigInt(String(p.proposal.amount)), 0n)
-    return [t.asset, BigInt(t.maxUnverified!) - inFlight]
+    const signerUnverified = BigInt(t.unverified ?? '0')
+    const inFlight = signerUnverified > pendingInFlight ? signerUnverified : pendingInFlight
+    const left = BigInt(t.maxUnverified!) - inFlight
+    return [t.asset, left > 0n ? left : 0n]
   }))
   const out: RawProposal[] = []
   for (const a of accounts) {

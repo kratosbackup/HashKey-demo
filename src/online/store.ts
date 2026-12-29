@@ -196,6 +196,14 @@ export class LedgerStore extends Database {
     ).reduce((sum, r) => sum + BigInt(r.delta!), 0n)
   }
 
+  /** 截至指定区块（含）仍处于 held 且指定挂起原因的充值总额。 */
+  heldBalanceUpTo(index: number, asset: Asset, blockNumber: number, reason: HoldReason): bigint {
+    return this.all(
+      `SELECT delta FROM movements WHERE idx = ? AND asset = ? AND status = 'held' AND hold_reason = ? AND block_number <= ?`,
+      index, asset, reason, blockNumber,
+    ).reduce((sum, r) => sum + BigInt(r.delta!), 0n)
+  }
+
   /** 原子提交：区块游标、资金变动、账户余额要么全部生效，要么全部不生效。 */
   commit(blocks: BlockRef[], movements: Movement[], held: ReadonlyMap<string, HoldReason> | ReadonlySet<string>): void {
     const reasonOf = (m: Movement): HoldReason | null => {

@@ -1,8 +1,8 @@
 {
-  "name": "collector-a2",
+  "name": "stablecoin-deposit-collector",
   "version": "0.2.0",
   "private": true,
-  "description": "Self-custody EVM deposit collector prototype: xpub-only online service + isolated policy signer (local Anvil only)",
+  "description": "Self-custody EVM deposit collector with xpub-only online service, isolated policy signer, adversarial LLM agent guardrails, and x402 v2 buyer protection (local Anvil only)",
   "type": "module",
   "engines": {
     "node": ">=24"

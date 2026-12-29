@@ -24,12 +24,18 @@ function parseEffort(raw: string | undefined, fallback: CliEffort = 'medium'): C
   return normalized as CliEffort
 }
 
+const PROXY_ENV_VARS = [
+  'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY',
+  'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy',
+] as const
+
 function openaiHttpConfig(env: NodeJS.ProcessEnv, trim: (url: string) => string): LlmConfig {
+  const model = env.LLM_MODEL?.trim()
   // 兼容接口的模型名各不相同，没有可靠的默认值
-  if (!env.LLM_MODEL) throw new Error('使用 OpenAI HTTP API（OPENAI_API_KEY / OPENAI_OAUTH_TOKEN）时必须设置 LLM_MODEL')
+  if (!model) throw new Error('使用 OpenAI HTTP API（OPENAI_API_KEY / OPENAI_OAUTH_TOKEN）时必须设置 LLM_MODEL')
   return {
     provider: 'openai',
-    model: env.LLM_MODEL,
+    model,
     baseUrl: trim(env.OPENAI_BASE_URL || 'https://api.openai.com/v1'),
     auth: env.OPENAI_API_KEY ? 'api-key' : 'oauth',
   }
@@ -103,14 +109,19 @@ export function llmConfig(env: NodeJS.ProcessEnv = process.env): LlmConfig | nul
     }
   }
 
+  let skippedOpenAiWithoutModel = false
   if (env.OPENAI_API_KEY || env.OPENAI_OAUTH_TOKEN) {
-    return openaiHttpConfig(env, trim)
+    if (env.LLM_MODEL?.trim()) return openaiHttpConfig(env, trim)
+    skippedOpenAiWithoutModel = true
   }
   if (env.ANTHROPIC_API_KEY || env.ANTHROPIC_OAUTH_TOKEN) {
     return anthropicHttpConfig(env, trim)
   }
   if (env.GEMINI_API_KEY || env.GEMINI_OAUTH_TOKEN) {
     return geminiHttpConfig(env, trim)
+  }
+  if (skippedOpenAiWithoutModel) {
+    process.stderr.write('[agent] 检测到 OPENAI_API_KEY / OPENAI_OAUTH_TOKEN 但未设置 LLM_MODEL，且未检测到其他已就绪的 LLM 凭证，自动回退为离线模式（显式使用 OpenAI 请同时设置 LLM_MODEL）。\n')
   }
   return null
 }
@@ -130,6 +141,19 @@ export function sandbox(engine: Engine, env: NodeJS.ProcessEnv = process.env): {
     if (process.allowedNodeEnvironmentFlags.has('--allow-net')) args.push('--allow-net')
     const name = credentialEnvName(engine.config)
     childEnv[name] = env[name] ?? ''
+    let hasProxy = false
+    for (const key of PROXY_ENV_VARS) {
+      const value = env[key]
+      if (value !== undefined && value !== '') {
+        childEnv[key] = value
+        hasProxy = true
+      }
+    }
+    if (env.NODE_USE_ENV_PROXY !== undefined) {
+      childEnv.NODE_USE_ENV_PROXY = env.NODE_USE_ENV_PROXY
+    } else if (hasProxy) {
+      childEnv.NODE_USE_ENV_PROXY = '1'
+    }
   }
   return { args: [...args, `${AGENT_DIR}worker.ts`], env: childEnv }
 }

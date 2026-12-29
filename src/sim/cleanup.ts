@@ -1,16 +1,47 @@
-/** 在测试框架之外复用 harness：收集清理动作，正常结束、出错或 Ctrl-C 时都会执行。 */
-export async function withCleanup<T>(fn: (t: { after: (cleanup: () => void) => void }) => Promise<T>): Promise<T> {
-  const cleanups: (() => void)[] = []
-  const run = () => { for (const cleanup of cleanups.splice(0)) cleanup() }
-  const interrupted = () => {
-    run()
-    process.exit(130)
+/** 命令行入口的清理包装：正常结束、抛错或 Ctrl-C 都会把子进程与临时目录收干净；并发作用域共享同一组信号处理器。 */
+const active = new Set<() => void>()
+let installed = false
+
+function drainAndExit(code: number): void {
+  const fns = [...active]
+  active.clear()
+  for (const fn of fns) {
+    try {
+      fn()
+    } catch {
+      // 单个作用域清理失败不影响其余作用域（如并发 Anvil 实例）释放
+    }
   }
-  process.once('SIGINT', interrupted)
+  process.exit(code)
+}
+
+function ensureHandlers(): void {
+  if (installed) return
+  installed = true
+  process.on('SIGINT', () => drainAndExit(130))
+  process.on('SIGTERM', () => drainAndExit(143))
+}
+
+export async function withCleanup<T>(fn: (t: { after: (cb: () => void) => void }) => Promise<T>): Promise<T> {
+  const cleanups: (() => void)[] = []
+  let done = false
+  const run = () => {
+    if (done) return
+    done = true
+    active.delete(run)
+    for (const cb of cleanups.reverse()) {
+      try {
+        cb()
+      } catch {
+        // 清理阶段不覆盖主异常
+      }
+    }
+  }
+  ensureHandlers()
+  active.add(run)
   try {
-    return await fn({ after: (cleanup) => void cleanups.unshift(cleanup) })
+    return await fn({ after: (cb) => void cleanups.push(cb) })
   } finally {
-    process.off('SIGINT', interrupted)
     run()
   }
 }

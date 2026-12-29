@@ -8,6 +8,8 @@ export interface TokenView {
   /** T：低于它签名机不受理。 */
   threshold: string
   maxUnverified: string | null
+  /** 签名机当前已占用的在途未核实敞口（含 open / reorged / suspended）。 */
+  unverified?: string
   paused: boolean
 }
 
@@ -23,6 +25,8 @@ export interface AccountView {
   busy: boolean
   /** 最近一次提案被拒的错误码。 */
   lastRejection: string | null
+  /** 账户级退避截止时间（ISO 字符串）；早于此时间时调度器跳过重试，避免耗尽 R19 配额。 */
+  retryAfter?: string | null
 }
 
 export interface PendingView {

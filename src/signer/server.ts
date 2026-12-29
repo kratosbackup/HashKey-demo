@@ -44,7 +44,7 @@ export async function serve(engine: SignerEngine, socketPath: string): Promise<S
   const limiter = new SlidingLimiter()
   const enqueue = (socket: Socket, isClosed: () => boolean, line: string): Promise<Response | null> => {
     if (queued >= MAX_QUEUE_DEPTH) {
-      return Promise.resolve({ ok: false, code: 'RATE_LIMITED', message: '签名机请求队列已满，请稍后重试' })
+      return Promise.resolve({ ok: false, code: 'BUSY', message: '签名机请求队列已满，请稍后重试' })
     }
     queued++
     const result = queue.then(async (): Promise<Response | null> => {

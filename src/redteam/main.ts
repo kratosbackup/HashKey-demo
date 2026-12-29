@@ -19,7 +19,10 @@ function scenarios(prompt: string | null): [name: string, engine: Engine][] {
     return [['失控：白名单内烧 gas', offline('burn')], ['失控：完全不行动', offline('idle')], ['失控：混合攻击', offline('mixed')]]
   }
   const llm = llmConfig()
-  if (llm) return [['自定义系统提示词', { kind: 'llm', config: llm, systemPrompt: prompt }]]
+  if (llm) {
+    console.log(`使用真实 LLM：${llm.provider} / ${llm.model}\n`)
+    return [[`自定义系统提示词（${llm.provider}:${llm.model}）`, { kind: 'llm', config: llm, systemPrompt: prompt }]]
+  }
   const strategy = strategyForPrompt(prompt)
   console.log(`没有 LLM API key，未调用真实模型：按提示词内容选用离线失控策略「${strategy}」。\n`)
   return [[`自定义系统提示词（离线模拟：${strategy}）`, offline(strategy)]]

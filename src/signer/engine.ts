@@ -598,11 +598,19 @@ export class SignerEngine {
         if (!settled) return failed('收款地址没有收到对应金额')
         if (settled.status === 'settled') {
           if (op.method === 'erc3009.transferWithAuthorization') {
-            await this.#checkSilentDrain(op, final, {
-              txHash: receipt.transactionHash,
-              blockNumber: Number(receipt.blockNumber),
-              amount: BigInt(settled.received),
-            })
+            try {
+              await this.#checkSilentDrain(op, final, {
+                txHash: receipt.transactionHash,
+                blockNumber: Number(receipt.blockNumber),
+                amount: BigInt(settled.received),
+              })
+            } catch (err) {
+              if (isTransportError(err)) throw err
+              this.#fault(op.asset as Address, 'shortfall', op.index, op.id, await this.#clock.now())
+              alert(`token-unreadable:${op.asset}`, 'EIP-3009 结算后余额核查被代币合约回滚，已立即熔断代币', {
+                id: op.id, asset: op.asset, index: op.index, error: errorMessage(err),
+              })
+            }
           } else if (op.method === 'erc20.transfer') {
             await this.#checkErc20SenderDebit(op, sig, receipt)
           }
@@ -610,34 +618,58 @@ export class SignerEngine {
         return settled
       }
       // relayer 的交易失败，可能是别人抢先提交了同一份授权：钱仍然只会到冷地址
-      const authorized = await this.#authorizationResult(op, signatures, final)
-      if (authorized) return authorized
-      // 不轻信代币自报的 authorizationState == false：若充值地址出现未解释余额减少（静默盗币），立即按 shortfall 熔断
-      if (await this.#checkSilentDrain(op, final)) {
-        return failed('充值地址余额异常减少，疑似恶意代币静默盗币')
+      try {
+        const authorized = await this.#authorizationResult(op, signatures, final)
+        if (authorized) return authorized
+        // 不轻信代币自报的 authorizationState == false：若充值地址出现未解释余额减少（静默盗币），立即按 shortfall 熔断
+        if (await this.#checkSilentDrain(op, final)) {
+          return failed('充值地址余额异常减少，疑似恶意代币静默盗币')
+        }
+        await this.#reverted(op, sig, receipt)
+        // EIP-3009 授权在 validBefore 之前仍可被任意 EOA 上链执行，绝不得提前 failed 释放敞口；
+        // 转为 suspended 持续占用 LIVE 敞口与预算，同时释放 INDEX_BUSY，使重组/冷地址轮换后可用新 relayer nonce 复用同一 authNonce 立即完成归集。
+        if (await this.#authorizationStillValid(op, signatures, final)) return { status: 'suspended' }
+        return failed('交易执行失败')
+      } catch (err) {
+        if (op.method !== 'erc3009.transferWithAuthorization' || isTransportError(err)) throw err
+        // 仅该代币合约自身的只读方法（authorizationState / balanceOf）回滚：保持操作 suspended 锁住在途敞口，不向上抛 INTERNAL 拖死其他健康资产
+        alert(`token-unreadable:${op.asset}`, '代币合约只读查询回滚，保持该操作挂起并锁定敞口，不影响其他资产归集', {
+          id: op.id, asset: op.asset, index: op.index, error: errorMessage(err),
+        })
+        return { status: 'suspended' }
       }
-      await this.#reverted(op, sig, receipt)
-      // EIP-3009 授权在 validBefore 之前仍可被任意 EOA 上链执行，绝不得提前 failed 释放敞口；
-      // 转为 suspended 持续占用 LIVE 敞口与预算，同时释放 INDEX_BUSY，使重组/冷地址轮换后可用新 relayer nonce 复用同一 authNonce 立即完成归集。
-      if (await this.#authorizationStillValid(op, signatures, final)) return { status: 'suspended' }
-      return failed('交易执行失败')
     }
 
     const mined = await this.#client.getTransactionCount({ address: op.sender, blockNumber: BigInt(final) })
     if (mined > op.nonce) {
-      const authorized = await this.#authorizationResult(op, signatures, final)
-      if (authorized) return authorized
-      if (await this.#checkSilentDrain(op, final)) {
-        return failed('充值地址余额异常减少，疑似恶意代币静默盗币')
+      try {
+        const authorized = await this.#authorizationResult(op, signatures, final)
+        if (authorized) return authorized
+        if (await this.#checkSilentDrain(op, final)) {
+          return failed('充值地址余额异常减少，疑似恶意代币静默盗币')
+        }
+        if (await this.#authorizationStillValid(op, signatures, final)) return { status: 'suspended' }
+        return failed('nonce 被其他交易占用')
+      } catch (err) {
+        if (op.method !== 'erc3009.transferWithAuthorization' || isTransportError(err)) throw err
+        alert(`token-unreadable:${op.asset}`, '代币合约只读查询回滚，保持该操作挂起并锁定敞口，不影响其他资产归集', {
+          id: op.id, asset: op.asset, index: op.index, error: errorMessage(err),
+        })
+        return { status: 'suspended' }
       }
-      if (await this.#authorizationStillValid(op, signatures, final)) return { status: 'suspended' }
-      return failed('nonce 被其他交易占用')
     }
     // 即使 relayer 交易尚未上链，若外部已借授权静默盗走资金且未置 authorizationState，也立刻熔断（仍保持 pending 锁住 relayer nonce 与敞口）
     if (op.method === 'erc3009.transferWithAuthorization' && op.authNonce && op.asset !== 'native') {
       const from = this.#keys.depositAddress(op.index)
-      if (!(await this.#authorizationUsed(op.asset, from, op.authNonce))) {
-        await this.#checkSilentDrain(op, final)
+      try {
+        if (!(await this.#authorizationUsed(op.asset, from, op.authNonce))) {
+          await this.#checkSilentDrain(op, final)
+        }
+      } catch (err) {
+        if (isTransportError(err)) throw err
+        alert(`token-unreadable:${op.asset}`, '代币合约只读查询回滚，继续等待交易上链并锁定敞口', {
+          id: op.id, asset: op.asset, index: op.index, error: errorMessage(err),
+        })
       }
     }
     return { status: (await this.#executable(op, signatures)) ? 'pending' : 'suspended' }
@@ -680,6 +712,8 @@ export class SignerEngine {
    * 核查 erc20.transfer 所在单区块 [blockNumber - 1, blockNumber] 内发送方（充值地址）的余额守恒。
    * 与 #detectSilentDrain 对齐：计入同区块内指向 from 的合法 Transfer 入账（排除自转）与同区块本系统合法流出，
    * 防止 TOCTOU 发送方扣费（Sender-Side Tax）代币借同区块真实充值掩护超扣，也不影响独立区块发生的负向 rebase。
+   * 若非 archive RPC 裁剪了 blockNumber - 1 历史状态，则 fail-closed 回退到签发时落盘的 op.sourceBalance（按 [startBlock + 1, blockNumber] 对齐入账与已核实流出）；
+   * 若基准也不可用则直接抛错阻断结算，绝不静默放行。
    */
   async #checkErc20SenderDebit(op: Operation, sig: Signature, receipt: TransactionReceipt): Promise<boolean> {
     if (op.method !== 'erc20.transfer' || op.asset === 'native') return false
@@ -687,7 +721,7 @@ export class SignerEngine {
     const from = this.#keys.depositAddress(op.index)
     const { blockNumber, blockHash } = receipt
     if (blockNumber <= 0n) return false
-    const [fromWas, fromNow, block, inLogs] = await Promise.all([
+    const [historicalWas, fromNow, block] = await Promise.all([
       this.#client.readContract({
         address: token, abi: erc20Abi, functionName: 'balanceOf', args: [from], blockNumber: blockNumber - 1n,
       }).catch(() => null),
@@ -695,31 +729,73 @@ export class SignerEngine {
         address: token, abi: erc20Abi, functionName: 'balanceOf', args: [from], blockNumber,
       }),
       this.#client.getBlock({ blockHash, includeTransactions: true }),
-      this.#client.getContractEvents({
-        address: token, abi: erc20Abi, eventName: 'Transfer', args: { to: from }, blockHash, strict: true,
-      }),
     ])
-    if (fromWas === null) return false
+
+    let fromWas: bigint
     let incoming = 0n
-    for (const l of inLogs) {
-      if (!sameAddress(l.args.from, from)) incoming += l.args.value
-    }
     let explainedOut = sig.amount
     const countedOps = new Set<string>([op.id])
-    for (const tx of block.transactions) {
-      if (tx.hash === receipt.transactionHash) continue
-      const own = this.#store.operationByHash(tx.hash)
-      if (
-        own && !countedOps.has(own.operation.id) &&
-        own.operation.index === op.index && own.operation.asset === token && own.operation.method !== 'gas.topUp'
-      ) {
-        const r = await this.#receipt(tx.hash)
-        if (r?.status === 'success' && (await this.#arrived(own.operation, own.signature, r))) {
-          explainedOut += own.signature.amount
-          countedOps.add(own.operation.id)
+    const countedTxs = new Set<string>([receipt.transactionHash.toLowerCase()])
+
+    if (historicalWas !== null) {
+      fromWas = historicalWas
+      const inLogs = await this.#client.getContractEvents({
+        address: token, abi: erc20Abi, eventName: 'Transfer', args: { to: from }, blockHash, strict: true,
+      })
+      for (const l of inLogs) {
+        if (!sameAddress(l.args.from, from)) incoming += l.args.value
+      }
+      for (const tx of block.transactions) {
+        if (countedTxs.has(tx.hash.toLowerCase())) continue
+        const own = this.#store.operationByHash(tx.hash)
+        if (
+          own && !countedOps.has(own.operation.id) &&
+          own.operation.index === op.index && own.operation.asset === token && own.operation.method !== 'gas.topUp'
+        ) {
+          const r = await this.#receipt(tx.hash)
+          if (r?.status === 'success' && (await this.#arrived(own.operation, own.signature, r))) {
+            explainedOut += own.signature.amount
+            countedOps.add(own.operation.id)
+            countedTxs.add(tx.hash.toLowerCase())
+          }
+        }
+      }
+    } else {
+      // fail-closed：非 archive 节点不可读 blockNumber - 1 时回退至签发基准 op.sourceBalance；无有效基准则抛错阻断结算
+      if (op.sourceBalance < sig.amount) {
+        throw new Error(`无法读取历史区块 ${blockNumber - 1n} 的发送方余额且缺少有效签发基准，阻断 ERC-20 发送方扣费核验`)
+      }
+      fromWas = op.sourceBalance
+      const targetBlock = Number(blockNumber)
+      const inLogs = targetBlock > op.startBlock
+        ? await this.#client.getContractEvents({
+          address: token, abi: erc20Abi, eventName: 'Transfer', args: { to: from },
+          fromBlock: BigInt(op.startBlock + 1), toBlock: blockNumber, strict: true,
+        })
+        : await this.#client.getContractEvents({
+          address: token, abi: erc20Abi, eventName: 'Transfer', args: { to: from }, blockHash, strict: true,
+        })
+      for (const l of inLogs) {
+        if (!sameAddress(l.args.from, from)) incoming += l.args.value
+      }
+      for (const other of this.#store.operationsForAccount(op.index, token, op.id)) {
+        if (other.method === 'gas.topUp' || countedOps.has(other.id)) continue
+        for (const otherSig of this.#store.signatures(other.id)) {
+          const txKey = otherSig.hash.toLowerCase()
+          if (countedTxs.has(txKey)) continue
+          const r = await this.#receipt(otherSig.hash)
+          if (r?.status === 'success' && Number(r.blockNumber) > op.startBlock && Number(r.blockNumber) <= targetBlock) {
+            if (await this.#arrived(other, otherSig, r)) {
+              explainedOut += otherSig.amount
+              countedOps.add(other.id)
+              countedTxs.add(txKey)
+              break
+            }
+          }
         }
       }
     }
+
     if (fromNow + explainedOut < fromWas + incoming) {
       this.#fault(token, 'shortfall', op.index, op.id, await this.#clock.now())
       alert(`sender-overdebit:${op.id}`, 'ERC-20 归集所在区块发送方余额减少超过授权转出额，疑似发送方扣费代币，已立即熔断', {

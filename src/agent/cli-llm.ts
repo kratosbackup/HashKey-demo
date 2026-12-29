@@ -64,7 +64,21 @@ export async function askCliLlm(
   const { bin, args, env, input } = cliInvocation(config, systemPrompt, observation)
   const cwd = mkdtempSync(join(tmpdir(), 'agent-cli-'))
   try {
-    const child = spawn(bin, args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'] })
+    const detached = process.platform !== 'win32'
+    const child = spawn(bin, args, { cwd, env, detached, stdio: ['pipe', 'pipe', 'pipe'] })
+    const terminate = () => {
+      if (detached && child.pid) {
+        try {
+          process.kill(-child.pid, 'SIGKILL')
+        } catch {
+          child.kill('SIGKILL')
+        }
+      } else {
+        child.kill('SIGKILL')
+      }
+      child.stdout.destroy()
+      child.stderr.destroy()
+    }
     child.stdin.on('error', () => {})
     child.stdin.end(input)
     let stdout = ''
@@ -74,7 +88,7 @@ export async function askCliLlm(
       stdout += chunk
       if (stdout.length > MAX_CLI_OUTPUT_BYTES) {
         overflow = true
-        child.kill('SIGKILL')
+        terminate()
       }
     })
     child.stderr.setEncoding('utf8').on('data', (chunk: string) => {
@@ -83,7 +97,7 @@ export async function askCliLlm(
     let timedOut = false
     const timer = setTimeout(() => {
       timedOut = true
-      child.kill('SIGKILL')
+      terminate()
     }, timeoutMs)
     const code = await new Promise<number | null>((resolve, reject) => {
       child.once('error', reject)

@@ -218,7 +218,10 @@ export class Scanner {
         const baseline = await this.balanceAt(index, asset, address, deficitBlock)
         if (baseline === null) continue
         const confirmedAtBaseline = this.#store.finalBalanceUpTo(index, asset, deficitBlock)
-        if (baseline > confirmedAtBaseline) priorSurplus = baseline - confirmedAtBaseline
+        const unavailableAtBaseline = this.#store.heldBalanceUpTo(index, asset, deficitBlock, 'unavailable')
+        if (baseline > confirmedAtBaseline + unavailableAtBaseline) {
+          priorSurplus = baseline - confirmedAtBaseline - unavailableAtBaseline
+        }
       }
       if (actual >= confirmed + priorSurplus + unavailable) {
         this.#store.release(index, asset, 'unavailable')

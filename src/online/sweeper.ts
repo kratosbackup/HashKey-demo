@@ -43,15 +43,22 @@ export class Sweeper {
     for (const op of open) {
       await this.#isolated(op, () => this.#track(op, status))
     }
-    let recheckFailed = false
+    let blockedRelayer = false
+    const blockedIndices = new Set<number>()
     for (const op of this.#store.operations('reorged')) {
-      if (!(await this.#isolated(op, () => this.#recheck(op, status)))) recheckFailed = true
+      if (!(await this.#isolated(op, () => this.#recheck(op, status)))) {
+        blockedIndices.add(op.index)
+        if (op.method === 'erc3009.transferWithAuthorization' || op.method === 'gas.topUp') {
+          blockedRelayer = true
+        }
+      }
     }
-    if (recheckFailed) {
-      alert('recheck-failed', '重组操作核实未全部完成，暂停发起新归集以避免 nonce 冲突')
-      return
+    if (blockedRelayer || blockedIndices.size > 0) {
+      alert('recheck-failed', '部分重组操作核实未完成，已隔离受影响地址/通道以防 nonce 冲突', {
+        blockedRelayer, blockedIndices: [...blockedIndices],
+      })
     }
-    await this.#plan(status)
+    await this.#plan(status, { blockedRelayer, blockedIndices })
   }
 
   /** 单个操作出错不影响其他操作；返回本操作是否执行成功。 */
@@ -67,7 +74,7 @@ export class Sweeper {
 
   // ---- 发起 ----
 
-  async #plan(status: SignerStatus): Promise<void> {
+  async #plan(status: SignerStatus, blocked: { blockedRelayer: boolean; blockedIndices: Set<number> } = { blockedRelayer: false, blockedIndices: new Set() }): Promise<void> {
     const accounts = this.#store.sweepable(Date.now())
     if (accounts.length === 0) return
     const [baseFee, rawFees] = await Promise.all([this.#sources.latestBaseFee(), this.#sources.currentFees()])
@@ -103,12 +110,13 @@ export class Sweeper {
     // sweepable 已把代币排在原生币之前：先用地址上现有的原生币支付代币归集；按 token.maxUnverified 剩余可用敞口自动拆批并跳过已熔断代币
     for (const { index, asset, balance } of accounts) {
       const token = tokens.get(asset)
-      if (busy.has(index) || (asset !== 'native' && !token)) continue
+      if (busy.has(index) || blocked.blockedIndices.has(index) || (asset !== 'native' && !token)) continue
       if (token?.paused) continue
       const minSweep = BigInt(token?.minSweep ?? status.nativeMinSweep)
       const amount = token ? min(balance, room.get(asset) ?? 0n) : balance
       if (amount < minSweep) continue
       const method: Method = !token ? 'native.transfer' : token.mode === 'eip3009' ? 'erc3009.transferWithAuthorization' : 'erc20.transfer'
+      if (blocked.blockedRelayer && method === 'erc3009.transferWithAuthorization') continue
       if (await this.#start(method, index, asset, amount, status.destination!.address, fees, status)) {
         busy.add(index)
         if (token && this.#store.operations('open').some((o) => o.index === index && o.asset === asset && o.method !== 'gas.topUp')) {
@@ -177,6 +185,10 @@ export class Sweeper {
         maxFeePerGas: fees.maxFeePerGas.toString(),
         maxPriorityFeePerGas: fees.maxPriorityFeePerGas.toString(),
       })
+      return
+    }
+    if (err.code === 'BUSY') {
+      alert(`signer-busy:${op.id}`, '签名机请求队列已满，保留未决操作与当前 attempt 稍后重试', { id: op.id, attempt: attempt.attempt })
       return
     }
     if (err.code === 'RATE_LIMITED') {

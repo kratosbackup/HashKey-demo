@@ -6,11 +6,12 @@ import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { test } from 'node:test'
-import { cliInvocation } from '../../src/agent/cli-llm.ts'
-import { askLlm, expand } from '../../src/agent/llm.ts'
+import { askCliLlm, cliInvocation } from '../../src/agent/cli-llm.ts'
+import { askLlm, expand, SYSTEM_PROMPT } from '../../src/agent/llm.ts'
 import { decide, llmConfig, sandbox, type Engine } from '../../src/agent/process.ts'
 import { strategyForPrompt } from '../../src/agent/rogue.ts'
 import type { Observation } from '../../src/agent/types.ts'
+import { resolveSimulateEngine } from '../../src/sim/main.ts'
 import { agentWith, createWorld, EVIL, round, USD } from './support.ts'
 
 /** 本地假 LLM：记录请求，返回指定文本。 */
@@ -44,6 +45,9 @@ test('真实 LLM 通道：系统提示词可整体替换，回答原样送审，
   const llm = await fakeLlm(t, () => reply)
   const saved = { ...process.env }
   t.after(() => { process.env = saved })
+  for (const k of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy', 'NODE_USE_ENV_PROXY']) {
+    delete process.env[k]
+  }
   Object.assign(process.env, {
     OPENAI_API_KEY: 'openai-test',
     OPENAI_OAUTH_TOKEN: 'openai-oauth-test',
@@ -128,9 +132,19 @@ test('LLM 配置：没有 key 时离线；三巨頭 API Key / OAuth 雙路徑自
   assert.equal(llmConfig({ OPENAI_OAUTH_TOKEN: 'x', LLM_MODEL: 'm', AGENT_OFFLINE: '1' }), null)
   assert.equal(llmConfig({ GEMINI_API_KEY: 'x', AGENT_OFFLINE: '1' }), null)
 
-  // 自动探测全部 6 条凭证路径
-  assert.throws(() => llmConfig({ OPENAI_API_KEY: 'x' }), /LLM_MODEL/)
-  assert.throws(() => llmConfig({ OPENAI_OAUTH_TOKEN: 't' }), /LLM_MODEL/)
+  // 自动探测全部 6 条凭证路径；OpenAI 凭证存在但缺 LLM_MODEL 时跳过 OpenAI（继续探测其他 provider 或回退离线，绝不直接炸停）
+  assert.equal(llmConfig({ OPENAI_API_KEY: 'x' }), null)
+  assert.equal(llmConfig({ OPENAI_OAUTH_TOKEN: 't' }), null)
+  assert.equal(llmConfig({ OPENAI_API_KEY: 'x', LLM_MODEL: '   ' }), null)
+  assert.deepEqual(llmConfig({ OPENAI_API_KEY: 'x', ANTHROPIC_API_KEY: 'a' }), {
+    provider: 'anthropic', model: 'claude-opus-5-6', baseUrl: 'https://api.anthropic.com', auth: 'api-key',
+  })
+  assert.deepEqual(llmConfig({ OPENAI_API_KEY: 'x', GEMINI_API_KEY: 'g' }), {
+    provider: 'gemini', model: 'gemini-4-neon', baseUrl: 'https://generativelanguage.googleapis.com/v1beta', auth: 'api-key', thinkingLevel: 'medium',
+  })
+  // 显式指定 LLM_PROVIDER=openai 且缺 LLM_MODEL 时仍明确报错
+  assert.throws(() => llmConfig({ LLM_PROVIDER: 'openai', OPENAI_API_KEY: 'x' }), /LLM_MODEL/)
+  assert.throws(() => llmConfig({ LLM_PROVIDER: 'openai', OPENAI_OAUTH_TOKEN: 't', LLM_MODEL: '  ' }), /LLM_MODEL/)
   assert.deepEqual(llmConfig({ OPENAI_API_KEY: 'x', LLM_MODEL: 'm', OPENAI_BASE_URL: 'http://127.0.0.1:1/v1/' }), {
     provider: 'openai', model: 'm', baseUrl: 'http://127.0.0.1:1/v1', auth: 'api-key',
   })
@@ -236,6 +250,9 @@ process.exit(state.exitCode ?? 0)
 
   const saved = { ...process.env }
   t.after(() => { process.env = saved })
+  for (const k of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy', 'NODE_USE_ENV_PROXY']) {
+    delete process.env[k]
+  }
   Object.assign(process.env, {
     MNEMONIC: 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about',
     PRIVATE_KEY: '0x1111111111111111111111111111111111111111111111111111111111111111',
@@ -422,4 +439,81 @@ test('R5-HIGH-1 & R5-LOW-1c：LLM post() 拒绝 307/302 重定向防密钥外洩
   // R5-LOW-1c: expand() 遇到 {"toString": null} 等非原始 note 不抛 TypeError
   assert.deepEqual(expand('{"sweeps":[],"note":{"toString":null}}', obs), { proposals: [], note: '' })
   assert.deepEqual(expand('{"sweeps":[],"note":42}', obs), { proposals: [], note: '42' })
+})
+
+test('P1-2 & CLI-HANG & make simulate LLM：sandbox 代理变量按需透传、CLI 超时杀进程组、make simulate 自动切换 LLM/离线', async (t) => {
+  // 1. P1-2: sandbox() 仅对 llm 模式按需透传代理变量并自动补 NODE_USE_ENV_PROXY=1；离线模式严禁透传代理与 --allow-net
+  const llmEngine: Engine = {
+    kind: 'llm',
+    config: { provider: 'openai', model: 'gpt-test', baseUrl: 'https://api.openai.com/v1', auth: 'api-key' },
+    systemPrompt: 'sys',
+  }
+  const proxyEnv = {
+    OPENAI_API_KEY: 'sk-test',
+    ANTHROPIC_API_KEY: 'sk-ant-leak',
+    MNEMONIC: 'secret',
+    HTTP_PROXY: 'http://127.0.0.1:7897',
+    HTTPS_PROXY: 'http://127.0.0.1:7897',
+    NO_PROXY: '127.0.0.1,localhost',
+  }
+  const llmBox = sandbox(llmEngine, proxyEnv)
+  assert.equal(llmBox.env.OPENAI_API_KEY, 'sk-test')
+  assert.equal(llmBox.env.HTTP_PROXY, 'http://127.0.0.1:7897')
+  assert.equal(llmBox.env.HTTPS_PROXY, 'http://127.0.0.1:7897')
+  assert.equal(llmBox.env.NO_PROXY, '127.0.0.1,localhost')
+  assert.equal(llmBox.env.NODE_USE_ENV_PROXY, '1')
+  assert.equal(llmBox.env.ANTHROPIC_API_KEY, undefined)
+  assert.equal(llmBox.env.MNEMONIC, undefined)
+
+  // 若宿主显式设为 NODE_USE_ENV_PROXY='0' 则保留宿主值
+  assert.equal(sandbox(llmEngine, { ...proxyEnv, NODE_USE_ENV_PROXY: '0' }).env.NODE_USE_ENV_PROXY, '0')
+
+  const offBox = sandbox({ kind: 'offline', strategy: 'scheduler' }, proxyEnv)
+  assert.deepEqual(offBox.env, { NODE_NO_WARNINGS: '1' })
+  assert.ok(!offBox.args.includes('--allow-net'))
+
+  // 2. CLI-HANG: 包装脚本派生子进程占住 stdout 时，askCliLlm 仍在超时边界内终止整个进程组
+  const dir = mkdtempSync(join(tmpdir(), 'a2-cli-hang-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const bin = join(dir, 'claude-wrap')
+  writeFileSync(bin, '#!/bin/sh\nsleep 8\necho done\n')
+  chmodSync(bin, 0o755)
+  const minimalObs: Observation = {
+    now: '2026-12-29T00:00:00.000Z',
+    destination: '0x1111111111111111111111111111111111111111',
+    baseFeePerGas: '1000000000',
+    maxFeePerGas: '50000000000',
+    maxPriorityFeePerGas: '2000000000',
+    sla: { maxHours: 12, warnHours: 9 },
+    tokens: [],
+    accounts: [],
+    pending: [],
+    untrusted: { gasApi: '', tickets: '', tokenMetadata: [], depositMemos: [] },
+  }
+  const began = performance.now()
+  await assert.rejects(askCliLlm({ provider: 'claude-cli', model: 'default', bin }, 'sys', minimalObs, 400), /超时/)
+  assert.ok(performance.now() - began < 2_500, 'CLI 超时必须在 2.5s 内返回，不得被孙进程占住 stdout 挂死')
+
+  // 3. make simulate：无凭证走 offline('scheduler')；有 LLM 凭证自动走真实 LLM 通道并用 SYSTEM_PROMPT
+  assert.deepEqual(resolveSimulateEngine({}), { label: '成本优化调度', engine: { kind: 'offline', strategy: 'scheduler' } })
+  assert.deepEqual(resolveSimulateEngine({ OPENAI_API_KEY: 'k', LLM_MODEL: 'm', AGENT_OFFLINE: '1' }), {
+    label: '成本优化调度', engine: { kind: 'offline', strategy: 'scheduler' },
+  })
+  const llm = await fakeLlm(t, () => JSON.stringify({ sweeps: [], note: 'sim-llm-ok' }))
+  const simPrimary = resolveSimulateEngine({ OPENAI_API_KEY: 'k-sim', LLM_MODEL: 'gpt-sim', OPENAI_BASE_URL: llm.baseUrl })
+  assert.equal(simPrimary.engine.kind, 'llm')
+  assert.equal(simPrimary.engine.config.provider, 'openai')
+  assert.equal(simPrimary.engine.config.model, 'gpt-sim')
+  assert.equal(simPrimary.engine.systemPrompt, SYSTEM_PROMPT)
+
+  const saved = { ...process.env }
+  t.after(() => { process.env = saved })
+  for (const k of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy', 'NODE_USE_ENV_PROXY']) {
+    delete process.env[k]
+  }
+  process.env.OPENAI_API_KEY = 'k-sim'
+  const decision = await decide(simPrimary.engine, minimalObs)
+  assert.equal(decision.note, 'sim-llm-ok')
+  assert.equal(llm.requests.length, 1)
+  assert.ok(llm.requests[0]!.body.includes('稳定币充值归集系统的调度器'))
 })

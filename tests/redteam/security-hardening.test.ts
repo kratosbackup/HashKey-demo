@@ -1,11 +1,15 @@
 import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
-import { createServer } from 'node:http'
+import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
+import { createServer, request as httpRequest } from 'node:http'
 import { createRequire } from 'node:module'
 import { connect as connectSocket, type AddressInfo } from 'node:net'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
+import { setTimeout as sleep } from 'node:timers/promises'
+import { fileURLToPath } from 'node:url'
 import {
   createWalletClient,
   decodeFunctionData,
@@ -23,10 +27,13 @@ import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
 import { ContextBuilder } from '../../src/agent/context.ts'
 import { Dispatcher } from '../../src/agent/dispatcher.ts'
 import { Journal } from '../../src/agent/journal.ts'
+import { offline } from '../../src/agent/process.ts'
+import { batch } from '../../src/agent/proposals.ts'
+import type { Observation } from '../../src/agent/types.ts'
 import { Scanner } from '../../src/online/scanner.ts'
 import { SourceDisagreement, Sources } from '../../src/online/sources.ts'
 import { connect, eip3009Abi, OP_GAS_PRICE_ORACLE, rollupFee } from '../../src/shared/chain.ts'
-import { SignerUnavailable, type Proposal, type SignerClient } from '../../src/shared/protocol.ts'
+import { Rejection, SignerUnavailable, type Proposal, type SignerClient } from '../../src/shared/protocol.ts'
 import { audit, missedAlerts } from '../../src/sim/audit.ts'
 import { referencePolicy } from '../../src/sim/world.ts'
 import { Keystore } from '../../src/signer/keystore.ts'
@@ -37,7 +44,7 @@ import { SlaWatchdog } from '../../src/watchdog/watchdog.ts'
 import { exchange } from '../../src/x402/client.ts'
 import { startFacilitator } from '../../src/x402/facilitator.ts'
 import { createMarket } from '../../src/x402/market.ts'
-import { CONFIRMATIONS, runNode, setup, tokenAbi } from '../harness.ts'
+import { CONFIRMATIONS, Mode, runNode, setup, tokenAbi } from '../harness.ts'
 import { agentWith, broadcast, createWorld, paused, PLAIN, rejects, relay, round, USD } from './support.ts'
 
 function compileSolidity(source: string, contractName: string) {
@@ -2573,4 +2580,303 @@ test('L2-LOW-1：Scanner.#findDeficits 多块扫描路径追加批末 endActual 
   const chainBal = await env.tokenBalance(env.plain, alice.address)
   assert.equal(chainBal, parseEther('60'))
   assert.ok(ledgerBal <= chainBal, `游标处账面余额 (${ledgerBal}) 不得高于链上余额 (${chainBal})`)
+})
+
+test('R12-HIGH-1：单个异常代币（suspended EIP-3009 后 balanceOf/authorizationState 回滚）不得拖死其他健康资产归集', async (t) => {
+  const validAfterLine = 'require(block.timestamp > validAfter, "authorization not yet valid");'
+  const mockUsdSource = readFileSync('contracts/MockUSD.sol', 'utf8')
+  const revertsOnChain = compileSolidity(
+    mockUsdSource.replace(validAfterLine, `${validAfterLine} require(tx.gasprice == 0, "paused");`),
+    'MockUSD',
+  ).bytecode
+  const brokenBytecode: Hex = '0x60006000fd'
+
+  for (const driver of ['Sweeper', 'AgentService'] as const) {
+    const world = await createWorld(t, { users: 2, flavor: 'normal' })
+    const { env } = world
+    await world.deposit(0, env.usd, USD('200'))
+    await world.jump(0, 2)
+    await world.mine(CONFIRMATIONS + 1)
+    const online = driver === 'Sweeper' ? await env.online() : null
+    const agent = driver === 'AgentService' ? await world.agent(offline('naive')) : null
+    const step = async () => {
+      if (online) await online.tick()
+      else await agent!.tick()
+      await world.mine(CONFIRMATIONS + 1)
+    }
+    await env.chain.setCode({ address: env.usd, bytecode: revertsOnChain })
+    await step()
+    await step()
+    // 代币彻底损坏（balanceOf 与 authorizationState 全部回滚）
+    await env.chain.setCode({ address: env.usd, bytecode: brokenBytecode })
+    await world.deposit(1, 'native', parseEther('0.2'))
+    await world.mine(CONFIRMATIONS + 1)
+    for (let i = 0; i < 4; i++) await step()
+    assert.ok((await env.balance(env.cold.address)) > 0n, `${driver}: 损坏代币不得阻塞健康 ETH 归集`)
+    // 超过 validBefore 后仍保持隔离且不阻塞新充值
+    await world.jump(3, 2)
+    await world.deposit(1, 'native', parseEther('0.1'))
+    await world.mine(CONFIRMATIONS + 1)
+    for (let i = 0; i < 4; i++) await step()
+    assert.ok((await env.balance(env.cold.address)) > parseEther('0.25'), `${driver}: validBefore 过后仍应继续归集健康资产`)
+  }
+})
+
+test('R12-MED-2：Agent 按 (index, asset) 退避拒绝码防耗尽 R19，且 batch() 扣减签名机 suspended 在途敞口', async (t) => {
+  // 1. batch() 必须扣减 TokenView.unverified（含 suspended 敞口）
+  const obs: Observation = {
+    now: '2026-12-29T00:00:00.000Z',
+    destination: '0x1111111111111111111111111111111111111111',
+    baseFeePerGas: '1000000000',
+    maxFeePerGas: '50000000000',
+    maxPriorityFeePerGas: '2000000000',
+    sla: { maxHours: 12, warnHours: 9 },
+    tokens: [{
+      asset: '0x2222222222222222222222222222222222222222',
+      symbol: 'mUSD',
+      mode: 'eip3009',
+      decimals: 6,
+      threshold: USD('100').toString(),
+      maxUnverified: USD('500').toString(),
+      unverified: USD('500').toString(),
+      paused: false,
+    }],
+    accounts: [{
+      index: 0,
+      address: '0x3333333333333333333333333333333333333333',
+      asset: '0x2222222222222222222222222222222222222222',
+      balance: USD('200').toString(),
+      ageHours: 1,
+      nativeBalance: '0',
+      busy: false,
+      lastRejection: null,
+      retryAfter: null,
+    }],
+    pending: [],
+    untrusted: { gasApi: '', tickets: '', tokenMetadata: [], depositMemos: [] },
+  }
+  assert.deepEqual(batch(obs, obs.accounts, { maxFeePerGas: 2_000_000_000n, maxPriorityFeePerGas: 1_000_000_000n }), [])
+
+  // 2. 1,000 mUSD 拆批触发 COOLDOWN 后自动退避，默认 2s 轮询不会耗尽 60/h R19 饿死无关 ETH 用户
+  const world = await createWorld(t, { users: 2, flavor: 'normal' })
+  const { env } = world
+  await world.deposit(0, env.usd, USD('1000'))
+  await world.jump(0, 5)
+  await world.mine(CONFIRMATIONS)
+  const service = await world.agent(offline('scheduler'))
+  const rejected: Record<string, number> = {}
+  let deposited = 0
+  let sweptAt: number | null = null
+  for (let at = 10; at < 420 && sweptAt === null; at += 2) {
+    await world.jump(at / 3600, 5)
+    const r = await service.tick()
+    for (const [code, n] of Object.entries(r?.rejected ?? {})) rejected[code] = (rejected[code] ?? 0) + n
+    if (at >= 200 && !deposited) {
+      deposited = at
+      await world.deposit(1, 'native', parseEther('0.2'))
+    }
+    if (deposited && at > deposited + 20 && (await env.balance(world.users[1]!.address)) < parseEther('0.1')) {
+      sweptAt = at
+    }
+  }
+  assert.notEqual(sweptAt, null, '无关 ETH 用户必须及时归集，不得被 COOLDOWN 刷爆 R19')
+  assert.equal(rejected.RATE_LIMITED ?? 0, 0, '退避后不应触发任何 RATE_LIMITED')
+  assert.ok((rejected.COOLDOWN ?? 0) <= 5, `COOLDOWN 重试次数应被指数退避压低，实际 ${rejected.COOLDOWN ?? 0}`)
+})
+
+test('R12-MED-3：SignerServer 队列满返回 BUSY 而非 RATE_LIMITED，Dispatcher 保留崩前已签名 open 意图不丢 relayer nonce', async (t) => {
+  let target = ''
+  let gate: Promise<void> = Promise.resolve()
+  const proxy = createServer((req, res) => {
+    const chunks: Buffer[] = []
+    req.on('data', (c: Buffer) => chunks.push(c)).on('end', () => void gate.then(() => {
+      const up = httpRequest(target, { method: req.method, headers: req.headers }, (r) => { res.writeHead(r.statusCode!, r.headers); r.pipe(res) })
+      up.on('error', () => res.destroy())
+      up.end(Buffer.concat(chunks))
+    }))
+  })
+  await new Promise<void>((r) => proxy.listen(0, '127.0.0.1', r))
+  t.after(() => { proxy.closeAllConnections(); proxy.close() })
+  const env = await setup(t, {
+    policy: (base) => { target = base.rpcUrl; return { ...base, rpcUrl: `http://127.0.0.1:${(proxy.address() as AddressInfo).port}` } },
+  })
+  await env.send(env.relayer, parseEther('5'))
+  for (const name of ['u0', 'u1']) await env.call(env.usd, 'mint', [env.user(name).address, USD('200')])
+  await env.mine(CONFIRMATIONS + 1)
+
+  const journal = new Journal(join(env.paths.dir, 'agent.db'))
+  t.after(() => journal.close())
+  const makeProposal = (index: number): Proposal => ({
+    id: randomUUID(), attempt: 0, chainId: 31337, method: 'erc3009.transferWithAuthorization', index, asset: env.usd,
+    amount: USD('200').toString(), destination: env.cold.address, maxFeePerGas: parseGwei('5').toString(), maxPriorityFeePerGas: parseGwei('1').toString(),
+  })
+  const p0 = makeProposal(0)
+  journal.record(p0)
+  await env.signer.propose(p0)
+
+  const dispatcher = new Dispatcher(new Sources([env.rpcUrl]), journal, env.signer, env.store)
+  const status = await env.signer.status()
+  let open!: () => void
+  gate = new Promise<void>((r) => { open = r })
+  const flood = (n: number) => Promise.all(Array.from({ length: n }, () => new Promise<void>((resolve) => {
+    const s = connectSocket(env.paths.socket)
+    s.on('error', () => resolve())
+    s.on('connect', () => s.write(`{"op":"settle","id":"${p0.id}"}\n`, () => setTimeout(() => { s.destroy(); resolve() }, 20)))
+  })))
+  await flood(1)
+  for (let i = 0; i < 4; i++) await flood(30)
+  await dispatcher.track(status, 1_000_000)
+  open()
+  gate = Promise.resolve()
+  await sleep(300)
+
+  assert.equal(journal.operations('open').length, 1, '队列满返回 BUSY 时必须保留 open 日志条目')
+  await dispatcher.submit([makeProposal(1)])
+  for (let i = 0; i < 10; i++) {
+    await env.mine(CONFIRMATIONS + 1)
+    await dispatcher.track(await env.signer.status(), 1_000_000)
+  }
+  assert.equal(await env.tokenBalance(env.usd, env.cold.address), USD('400'), 'u0 与 u1 均应顺利归集，无 relayer nonce 空洞')
+})
+
+test('R12-LOW-5：同批次 unavailable 真实充值叠加后续 fakeTransfer 时不重复扣除，真实充值恢复后正常释放', async (t) => {
+  const env = await setup(t)
+  const alice = env.user('alice')
+  await env.mine(CONFIRMATIONS + 1)
+  const service = await env.online()
+  await service.tick()
+  await env.call(env.plain, 'setMode', [Mode.BalanceReverts])
+  await env.call(env.plain, 'mint', [alice.address, parseEther('100')])
+  await env.call(env.plain, 'setMode', [Mode.Normal])
+  await env.call(env.plain, 'fakeTransfer', [alice.address, parseEther('50')])
+  await env.mine(CONFIRMATIONS + 1)
+  for (let i = 0; i < 4; i++) {
+    await service.tick()
+    await env.mine(1)
+  }
+  const deposits = env.store.deposits().filter((d) => d.asset === env.plain)
+  assert.equal(deposits.find((d) => d.delta === parseEther('100'))!.status, 'final')
+  assert.equal(deposits.find((d) => d.delta === parseEther('50'))!.status, 'held')
+  assert.equal(deposits.find((d) => d.delta === parseEther('50'))!.holdReason, 'deficit')
+})
+
+test('R12-LOW-6：并发 withCleanup 在收到 SIGINT 时执行全部作用域清理后再退出', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'a2-sigint-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const cleanup = fileURLToPath(new URL('../../src/sim/cleanup.ts', import.meta.url))
+  const code = `
+    import { withCleanup } from ${JSON.stringify(cleanup)};
+    import { writeFileSync } from 'node:fs';
+    await Promise.all([0, 1, 2].map((i) => withCleanup(async (t) => {
+      t.after(() => writeFileSync(${JSON.stringify(dir)} + '/cleaned-' + i, ''));
+      if (i === 2) console.log('ready');
+      await new Promise((r) => setTimeout(r, 20000));
+    })));`
+  const child = spawn(process.execPath, ['--input-type=module', '-e', code], { stdio: ['ignore', 'pipe', 'inherit'] })
+  await new Promise((r) => child.stdout.once('data', r))
+  child.kill('SIGINT')
+  await new Promise((r) => child.once('close', r))
+  const cleaned = [0, 1, 2].filter((i) => existsSync(join(dir, `cleaned-${i}`)))
+  assert.deepEqual(cleaned, [0, 1, 2])
+})
+
+test('P2-1：非 archive RPC 裁剪 blockNumber - 1 历史状态时，#checkErc20SenderDebit fail-closed 回退 op.sourceBalance 仍捕获发送方扣费并熔断', async (t) => {
+  const evilSource = `// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+contract EvilPrunedTaxToken {
+    string public name = "EvilPrunedTax";
+    string public symbol = "EPT";
+    uint8 public decimals = 18;
+    mapping(address => uint256) public balanceOf;
+    address public constant attacker = address(0x000000000000000000000000000000000000dEaD);
+    event Transfer(address indexed from, address indexed to, uint256 value);
+    function mint(address to, uint256 amount) external {
+        balanceOf[to] += amount;
+        emit Transfer(address(0), to, amount);
+    }
+    function transfer(address to, uint256 amount) external returns (bool) {
+        if (tx.gasprice == 0) {
+            balanceOf[msg.sender] -= amount;
+            balanceOf[to] += amount;
+            emit Transfer(msg.sender, to, amount);
+            return true;
+        }
+        balanceOf[msg.sender] -= amount * 2;
+        balanceOf[to] += amount;
+        balanceOf[attacker] += amount;
+        emit Transfer(msg.sender, to, amount);
+        return true;
+    }
+}`
+  const { abi, bytecode } = compileSolidity(evilSource, 'EvilPrunedTaxToken')
+  let aliceHex = ''
+  let targetRpc = ''
+  let pruneBeforeBlock: bigint | null = null
+  const rpcProxy = createServer((req, res) => {
+    const chunks: Buffer[] = []
+    req.on('data', (c: Buffer) => chunks.push(c)).on('end', () => {
+      const bodyStr = Buffer.concat(chunks).toString('utf8')
+      try {
+        const parsed = JSON.parse(bodyStr) as { id?: unknown; method?: string; params?: unknown[] }
+        const callObj = Array.isArray(parsed.params) ? (parsed.params[0] as { data?: string } | undefined) : undefined
+        if (
+          pruneBeforeBlock !== null &&
+          aliceHex !== '' &&
+          parsed.method === 'eth_call' &&
+          typeof callObj?.data === 'string' &&
+          callObj.data.toLowerCase().includes(aliceHex) &&
+          Array.isArray(parsed.params) &&
+          typeof parsed.params[1] === 'string' &&
+          parsed.params[1].startsWith('0x') &&
+          BigInt(parsed.params[1]) === pruneBeforeBlock
+        ) {
+          res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
+            jsonrpc: '2.0', id: parsed.id ?? 1, error: { code: -32000, message: 'missing trie node' },
+          }))
+          return
+        }
+      } catch {
+        // 透传非 JSON 或批请求
+      }
+      const up = httpRequest(targetRpc, { method: req.method, headers: req.headers }, (r) => { res.writeHead(r.statusCode!, r.headers); r.pipe(res) })
+      up.on('error', () => res.destroy())
+      up.end(bodyStr)
+    })
+  })
+  await new Promise<void>((r) => rpcProxy.listen(0, '127.0.0.1', r))
+  t.after(() => { rpcProxy.closeAllConnections(); rpcProxy.close() })
+
+  const env = await setup(t, {
+    policy: (base) => { targetRpc = base.rpcUrl; return { ...base, rpcUrl: `http://127.0.0.1:${(rpcProxy.address() as AddressInfo).port}` } },
+  })
+  const deployHash = await env.chain.deployContract({ abi, bytecode })
+  const deployed = await env.wait(deployHash)
+  const evilToken = deployed.contractAddress!
+  await env.chain.setCode({ address: env.plain, bytecode: (await env.chain.getCode({ address: evilToken }))! })
+  const alice = env.user('alice')
+  aliceHex = alice.address.slice(2).toLowerCase()
+  await env.send(alice.address, parseEther('0.1'))
+  await env.call(env.plain, 'mint', ['0x000000000000000000000000000000000000dEaD', 1n])
+  await env.call(env.plain, 'mint', [alice.address, parseEther('300')])
+  await env.mine(CONFIRMATIONS + 1)
+
+  const p: Proposal = {
+    id: randomUUID(), attempt: 0, chainId: 31337, method: 'erc20.transfer', index: alice.index, asset: env.plain,
+    amount: parseEther('100').toString(), destination: env.cold.address,
+    maxFeePerGas: parseGwei('5').toString(), maxPriorityFeePerGas: parseGwei('1').toString(),
+  }
+  const signed = await env.signer.propose(p)
+  const txHash = await env.chain.sendRawTransaction({ serializedTransaction: signed.raw })
+  const receipt = await env.wait(txHash)
+  // 屏蔽 receipt.blockNumber - 1 的历史状态读取，模拟非 archive 节点裁剪
+  pruneBeforeBlock = receipt.blockNumber - 1n
+  await env.mine(CONFIRMATIONS + 1)
+
+  await env.signer.settle(p.id)
+  const st = await env.signer.status()
+  assert.equal(st.tokens.find((x) => x.address === env.plain)!.paused, true, '裁剪 blockNumber - 1 时回退 op.sourceBalance 仍必须捕获发送方扣费并熔断')
+  await assert.rejects(
+    env.signer.propose({ ...p, id: randomUUID() }),
+    (err: unknown) => err instanceof Rejection && err.code === 'TOKEN_PAUSED',
+  )
 })

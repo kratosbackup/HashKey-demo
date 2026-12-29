@@ -153,10 +153,11 @@ export class AgentService {
       alert('agent-failed', 'Agent 决策失败，本轮没有提案', { error: agentError })
       decision = { proposals: [], note: agentError }
     }
+    const nowSec = Math.floor(Date.parse(observation.now) / 1000)
     const beforeOpenIds = new Set(this.#journal.operations('open').map((o) => o.id))
     const outcome = await this.#dispatcher.submit(
       decision.proposals,
-      this.#fallback === 'scheduler' ? { maxProposals: MAX_UNTRUSTED_PROPOSALS_PER_ROUND } : undefined,
+      this.#fallback === 'scheduler' ? { maxProposals: MAX_UNTRUSTED_PROPOSALS_PER_ROUND, nowSec } : { nowSec },
     )
     const fallback = this.#fallback === 'scheduler'
       ? await this.#maybeFallback(observation, decision, outcome, agentError, beforeOpenIds)
@@ -198,7 +199,7 @@ export class AgentService {
       takeover: true,
       fallbackProposals: fallbackDecision.proposals.length,
     })
-    const fbOutcome = await this.#dispatcher.submit(fallbackDecision.proposals)
+    const fbOutcome = await this.#dispatcher.submit(fallbackDecision.proposals, { nowSec: Math.floor(Date.parse(observation.now) / 1000) })
     if ((fbOutcome.rejected.INSUFFICIENT_BALANCE ?? 0) > 0) this.#reconcileRequested = true
     const needsMore = this.#hasRemainingApproaching(observation, approaching, fallbackDecision.proposals)
       || fbOutcome.accepted === 0
@@ -330,9 +331,16 @@ export class AgentService {
     }
 
     const fallbackDecision = getPlanned()
+    const nowSec = Math.floor(Date.parse(observation.now) / 1000)
     const filtered = fallbackDecision.proposals.filter((raw) => {
-      const idx = typeof raw === 'object' && raw !== null ? (raw as { index?: unknown }).index : undefined
-      return typeof idx !== 'number' || !openIndices.has(idx)
+      if (typeof raw !== 'object' || raw === null) return true
+      const p = raw as { index?: unknown; asset?: unknown }
+      if (typeof p.index === 'number' && openIndices.has(p.index)) return false
+      if (typeof p.index === 'number' && typeof p.asset === 'string') {
+        const rej = this.#journal.rejection(p.index, p.asset)
+        if (rej && rej.retryAfter > nowSec) return false
+      }
+      return true
     })
 
     // 若因碎片化局部归集已占用本轮槽位，发出降级告警并武装确定性接管窗口，下一轮直接满批接管
@@ -359,6 +367,9 @@ export class AgentService {
       return undefined
     }
 
+    // 当前确定性调度器本身也没有可立即提交的提案（例如全部账户均处于正常冷却/退避期），不误报降级
+    if (filtered.length === 0) return undefined
+
     alert(`agent-degraded:${reason}`, 'Agent 行为降级，已自动切换至确定性调度器兜底', {
       category: 'agent-degraded',
       reason,
@@ -368,7 +379,7 @@ export class AgentService {
       ...(uncoveredApproaching.length > 0 ? { approachingIndices: uncoveredApproaching.map((a) => a.index) } : {}),
     })
 
-    const fbOutcome = await this.#dispatcher.submit(filtered)
+    const fbOutcome = await this.#dispatcher.submit(filtered, { nowSec })
     outcome.accepted += fbOutcome.accepted
     for (const [code, n] of Object.entries(fbOutcome.rejected)) {
       outcome.rejected[code] = (outcome.rejected[code] ?? 0) + n

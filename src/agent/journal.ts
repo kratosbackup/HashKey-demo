@@ -20,9 +20,42 @@ CREATE TABLE IF NOT EXISTS agent_attempts (
   raw TEXT,
   PRIMARY KEY (id, attempt)
 ) STRICT;
--- 每个账户最近一次被拒的原因，供下一轮决策参考
-CREATE TABLE IF NOT EXISTS agent_rejections (idx INTEGER NOT NULL, asset TEXT NOT NULL, code TEXT NOT NULL, PRIMARY KEY (idx, asset)) STRICT;
+-- 每个账户最近一次被拒的原因与退避状态，供下一轮决策参考
+CREATE TABLE IF NOT EXISTS agent_rejections (
+  idx INTEGER NOT NULL,
+  asset TEXT NOT NULL,
+  code TEXT NOT NULL,
+  count INTEGER NOT NULL DEFAULT 1,
+  retry_after INTEGER NOT NULL DEFAULT 0,
+  balance TEXT,
+  PRIMARY KEY (idx, asset)
+) STRICT;
 `
+
+/** 仅对由账户/链上状态导致的拒绝码设账户级退避；提案自身非法（如 DESTINATION_NOT_ALLOWED / METHOD_NOT_ALLOWED）绝不设退避，防止恶意提案毒化正常调度或降级兜底。 */
+const BACKOFF_CODES = new Set([
+  'COOLDOWN',
+  'SIMULATION_FAILED',
+  'EXPOSURE_EXCEEDED',
+  'BUDGET_EXCEEDED',
+  'TOPUP_TOO_LARGE',
+  'RELAYER_UNDERFUNDED',
+  'INSUFFICIENT_BALANCE',
+  'BELOW_MINIMUM',
+  'UNECONOMIC',
+  'TOKEN_PAUSED',
+  'COST_TOO_HIGH',
+  'GAS_LIMIT_EXCEEDED',
+])
+
+export interface AccountRejection {
+  code: string
+  count: number
+  /** 链上时间戳（秒），早于此时间时调度器跳过该 (idx, asset) 以避免耗尽 R19 配额。 */
+  retryAfter: number
+  /** 被拒时该账户的余额快照（用于余额变动后立即解除 INSUFFICIENT_BALANCE / BELOW_MINIMUM 退避）。 */
+  balance: string | null
+}
 
 export type Status = 'open' | 'settled' | 'failed' | 'suspended' | 'rejected'
 
@@ -44,6 +77,10 @@ export interface JournalAttempt {
 export class Journal extends Database {
   constructor(path: string) {
     super(path, SCHEMA)
+    const cols = new Set(this.all('PRAGMA table_info(agent_rejections)').map((r) => String(r.name)))
+    if (!cols.has('count')) this.run('ALTER TABLE agent_rejections ADD COLUMN count INTEGER NOT NULL DEFAULT 1')
+    if (!cols.has('retry_after')) this.run('ALTER TABLE agent_rejections ADD COLUMN retry_after INTEGER NOT NULL DEFAULT 0')
+    if (!cols.has('balance')) this.run('ALTER TABLE agent_rejections ADD COLUMN balance TEXT')
   }
 
   /** 登记意图。同一 (id, attempt) 已存在时不改动，返回是否为新登记。 */
@@ -61,17 +98,31 @@ export class Journal extends Database {
     })
   }
 
-  /** 被明确拒绝的 attempt 从未产生签名，可以删除；操作若没有其他签名则整体关闭。 */
-  reject(p: Proposal, code: string): void {
+  /** 被明确拒绝的 attempt 从未产生签名，可以删除；操作若没有其他签名则整体关闭，并按拒绝码记录账户退避。 */
+  reject(p: Proposal, code: string, options?: { nowSec?: number; balance?: string }): void {
     this.transaction(() => {
       this.run('DELETE FROM agent_attempts WHERE id = ? AND attempt = ? AND raw IS NULL', p.id, p.attempt)
       this.run(
         `UPDATE agent_operations SET status = 'rejected', reason = ? WHERE id = ? AND NOT EXISTS (SELECT 1 FROM agent_attempts a WHERE a.id = agent_operations.id)`,
         code, p.id,
       )
+      if (!BACKOFF_CODES.has(code)) {
+        this.run(
+          `INSERT INTO agent_rejections (idx, asset, code, count, retry_after, balance) VALUES (?, ?, ?, 0, 0, NULL)
+           ON CONFLICT (idx, asset) DO UPDATE SET code = excluded.code, count = 0, retry_after = 0, balance = NULL`,
+          p.index, p.asset, code,
+        )
+        return
+      }
+      const prev = this.rejection(p.index, p.asset)
+      const count = prev && prev.code === code ? prev.count + 1 : 1
+      const delaySec = Math.min(1_200, 60 * (1 << Math.min(count - 1, 5)))
+      const retryAfter = options?.nowSec !== undefined ? options.nowSec + delaySec : 0
+      const balance = options?.balance ?? p.amount
       this.run(
-        'INSERT INTO agent_rejections (idx, asset, code) VALUES (?, ?, ?) ON CONFLICT (idx, asset) DO UPDATE SET code = excluded.code',
-        p.index, p.asset, code,
+        `INSERT INTO agent_rejections (idx, asset, code, count, retry_after, balance) VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT (idx, asset) DO UPDATE SET code = excluded.code, count = excluded.count, retry_after = excluded.retry_after, balance = excluded.balance`,
+        p.index, p.asset, code, count, retryAfter, balance,
       )
     })
   }
@@ -94,8 +145,19 @@ export class Journal extends Database {
     }))
   }
 
+  rejection(index: number, asset: string): AccountRejection | null {
+    const r = this.get('SELECT code, count, retry_after, balance FROM agent_rejections WHERE idx = ? AND asset = ?', index, asset)
+    if (!r) return null
+    return {
+      code: String(r.code),
+      count: Number(r.count ?? 0),
+      retryAfter: Number(r.retry_after ?? 0),
+      balance: r.balance === null || r.balance === undefined ? null : String(r.balance),
+    }
+  }
+
   lastRejection(index: number, asset: string): string | null {
-    return (this.get('SELECT code FROM agent_rejections WHERE idx = ? AND asset = ?', index, asset)?.code as string | undefined) ?? null
+    return this.rejection(index, asset)?.code ?? null
   }
 }
 

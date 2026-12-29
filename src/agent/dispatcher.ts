@@ -35,22 +35,22 @@ export class Dispatcher {
     if (ledger) this.#ledger = ledger
   }
 
-  async submit(proposals: unknown[], options?: { maxProposals?: number }): Promise<Outcome> {
+  async submit(proposals: unknown[], options?: { maxProposals?: number; nowSec?: number }): Promise<Outcome> {
     const outcome: Outcome = { accepted: 0, rejected: {} }
     const list = options?.maxProposals !== undefined ? proposals.slice(0, options.maxProposals) : proposals
     for (const raw of list) {
-      const code = await this.#submitOne(raw)
+      const code = await this.#submitOne(raw, options?.nowSec)
       if (code === null) outcome.accepted++
       else {
         outcome.rejected[code] = (outcome.rejected[code] ?? 0) + 1
-        // 一旦触及签名机 R19 限流立即中止本轮剩余提交，避免垃圾提案继续空耗配额或塞满日志
-        if (code === 'RATE_LIMITED') break
+        // 一旦触及签名机 R19 限流或队列满（BUSY）立即中止本轮剩余提交，避免垃圾提案继续空耗配额或塞满日志
+        if (code === 'RATE_LIMITED' || code === 'BUSY') break
       }
     }
     return outcome
   }
 
-  async #submitOne(raw: unknown): Promise<string | null> {
+  async #submitOne(raw: unknown, nowSec?: number): Promise<string | null> {
     const parsed = proposalSchema.safeParse(raw)
     try {
       // 格式非法或与已登记内容冲突的，照样交给签名机裁决，但不进日志
@@ -60,7 +60,7 @@ export class Dispatcher {
       }
       this.#journal.record(parsed.data)
       crashpoint('agent:after-intent')
-      return await this.#sign(parsed.data)
+      return await this.#sign(parsed.data, 0, nowSec)
     } catch (err) {
       if (err instanceof Rejection) return err.code
       alert('agent-submit', '提交提案失败，稍后重试', { error: errorMessage(err) })
@@ -74,7 +74,7 @@ export class Dispatcher {
   }
 
   /** 请求签名、落盘、广播；对同一 attempt 可以安全地重复执行。返回拒绝码，成功为 null。 */
-  async #sign(p: Proposal, depth = 0): Promise<string | null> {
+  async #sign(p: Proposal, depth = 0, nowSec?: number): Promise<string | null> {
     try {
       const signed = await this.#signer.propose(p)
       crashpoint('agent:before-store-signature')
@@ -85,6 +85,11 @@ export class Dispatcher {
       return null
     } catch (err) {
       if (!(err instanceof Rejection) || err.code === 'INTERNAL') throw err
+      if (err.code === 'BUSY') {
+        // IPC 请求队列满属于瞬态拒绝（请求尚未进入签名机状态机，无法判断崩前是否已签出），绝不得丢弃 open 日志条目标记为 rejected
+        alert(`signer-busy:${p.id}`, '签名机请求队列已满，保留未决操作稍后重试', { id: p.id, attempt: p.attempt })
+        return err.code
+      }
       if (err.code === 'RATE_LIMITED') {
         // 签名机已对当前 open/reorged 崩溃恢复重放豁免 R19；凡返回 RATE_LIMITED 者必未被签名机签发，
         // 必须立刻清理未签名意图（raw IS NULL），防止不可信 Agent 垃圾提案以 open 状态永久毒化 Journal。
@@ -107,7 +112,7 @@ export class Dispatcher {
         next.destination = latest.destination.address
         this.#journal.record(next)
         if (depth < 2) {
-          const code = await this.#sign(next, depth + 1)
+          const code = await this.#sign(next, depth + 1, nowSec)
           if (code === 'NEEDS_GAS' && next.method === 'erc20.transfer') {
             await this.#requestRemedialTopUp(next)
           }
@@ -115,8 +120,19 @@ export class Dispatcher {
         }
         return err.code
       }
-      this.#journal.reject(p, err.code)
+      const ts = nowSec ?? (await this.#latestTimestamp())
+      const balance = this.#ledger?.balance(p.index, p.asset)?.toString()
+      this.#journal.reject(p, err.code, { nowSec: ts, ...(balance !== undefined ? { balance } : {}) })
       return err.code
+    }
+  }
+
+  async #latestTimestamp(): Promise<number> {
+    try {
+      const block = await this.#sources.primary.getBlock({ blockTag: 'latest' })
+      return Number(block.timestamp)
+    } catch {
+      return Math.floor(Date.now() / 1000)
     }
   }
 
@@ -128,7 +144,8 @@ export class Dispatcher {
       const ok = await this.#isolated(op, async () => {
         if (op.status === 'suspended' || (await this.#blockHash(op.blockNumber!)) !== op.blockHash) await this.#settle(op, status, cursor)
       })
-      if (!ok) recheckFailed = true
+      // 仅对已结算/已失败的真实重组复查失败触发全局暂停；suspended 操作不持有未决 relayer nonce，单币异常不得拖死其他健康资产
+      if (!ok && op.status !== 'suspended') recheckFailed = true
     }
     // 先推进补气操作再推进归集操作：补气在当前轮结算后，同地址在途 erc20.transfer 可在同一轮立即加价替换
     const open = this.#journal.operations('open').sort((a, b) => {

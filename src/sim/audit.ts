@@ -1,4 +1,4 @@
-import { parseEventLogs, type Address, type Hash } from 'viem'
+import { parseEventLogs, type Address, type Hash, type Hex } from 'viem'
 import { tokenAbi } from '../../tests/harness.ts'
 import { connect, mapLimit } from '../shared/chain.ts'
 import { SLA_WARN_HOURS } from '../shared/sla.ts'
@@ -50,7 +50,8 @@ export async function audit(world: World, fromBlock: number): Promise<Audit> {
     transactions++
     ownHashes.push(tx.hash)
     const receipt = await client.getTransactionReceipt({ hash: tx.hash })
-    feesWei += receipt.gasUsed * receipt.effectiveGasPrice
+    const l1Fee = BigInt((receipt as { l1Fee?: Hex }).l1Fee ?? 0)
+    feesWei += receipt.gasUsed * receipt.effectiveGasPrice + l1Fee
     if (receipt.status !== 'success' || tx.value === 0n) continue
     if (!allowed.has(tx.to?.toLowerCase() ?? '')) nativeOut += tx.value
     if (tx.to?.toLowerCase() === cold) {
