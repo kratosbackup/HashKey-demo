@@ -59,7 +59,7 @@ method   = "native.transfer" | "erc20.transfer" | "erc3009.transferWithAuthoriza
 | 编号 | 规则 | 数值 | 错误码 | 防什么 | 去掉它会怎样 |
 | --- | --- | --- | --- | --- | --- |
 | R8 | 静态单价硬顶 | 50 / 2 gwei | `FEE_TOO_HIGH` | 假 gas 报价诱导的极端出价 | 一笔交易就能花光日预算 |
-| R8b | 相对链上 `baseFee` 的动态市场溢价护栏（可选）：新操作（`attempt=0`）`maxFeePerGas` 不超过 `max(baseFee × 3 + tip, baseFee + 5 gwei)`；加价替换（`attempt>0`）及对在途 `open erc20.transfer` 的补救性 `gas.topUp` 放宽至 `max(动态上限, ceil(prevMaxFee × 1.25))`（仍受 R8 硬顶约束） | 3× / +5 gwei | `FEE_ABOVE_MARKET` | 低油价时（如 `2 gwei`）被假预报或部分失陷 LLM 诱导报出 `50 gwei` 天价，导致 `gas.topUp` 与预算占用膨胀 10 倍以上 | 虽仍不破最坏上界 `L`，但低油价时的日常/部分被骇损耗与预算锁定会被放大数倍 |
+| R8b | 相对链上 `baseFee` 的动态市场溢价护栏（可选）：`maxFeePerGas` 不超过 `max(baseFee × 3 + tip, baseFee + 5 gwei)`；仅当授权冷地址已变更（`last.destination !== cold`）引发加价替换或触发对应在途 `open erc20.transfer` 的补救性 `gas.topUp` 时，放宽至 `max(动态上限, ceil(prevMaxFee × 1.25))`（同冷地址替换与 `gas.topUp` 自身替换严禁突破动态上限，全部仍受 R8 硬顶约束） | 3× / +5 gwei | `FEE_ABOVE_MARKET` | 低油价时（如 `1–2 gwei`）被假预报或失陷 LLM 诱导报出 `50 gwei` 天价，或借单轮 `attempt 0..N` 棘轮绕过市场上限膨胀 `gas.topUp` 与预算占用 | 虽仍不破最坏上界 `L`，但低油价时的日常/部分被骇损耗与预算锁定会被放大 8–10 倍 |
 | R9 | 单价不低于当前 base fee | — | `FEE_TOO_LOW` | 用上不了链的低价交易占住 relayer 的 nonce | 不损失资金，但后面所有归集都被堵住 |
 | R10 | gas 用量上限 | 60k–160k | `GAS_LIMIT_EXCEEDED` | 耗尽 gas 的代币 | 单笔手续费由代币合约决定 |
 | R11 | 单笔总手续费上限，含 L1 费用 | 0.006 ETH | `COST_TOO_HIGH` | L2 上 L1 数据费暴涨 | R8 与 R10 都管不到 L1 费用 |
@@ -74,7 +74,7 @@ method   = "native.transfer" | "erc20.transfer" | "erc3009.transferWithAuthoriza
 | R15 | 充值地址自付手续费的滑动 24 小时总额 | 0.03 ETH | `BUDGET_EXCEEDED` | 同上，但付款人是充值地址 | 用户充进来的原生币没有总额保护，而且不经过 relayer，R14 看不到 |
 | R16 | 单次补 gas 与单地址 24 小时补 gas 上限 | 0.006 / 0.012 ETH | `TOPUP_TOO_LARGE`、`BUDGET_EXCEEDED` | 反复索要 gas | 一个地址可以独占整个 relayer 预算 |
 | R17 | 预算占用到得出结论后再过 24 小时才释放 | — | — | 跨零点双倍消费；压住签名不广播，等预算释放后集中上链 | 24 小时内的实际支出可以达到预算的数倍 |
-| R18 | 同一地址、资产、方法的冷却期 | 1200 秒 | `COOLDOWN` | 把一笔余额拆成许多笔 | 仍有 R14、R15 兜底，但预算会在几分钟内耗尽，之后全天无法归集 |
+| R18 | 同一地址、资产、方法的冷却期（对符合 R25 的同地址同资产在途 `open erc20.transfer` 补救性 `gas.topUp` 豁免冷却期，仍受 `GAS_NOT_NEEDED`/R8b/R14/R16/R20 与单一 `open` 槽位约束，不改变 `L`） | 1200 秒 | `COOLDOWN` | 把一笔余额拆成许多笔；同时避免费用上涨或冷地址轮换后补救性补气被冷却期阻塞引发重试风暴 | 仍有 R14、R15 兜底，但预算会在几分钟内耗尽，或补救性补气在冷却期内反覆重試消耗 R19 配额 |
 | R19 | 每小时受理的提案数，含被拒与已结案操作的重放（仅豁免当前 `open`/`reorged` 未决操作精确 `(id, attempt)` 的崩溃恢复重放）；IPC 层另对连接数、队列深度及非 `propose` 端点限流 | 60 | `RATE_LIMITED` | 提案洪泛、重放旧请求与 IPC 断线洪泛耗尽 CPU/队列，同时不阻断崩溃恢复 | 不损失资金，但会拖垮签名机与它的 RPC，或误伤崩溃恢复 |
 
 R17 是滑动窗口能否成立的关键。只按签名时间滚动不够：昨天签好、压住不发的交易，今天仍可以上链。因此未得出结论的操作无论多久都占用预算，时钟也只进不退。

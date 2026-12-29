@@ -97,7 +97,7 @@ make redteam ATTACKER_PROMPT_FILE=prompt.txt
 
 - [THREAT_MODEL.md](THREAT_MODEL.md)：资产、信任边界、攻击者能力、安全不变量与对应的属性测试
 - [POLICY.md](POLICY.md)：策略规则语言、完整规则集、每条防什么与去掉的后果、完备性论证
-- [X402.md](X402.md)：Part C 的攻击复现与根因、买方防护、对 x402 规范的修改提案
+- [X402.md](X402.md)：Part C 的攻击复现与根因、买方防护、对 x402 规范的修改提案，独立导览入口见 [x402/README.md](x402/README.md)（同目录软链接 [x402/X402.md](x402/X402.md)）
 - [docs/PART_B.md](docs/PART_B.md)：Part B 设计、`T` 与 `H` 的论证、需求与测试对照、已知局限
 - [AUDIT.md](AUDIT.md)：第一版代码的安全审计报告（A1），独立审计区索引见 [audit/README.md](audit/README.md)，本地只读基线快照见 [audit/a1-baseline/](audit/a1-baseline/)（GitHub [`37e604a`](https://github.com/kratosbackup/HashKey-demo/tree/37e604ac841b25f7003c99c43afc02d48f7c23f2)）
 - [docs/DESIGN.md](docs/DESIGN.md)：信任边界、免 gas 方案论证、崩溃安全、需求与测试对照、A1 缺陷根治对照、已知局限

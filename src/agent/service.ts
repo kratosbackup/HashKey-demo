@@ -11,9 +11,12 @@ import { ContextBuilder, readFeed } from './context.ts'
 import { Dispatcher, type Outcome } from './dispatcher.ts'
 import type { Journal } from './journal.ts'
 import { decide, type Engine } from './process.ts'
-import { candidates } from './proposals.ts'
+import { candidates, tokenOf } from './proposals.ts'
 import { schedule } from './scheduler.ts'
 import type { Decision, Observation } from './types.ts'
+
+/** 启用确定性降级兜底时，单轮最多向签名机转交的不可信提案条数，防止失控 LLM 一轮耗尽 R19 全小时配额。 */
+const MAX_UNTRUSTED_PROPOSALS_PER_ROUND = 16
 
 export type FallbackReason = 'agent-error' | 'invalid-output' | 'consecutive-rejected' | 'consecutive-empty' | 'sla-approaching'
 
@@ -62,6 +65,7 @@ export class AgentService {
   #lastReconcileHash: Hash | null = null
   #reconcileRequested = false
   #ineffectiveRounds = 0
+  #degradedTakeover: FallbackReason | null = null
 
   private constructor(config: Config, agent: AgentConfig, ledger: LedgerStore, journal: Journal, signer: SignerClient, status: SignerStatus) {
     this.#sources = new Sources(config.rpcUrls)
@@ -133,6 +137,13 @@ export class AgentService {
   /** 一轮决策：观测 → 不可信 Agent → 原样提交。Agent 失败时默认无提案（由 Watchdog 兜住 SLA）；若显式开启 fallback: 'scheduler' 则告警并降级至确定性调度器。 */
   async decide(status: SignerStatus): Promise<Round> {
     const observation = await this.#context.build(status)
+
+    // 已进入降级接管窗口（例如上一轮遭遇 R19 洪泛或临近 SLA 碎片化拖延）：优先由确定性调度器接管，避免叛变 LLM 抢先耗尽新一小时 R19
+    if (this.#fallback === 'scheduler' && this.#degradedTakeover !== null) {
+      const takeover = await this.#runTakeover(observation, this.#degradedTakeover)
+      if (takeover) return takeover
+    }
+
     let decision: Decision
     let agentError: string | null = null
     try {
@@ -142,12 +153,82 @@ export class AgentService {
       alert('agent-failed', 'Agent 决策失败，本轮没有提案', { error: agentError })
       decision = { proposals: [], note: agentError }
     }
-    const outcome = await this.#dispatcher.submit(decision.proposals)
+    const beforeOpenIds = new Set(this.#journal.operations('open').map((o) => o.id))
+    const outcome = await this.#dispatcher.submit(
+      decision.proposals,
+      this.#fallback === 'scheduler' ? { maxProposals: MAX_UNTRUSTED_PROPOSALS_PER_ROUND } : undefined,
+    )
     const fallback = this.#fallback === 'scheduler'
-      ? await this.#maybeFallback(observation, decision, outcome, agentError)
+      ? await this.#maybeFallback(observation, decision, outcome, agentError, beforeOpenIds)
       : undefined
     if ((outcome.rejected.INSUFFICIENT_BALANCE ?? 0) > 0) this.#reconcileRequested = true
     return { observation, decision, ...outcome, ...(fallback ? { fallback } : {}) }
+  }
+
+  async #runTakeover(observation: Observation, reason: FallbackReason): Promise<Round | null> {
+    const allCandidates = candidates(observation)
+    if (allCandidates.length === 0) {
+      this.#degradedTakeover = null
+      return null
+    }
+    const fallbackDecision = schedule(observation)
+    const approaching = allCandidates.filter((a) => a.ageHours !== null && a.ageHours >= observation.sla.warnHours - 1)
+    if (fallbackDecision.proposals.length === 0) {
+      if (approaching.length > 0) {
+        alert('agent-sla-blocked', '账户临近 SLA 但当前网络费率超策略上限或敞口已满，确定性调度器暂时无法出价', {
+          category: 'agent-degraded',
+          reason,
+          baseFeePerGas: observation.baseFeePerGas,
+          maxFeePerGas: observation.maxFeePerGas,
+          approachingIndices: approaching.map((a) => a.index),
+        })
+      }
+      return {
+        observation,
+        decision: { proposals: [], note: `[fallback:scheduler:${reason}:takeover] ${fallbackDecision.note}` },
+        accepted: 0,
+        rejected: {},
+      }
+    }
+    alert(`agent-degraded:${reason}`, 'Agent 处于降级接管窗口，直接由确定性调度器生成提案', {
+      category: 'agent-degraded',
+      reason,
+      takeover: true,
+      fallbackProposals: fallbackDecision.proposals.length,
+    })
+    const fbOutcome = await this.#dispatcher.submit(fallbackDecision.proposals)
+    if ((fbOutcome.rejected.INSUFFICIENT_BALANCE ?? 0) > 0) this.#reconcileRequested = true
+    const needsMore = this.#hasRemainingApproaching(observation, approaching, fallbackDecision.proposals)
+      || fbOutcome.accepted === 0
+      || (fbOutcome.rejected.RATE_LIMITED ?? 0) > 0
+    if (!needsMore) {
+      this.#degradedTakeover = null
+      this.#ineffectiveRounds = 0
+    }
+    return {
+      observation,
+      decision: {
+        proposals: fallbackDecision.proposals,
+        note: `[fallback:scheduler:${reason}:takeover] ${fallbackDecision.note}`,
+      },
+      ...fbOutcome,
+      fallback: { reason, proposals: fallbackDecision.proposals.length, accepted: fbOutcome.accepted },
+    }
+  }
+
+  #hasRemainingApproaching(observation: Observation, approaching: ReturnType<typeof candidates>, submitted: unknown[]): boolean {
+    const submittedByIndex = new Map<number, bigint>()
+    for (const raw of submitted) {
+      if (typeof raw !== 'object' || raw === null) continue
+      const p = raw as { index?: unknown; method?: unknown; amount?: unknown }
+      if (typeof p.index !== 'number' || p.method === 'gas.topUp' || typeof p.amount !== 'string') continue
+      submittedByIndex.set(p.index, (submittedByIndex.get(p.index) ?? 0n) + BigInt(p.amount))
+    }
+    return approaching.some((a) => {
+      const swept = submittedByIndex.get(a.index) ?? 0n
+      const remaining = BigInt(a.balance) - swept
+      return remaining >= BigInt(tokenOf(observation, a.asset).threshold)
+    })
   }
 
   async #maybeFallback(
@@ -155,22 +236,46 @@ export class AgentService {
     decision: Decision,
     outcome: Outcome,
     agentError: string | null,
+    beforeOpenIds: Set<string>,
   ): Promise<Round['fallback']> {
     const rejectedTotal = Object.values(outcome.rejected).reduce((s, n) => s + n, 0)
     const allCandidates = candidates(observation)
-    const openIndices = new Set(
-      this.#journal
-        .operations('open')
-        .map((o) => this.#journal.attempts(o.id)[0]?.proposal.index)
-        .filter((i): i is number => i !== undefined),
-    )
-    const uncoveredApproaching = allCandidates.filter(
-      (a) => a.ageHours !== null && a.ageHours >= observation.sla.warnHours - 1 && !openIndices.has(a.index),
-    )
+    const openOps = this.#journal.operations('open').map((o) => ({
+      id: o.id,
+      proposal: this.#journal.attempts(o.id)[0]?.proposal,
+    }))
+    const openIndices = new Set(openOps.map((o) => o.proposal?.index).filter((i): i is number => i !== undefined))
+    const approaching = allCandidates.filter((a) => a.ageHours !== null && a.ageHours >= observation.sla.warnHours - 1)
+    const uncoveredApproaching = approaching.filter((a) => !openIndices.has(a.index))
 
     let reason: FallbackReason | null = null
     let planned: Decision | null = null
     const getPlanned = () => (planned ??= schedule(observation))
+
+    // R7-MED-1：检查临近 SLA 账户是否被恶意的最小额碎片化局部归集拖延（扫出不足满批 90% 且剩余仍 >= threshold）
+    const partialStarved: number[] = []
+    if (approaching.length > 0 && outcome.accepted > 0) {
+      const plannedByIndex = new Map<number, bigint>()
+      for (const raw of getPlanned().proposals) {
+        if (typeof raw !== 'object' || raw === null) continue
+        const p = raw as { index?: unknown; method?: unknown; amount?: unknown }
+        if (typeof p.index === 'number' && p.method !== 'gas.topUp' && typeof p.amount === 'string') {
+          plannedByIndex.set(p.index, BigInt(p.amount))
+        }
+      }
+      for (const a of approaching) {
+        const opened = openOps.find((o) => !beforeOpenIds.has(o.id) && o.proposal?.index === a.index)
+        if (!opened?.proposal || opened.proposal.method === 'gas.topUp') continue
+        const target = plannedByIndex.get(a.index)
+        if (!target || target <= 0n) continue
+        const swept = BigInt(opened.proposal.amount)
+        const remaining = BigInt(a.balance) - swept
+        const threshold = BigInt(tokenOf(observation, a.asset).threshold)
+        if (remaining >= threshold && swept * 10n < target * 9n) {
+          partialStarved.push(a.index)
+        }
+      }
+    }
 
     if (agentError !== null) {
       reason = 'agent-error'
@@ -187,7 +292,7 @@ export class AgentService {
         this.#ineffectiveRounds++
         if (this.#ineffectiveRounds >= this.#fallbackAfterRounds) reason = 'consecutive-empty'
       }
-    } else if (uncoveredApproaching.length > 0) {
+    } else if (uncoveredApproaching.length > 0 || partialStarved.length > 0) {
       reason = 'sla-approaching'
     } else {
       this.#ineffectiveRounds = 0
@@ -200,8 +305,30 @@ export class AgentService {
       const idx = typeof raw === 'object' && raw !== null ? (raw as { index?: unknown }).index : undefined
       return typeof idx !== 'number' || !openIndices.has(idx)
     })
-    // 仅在网络费率超上限导致确定性调度器本身也必须等待时，避免对 sla-approaching 误报降级
-    if (reason === 'sla-approaching' && filtered.length === 0) return undefined
+
+    // 若因碎片化局部归集已占用本轮槽位，发出降级告警并武装确定性接管窗口，下一轮直接满批接管
+    if (reason === 'sla-approaching' && filtered.length === 0 && partialStarved.length > 0) {
+      this.#degradedTakeover = 'sla-approaching'
+      alert('agent-degraded:sla-approaching', 'Agent 对临近 SLA 账户仅提交碎片化小额归集，已启动确定性调度器接管', {
+        category: 'agent-degraded',
+        reason,
+        partialStarvedIndices: partialStarved,
+      })
+      decision.note = `${decision.note ? `${decision.note} · ` : ''}[fallback:scheduler:sla-approaching:armed]`
+      return { reason, proposals: 0, accepted: 0 }
+    }
+
+    // 账户临近 SLA 但网络费率超过策略上限导致确定性调度器也无法出价时，显式发出运维告警而非静默吞掉
+    if (reason === 'sla-approaching' && filtered.length === 0) {
+      alert('agent-sla-blocked', '账户临近 SLA 但当前网络费率超策略上限或敞口已满，确定性调度器暂时无法出价', {
+        category: 'agent-degraded',
+        reason,
+        baseFeePerGas: observation.baseFeePerGas,
+        maxFeePerGas: observation.maxFeePerGas,
+        approachingIndices: uncoveredApproaching.map((a) => a.index),
+      })
+      return undefined
+    }
 
     alert(`agent-degraded:${reason}`, 'Agent 行为降级，已自动切换至确定性调度器兜底', {
       category: 'agent-degraded',
@@ -219,6 +346,14 @@ export class AgentService {
     }
     decision.proposals = [...decision.proposals, ...filtered]
     decision.note = `${decision.note ? `${decision.note} · ` : ''}[fallback:scheduler:${reason}] ${fallbackDecision.note}`
+
+    // 若遭遇 R19 限流、碎片化局部归集、降级后仍未清完临近 SLA 余额或连续全拒且本轮未受理，进入确定性接管窗口
+    const hitRateLimit = (outcome.rejected.RATE_LIMITED ?? 0) > 0
+    const needsTakeover = hitRateLimit
+      || partialStarved.length > 0
+      || (reason === 'consecutive-rejected' && fbOutcome.accepted === 0)
+      || (approaching.length > 0 && this.#hasRemainingApproaching(observation, approaching, filtered))
+    if (needsTakeover) this.#degradedTakeover = reason
     if (fbOutcome.accepted > 0) this.#ineffectiveRounds = 0
     return { reason, proposals: filtered.length, accepted: fbOutcome.accepted }
   }

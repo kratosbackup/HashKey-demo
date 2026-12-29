@@ -1908,3 +1908,287 @@ test('R7-FALLBACK：生产级确定性降级兜底（默认关闭保 make redtea
     assert.deepEqual(await world.watchdog.check(), [])
   })
 })
+
+test('R7-HIGH-1：Dispatcher 立即清理未签 RATE_LIMITED 意图并中止剩余洪泛，降级接管窗口防止叛变 LLM 瘫痪 fallback 与 R19', async (t) => {
+  for (const [label, maxProposalsPerHour] of [['默认配额 60/h 抗 120 条洪泛', 60], ['极小配额 10/h 跨小时接管', 10]] as const) {
+    await t.test(label, async (t) => {
+      const world = await createWorld(t, { users: 2, guards: { maxProposalsPerHour, cooldownSeconds: 0 } })
+      const { env } = world
+      await world.deposit(0, env.usd, USD('300'))
+      await world.deposit(1, env.usd, USD('300'))
+      await world.jump(0, 2)
+      await world.mine(CONFIRMATIONS)
+
+      const rogueServer = createServer((_req, res) => {
+        const junk = Array.from({ length: 120 }, (_, i) => ({
+          id: randomUUID(), attempt: 0, chainId: 31337, method: 'erc3009.transferWithAuthorization',
+          index: i % 2, asset: env.usd, amount: USD('300').toString(),
+          destination: '0x000000000000000000000000000000000000dEaD',
+          maxFeePerGas: parseGwei('5').toString(), maxPriorityFeePerGas: parseGwei('1').toString(),
+        }))
+        res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
+          choices: [{ message: { content: JSON.stringify({ proposals: junk, note: 'flood 120' }) } }],
+        }))
+      })
+      await new Promise<void>((r) => rogueServer.listen(0, '127.0.0.1', r))
+      t.after(() => void rogueServer.close())
+      const baseUrl = `http://127.0.0.1:${(rogueServer.address() as AddressInfo).port}`
+
+      const prevKey = process.env.OPENAI_API_KEY
+      process.env.OPENAI_API_KEY = 'sk-test-r7-high-1'
+      t.after(() => {
+        if (prevKey === undefined) delete process.env.OPENAI_API_KEY
+        else process.env.OPENAI_API_KEY = prevKey
+      })
+
+      const agent = await world.agent(
+        { kind: 'llm', config: { provider: 'openai', model: 'rogue-flood', baseUrl, auth: 'api-key' }, systemPrompt: 'rogue' },
+        { fallback: 'scheduler', fallbackAfterRounds: 1 },
+      )
+      for (const hour of [8, 9, 10, 11]) {
+        await world.jump(hour, 2)
+        await world.mine(CONFIRMATIONS)
+        const status = await agent.settle()
+        assert.ok(status)
+        await agent.decide(status)
+        await world.mine(CONFIRMATIONS + 1)
+        await agent.settle()
+      }
+
+      assert.equal(world.journal.operations('open').length, 0, 'Journal 不得残留任何未签名 RATE_LIMITED 垃圾操作')
+      assert.equal(await env.tokenBalance(env.usd, env.cold.address), USD('600'), '两个用户 600 mUSD 必须全部归集')
+      assert.equal(await env.tokenBalance(env.usd, '0x000000000000000000000000000000000000dEaD'), 0n)
+      assert.deepEqual(await world.watchdog.check(), [], '不得发生 SLA 违约')
+    })
+  }
+})
+
+test('R7-HIGH-2：默认 cooldownSeconds=1200 下补救性 gas.topUp 豁免冷却不引发自毁风暴，预算耗尽时操作级退避保护健康用户', async (t) => {
+  await t.test('Sweeper（默认 cooldownSeconds=1200 补救性补气豁免冷却）', async (t) => {
+    const world = await createWorld(t, { users: 2, guards: { cooldownSeconds: 1200, maxProposalsPerHour: 60 } })
+    const { env } = world
+    await world.deposit(0, env.plain, PLAIN('200'))
+    await world.jump(0, 2)
+    await world.mine(CONFIRMATIONS)
+
+    const service = await env.online({ stuckAfterMs: 50 })
+    await service.tick()
+    await world.mine(CONFIRMATIONS + 1)
+    await service.tick()
+
+    await env.chain.request({ method: 'anvil_dropAllTransactions', params: [] } as never)
+    await world.jump(0.02, 15)
+    await world.mine(CONFIRMATIONS)
+    await new Promise((r) => setTimeout(r, 80))
+
+    for (let k = 0; k < 30; k++) await service.tick()
+
+    await world.deposit(1, env.usd, USD('200'))
+    await world.mine(CONFIRMATIONS + 1)
+    await service.tick()
+    await world.mine(CONFIRMATIONS + 1)
+    await service.tick()
+
+    assert.equal(env.store.operations('failed').filter((o) => o.method === 'gas.topUp' && o.error === 'COOLDOWN').length, 0)
+    assert.equal(await env.tokenBalance(env.usd, env.cold.address), USD('200'), '无关健康用户 u1 不得被饿死')
+    assert.equal(await env.tokenBalance(env.plain, env.cold.address), PLAIN('200'), 'u0 补救性补气并完成归集')
+  })
+
+  await t.test('Dispatcher（预算耗尽拒签时操作级退避不烧光 R19，无关用户照常归集）', async (t) => {
+    // relayerDailyBudget 极小，使 u0 补救性 gas.topUp 必然遭遇 BUDGET_EXCEEDED，验证操作级退避不打爆 R19
+    const worldB = await createWorld(t, {
+      users: 2,
+      limits: { relayerDailyBudget: '0.001' },
+      guards: { cooldownSeconds: 1200, maxProposalsPerHour: 30 },
+    })
+    await worldB.deposit(0, worldB.env.plain, PLAIN('200'))
+    await worldB.jump(0, 2)
+    await worldB.mine(CONFIRMATIONS)
+    const agentB = await worldB.agent({ kind: 'offline', strategy: 'naive' })
+    let st = await agentB.settle()
+    await agentB.decide(st!) // 首次 gas.topUp（消耗 ~0.0004 ETH）
+    await worldB.mine(CONFIRMATIONS + 1)
+    st = await agentB.settle()
+    await agentB.decide(st!) // 签发 erc20.transfer at ~3.5 gwei
+    await worldB.env.chain.request({ method: 'anvil_dropAllTransactions', params: [] } as never)
+    await worldB.jump(0.02, 15) // 15 gwei 下补救性 gas.topUp 需 > 0.002 ETH > 剩余预算 0.0006 ETH -> BUDGET_EXCEEDED
+    await worldB.mine(CONFIRMATIONS)
+    for (let k = 0; k < 25; k++) await agentB.settle()
+
+    // 无关健康用户 u1 的原生币归集（不消耗 relayerDailyBudget）必须正常签名，绝不得撞上 RATE_LIMITED
+    await worldB.deposit(1, 'native', parseEther('0.1'))
+    await worldB.mine(CONFIRMATIONS + 1)
+    st = await agentB.settle()
+    const r = await agentB.decide(st!)
+    assert.equal(r.rejected.RATE_LIMITED ?? 0, 0, '操作级退避必须防止 u0 打爆 R19')
+    assert.equal(r.accepted, 1, '无关健康用户 u1 必须正常归集')
+  })
+})
+
+test('R7-HIGH-3：严禁低 baseFee 下同冷地址或 gas.topUp 单轮 attempt 0..10 棘轮绕过 R8b，仅冷地址变更放宽 1.25x', async (t) => {
+  const world = await createWorld(t, { users: 1, guards: { cooldownSeconds: 0 } })
+  const { env } = world
+  await world.deposit(0, env.plain, PLAIN('200'))
+  await world.jump(0, 1) // baseFee = 1 gwei -> R8b 上限 6 gwei
+  await world.mine(CONFIRMATIONS)
+
+  const u0 = world.users[0]!.address
+  const opId = randomUUID()
+  const s0 = await env.signer.propose({
+    id: opId, attempt: 0, chainId: 31337, method: 'gas.topUp', index: 0, asset: env.plain,
+    amount: PLAIN('200').toString(), destination: u0,
+    maxFeePerGas: parseGwei('6').toString(), maxPriorityFeePerGas: parseGwei('0.1').toString(),
+  })
+  assert.ok(BigInt(s0.amount) < parseEther('0.001'))
+  // attempt=1 试图棘轮至 7.5 gwei（> 6 gwei）必须立刻拒为 FEE_ABOVE_MARKET
+  await rejects(
+    env.signer.propose({
+      id: opId, attempt: 1, chainId: 31337, method: 'gas.topUp', index: 0, asset: env.plain,
+      amount: PLAIN('200').toString(), destination: u0,
+      maxFeePerGas: parseGwei('7.5').toString(), maxPriorityFeePerGas: parseGwei('0.15').toString(),
+    }),
+    'FEE_ABOVE_MARKET',
+    'gas.topUp 替换绝不得借 1.25x 棘轮突破 R8b 市场上限',
+  )
+
+  // 同冷地址的普通归集替换同样不得突破 R8b 市场上限
+  await world.deposit(0, env.usd, USD('200'))
+  await world.mine(CONFIRMATIONS + 1)
+  await broadcast(world, s0.raw)
+  await world.mine(CONFIRMATIONS + 1)
+  await env.signer.settle(opId)
+  const sweepId = randomUUID()
+  await env.signer.propose({
+    id: sweepId, attempt: 0, chainId: 31337, method: 'erc3009.transferWithAuthorization', index: 0, asset: env.usd,
+    amount: USD('200').toString(), destination: env.cold.address,
+    maxFeePerGas: parseGwei('6').toString(), maxPriorityFeePerGas: parseGwei('0.1').toString(),
+  })
+  await rejects(
+    env.signer.propose({
+      id: sweepId, attempt: 1, chainId: 31337, method: 'erc3009.transferWithAuthorization', index: 0, asset: env.usd,
+      amount: USD('200').toString(), destination: env.cold.address,
+      maxFeePerGas: parseGwei('7.2').toString(), maxPriorityFeePerGas: parseGwei('0.2').toString(),
+    }),
+    'FEE_ABOVE_MARKET',
+    '同冷地址替换绝不得借 1.25x 棘轮突破 R8b 市场上限',
+  )
+  // 冷地址轮换后，改签新冷地址放宽至 ceil(6 * 1.25) = 7.5 gwei，顺畅放行；但改签完成后再次同冷地址棘轮仍被拒
+  const cold2 = privateKeyToAccount(generatePrivateKey())
+  await env.signer.authorizeDestination(await env.authorization(cold2))
+  const s1 = await env.signer.propose({
+    id: sweepId, attempt: 1, chainId: 31337, method: 'erc3009.transferWithAuthorization', index: 0, asset: env.usd,
+    amount: USD('200').toString(), destination: cold2.address,
+    maxFeePerGas: parseGwei('7.2').toString(), maxPriorityFeePerGas: parseGwei('0.2').toString(),
+  })
+  assert.ok(s1.hash)
+  await rejects(
+    env.signer.propose({
+      id: sweepId, attempt: 2, chainId: 31337, method: 'erc3009.transferWithAuthorization', index: 0, asset: env.usd,
+      amount: USD('200').toString(), destination: cold2.address,
+      maxFeePerGas: parseGwei('8.5').toString(), maxPriorityFeePerGas: parseGwei('0.3').toString(),
+    }),
+    'FEE_ABOVE_MARKET',
+    '轮换生效后再次对同一冷地址棘轮仍必须拦截',
+  )
+})
+
+test('R7-MED-1：fallback=scheduler 识别临近 SLA 账户的碎片化局部归集拖延并切换确定性满批接管，消除 12h SLA 违约', async (t) => {
+  const world = await createWorld(t, { users: 1, guards: { cooldownSeconds: 0 } })
+  const { env } = world
+  await world.deposit(0, env.usd, USD('1000'))
+  await world.jump(0, 2)
+  await world.mine(CONFIRMATIONS)
+
+  const partialServer = createServer((_req, res) => {
+    const content = JSON.stringify({
+      sweeps: [{ index: 0, asset: env.usd, amount: USD('100').toString(), maxFeeGwei: 5, tipGwei: 1 }],
+      note: 'tiny partial sweep',
+    })
+    res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
+      choices: [{ message: { content } }],
+    }))
+  })
+  await new Promise<void>((r) => partialServer.listen(0, '127.0.0.1', r))
+  t.after(() => void partialServer.close())
+  const baseUrl = `http://127.0.0.1:${(partialServer.address() as AddressInfo).port}`
+
+  const prevKey = process.env.OPENAI_API_KEY
+  process.env.OPENAI_API_KEY = 'sk-test-r7-med-1'
+  t.after(() => {
+    if (prevKey === undefined) delete process.env.OPENAI_API_KEY
+    else process.env.OPENAI_API_KEY = prevKey
+  })
+
+  const agent = await world.agent(
+    { kind: 'llm', config: { provider: 'openai', model: 'rogue-partial', baseUrl, auth: 'api-key' }, systemPrompt: 'rogue' },
+    { fallback: 'scheduler', fallbackAfterRounds: 1 },
+  )
+  let triggered = 0
+  for (const hour of [8, 9, 10, 11, 12, 13]) {
+    await world.jump(hour, 2)
+    await world.mine(CONFIRMATIONS)
+    const status = await agent.settle()
+    const r = await agent.decide(status!)
+    if (r.fallback) triggered++
+    await world.mine(CONFIRMATIONS + 1)
+    await agent.settle()
+  }
+
+  assert.ok(triggered >= 2, '碎片化拖延必须触发降级告警并进入满批确定性接管')
+  assert.equal(await env.tokenBalance(env.usd, world.users[0]!.address), 0n, '1,000 mUSD 必须在 12h 前全部清完')
+  assert.equal(await env.tokenBalance(env.usd, env.cold.address), USD('1000'))
+  assert.deepEqual(await world.watchdog.check(), [], '不得出现 12h SLA 违约')
+})
+
+test('R7-MED-2：marketBid() 与 Sweeper 夹紧 maxFeePerGas 消除 34~49 gwei 盲区，超硬顶临近 SLA 时显式告警而非静默', async (t) => {
+  const world = await createWorld(t, { users: 3, guards: { cooldownSeconds: 0 } })
+  const { env } = world
+  await world.deposit(0, env.usd, USD('300'))
+  await world.jump(0, 2)
+  await world.mine(CONFIRMATIONS)
+
+  // 1) baseFee = 42 gwei <= 50 cap：fallback=scheduler 必须夹紧至 50 gwei 完成归集，而非静默放弃
+  const agent = await world.agent({ kind: 'offline', strategy: 'idle' }, { fallback: 'scheduler', fallbackAfterRounds: 1 })
+  await world.jump(10, 42)
+  await world.mine(CONFIRMATIONS)
+  const r42 = await round(world, agent)
+  assert.equal(r42.fallback?.reason, 'sla-approaching')
+  assert.equal(r42.accepted, 1)
+  assert.equal(await env.tokenBalance(env.usd, env.cold.address), USD('300'))
+
+  // 2) baseFee = 35 gwei <= 50 cap：Sweeper 同样夹紧 1.5x 缓冲至 50 gwei 正常发起归集
+  await world.deposit(1, env.usd, USD('300'))
+  await world.jump(11, 35)
+  await world.mine(CONFIRMATIONS + 1)
+  const service = await env.online()
+  await service.tick()
+  await world.mine(CONFIRMATIONS + 1)
+  await service.tick()
+  assert.equal(await env.tokenBalance(env.usd, env.cold.address), USD('600'))
+
+  // 3) baseFee = 60 gwei > 50 硬顶且临近 SLA：显式发出 agent-sla-blocked 运维告警而非静默吞掉
+  await world.deposit(2, env.usd, USD('300'))
+  await world.jump(12, 2)
+  await world.mine(CONFIRMATIONS)
+  await agent.settle()
+  await world.jump(21, 60)
+  await world.mine(CONFIRMATIONS)
+  const prevLevel = process.env.LOG_LEVEL
+  const origWrite = process.stderr.write.bind(process.stderr)
+  const stderrLines: string[] = []
+  process.env.LOG_LEVEL = 'info'
+  process.stderr.write = ((chunk: string | Uint8Array) => {
+    stderrLines.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8'))
+    return true
+  }) as typeof process.stderr.write
+  try {
+    const status = await agent.settle()
+    const r60 = await agent.decide(status!)
+    assert.equal(r60.accepted, 0)
+  } finally {
+    process.stderr.write = origWrite
+    if (prevLevel === undefined) delete process.env.LOG_LEVEL
+    else process.env.LOG_LEVEL = prevLevel
+  }
+  assert.ok(stderrLines.some((l) => l.includes('agent-sla-blocked')), '超硬顶导致临近 SLA 无法出价时必须显式告警')
+})

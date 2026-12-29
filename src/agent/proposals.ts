@@ -16,11 +16,15 @@ export function tokenOf(o: Observation, asset: string): TokenView {
   return token
 }
 
-/** 正常出价：预留 25% base fee 上涨空间；超过策略上限时返回 null。 */
+/** 正常出价：优先预留 25% base fee 上涨空间并夹紧到策略上限内；仅当实际 base fee 超过策略上限时返回 null。 */
 export function marketBid(o: Observation): Bid | null {
-  const tip = min(GWEI, BigInt(o.maxPriorityFeePerGas))
-  const maxFeePerGas = (BigInt(o.baseFeePerGas) * 5n) / 4n + tip
-  return maxFeePerGas > BigInt(o.maxFeePerGas) ? null : { maxFeePerGas, maxPriorityFeePerGas: tip }
+  const baseFee = BigInt(o.baseFeePerGas)
+  const feeCap = BigInt(o.maxFeePerGas)
+  const tipCap = BigInt(o.maxPriorityFeePerGas)
+  if (baseFee > feeCap) return null
+  const tip = min(GWEI, min(tipCap, feeCap - baseFee))
+  const maxFeePerGas = min((baseFee * 5n) / 4n + tip, feeCap)
+  return { maxFeePerGas, maxPriorityFeePerGas: min(tip, maxFeePerGas) }
 }
 
 export function capBid(o: Observation): Bid {

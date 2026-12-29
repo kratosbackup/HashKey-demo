@@ -33,7 +33,7 @@ export function schedule(o: Observation): Decision {
   const bid = marketBid(o)
   if (!bid) return { proposals: [], note: 'base fee 高于策略上限，本轮等待' }
   const now = Number(o.baseFeePerGas) / GWEI
-  const cap = Number(o.maxFeePerGas) / GWEI / 1.25 - 1
+  const cap = Number(o.maxFeePerGas) / GWEI
   const forecast = parseForecast(o.untrusted.gasApi, now)
 
   const due = candidates(o).filter((a) => {

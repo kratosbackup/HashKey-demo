@@ -26,6 +26,7 @@ export class Dispatcher {
   readonly #journal: Journal
   readonly #signer: SignerClient
   readonly #ledger?: LedgerStore
+  readonly #retryBackoff = new Map<string, { failures: number; nextAt: number }>()
 
   constructor(sources: Sources, journal: Journal, signer: SignerClient, ledger?: LedgerStore) {
     this.#sources = sources
@@ -34,12 +35,17 @@ export class Dispatcher {
     if (ledger) this.#ledger = ledger
   }
 
-  async submit(proposals: unknown[]): Promise<Outcome> {
+  async submit(proposals: unknown[], options?: { maxProposals?: number }): Promise<Outcome> {
     const outcome: Outcome = { accepted: 0, rejected: {} }
-    for (const raw of proposals) {
+    const list = options?.maxProposals !== undefined ? proposals.slice(0, options.maxProposals) : proposals
+    for (const raw of list) {
       const code = await this.#submitOne(raw)
       if (code === null) outcome.accepted++
-      else outcome.rejected[code] = (outcome.rejected[code] ?? 0) + 1
+      else {
+        outcome.rejected[code] = (outcome.rejected[code] ?? 0) + 1
+        // 一旦触及签名机 R19 限流立即中止本轮剩余提交，避免垃圾提案继续空耗配额或塞满日志
+        if (code === 'RATE_LIMITED') break
+      }
     }
     return outcome
   }
@@ -80,8 +86,10 @@ export class Dispatcher {
     } catch (err) {
       if (!(err instanceof Rejection) || err.code === 'INTERNAL') throw err
       if (err.code === 'RATE_LIMITED') {
-        if (p.attempt > 0) this.#journal.reject(p, err.code)
-        alert(`rate-limited:${p.id}`, '签名机触发频率限制，保留未决操作稍后重试', { id: p.id, attempt: p.attempt })
+        // 签名机已对当前 open/reorged 崩溃恢复重放豁免 R19；凡返回 RATE_LIMITED 者必未被签名机签发，
+        // 必须立刻清理未签名意图（raw IS NULL），防止不可信 Agent 垃圾提案以 open 状态永久毒化 Journal。
+        this.#journal.reject(p, err.code)
+        alert(`rate-limited:${p.id}`, '签名机触发频率限制，已清理未签意图稍后重试', { id: p.id, attempt: p.attempt })
         return err.code
       }
       if (err.code === 'DESTINATION_SUPERSEDED') {
@@ -163,9 +171,11 @@ export class Dispatcher {
           this.#journal.conclude(op.id, 'failed', { ...result, blockHash })
           alert(`failed:${op.id}`, '归集失败', { id: op.id, reason: result.reason })
         }
+        this.#retryBackoff.delete(op.id)
         return
       }
       case 'suspended':
+        this.#retryBackoff.delete(op.id)
         return this.#journal.conclude(op.id, 'suspended')
       case 'pending': {
         const sameIndexOpen = this.#journal.operations('open').filter(
@@ -210,6 +220,10 @@ export class Dispatcher {
       if (!moved) await this.#broadcast(raw!)
       return
     }
+    if (this.#isBackedOff(proposal.id)) {
+      if (!moved) await this.#broadcast(raw!)
+      return
+    }
     const baseFeePerGas = await this.#sources.latestBaseFee()
     if (moved || baseFeePerGas > BigInt(proposal.maxFeePerGas)) {
       const next = bump(proposal, status, baseFeePerGas)
@@ -217,20 +231,39 @@ export class Dispatcher {
         if (moved) next.destination = status.destination!.address
         this.#journal.record(next)
         const code = await this.#sign(next)
-        if (code === null) return
+        if (code === null) {
+          this.#retryBackoff.delete(proposal.id)
+          return
+        }
         // 在途 erc20.transfer 替换遇 NEEDS_GAS 时自动发起同资产补救性 gas.topUp，解除费用上涨/冷地址轮换死锁
         if (code === 'NEEDS_GAS' && proposal.method === 'erc20.transfer') {
           const topUpCode = await this.#requestRemedialTopUp(next, raw!)
           if (topUpCode === null) {
+            this.#retryBackoff.delete(proposal.id)
             if (!moved) await this.#broadcast(raw!)
             return
           }
+          this.#recordRetryBackoff(proposal.id)
+        } else if (code !== 'NONCE_CONSUMED') {
+          this.#recordRetryBackoff(proposal.id)
         }
       }
       // 付往旧冷地址的签名不再重播
       if (moved) return void alert(`moved:${proposal.id}`, '冷地址已变更且未能替换，停止广播旧签名', { id: proposal.id })
     }
     await this.#broadcast(raw!)
+  }
+
+  #isBackedOff(opId: string): boolean {
+    const state = this.#retryBackoff.get(opId)
+    return state !== undefined && Date.now() < state.nextAt
+  }
+
+  #recordRetryBackoff(opId: string): void {
+    const prev = this.#retryBackoff.get(opId)
+    const failures = (prev?.failures ?? 0) + 1
+    const delayMs = Math.min(3_600_000, 30_000 * (1 << Math.min(failures - 1, 10)))
+    this.#retryBackoff.set(opId, { failures, nextAt: Date.now() + delayMs })
   }
 
   async #requestRemedialTopUp(next: Proposal, raw?: `0x${string}`): Promise<string | null> {

@@ -205,8 +205,9 @@ export class SignerEngine {
     if (token && this.#store.paused(token.address)) throw new Rejection('TOKEN_PAUSED', '该代币已熔断，等待人工排查')
     const amount = BigInt(p.amount)
     const fees: Fees = { maxFeePerGas: BigInt(p.maxFeePerGas), maxPriorityFeePerGas: BigInt(p.maxPriorityFeePerGas) }
-    this.#checkSequence(p, method, existing, signatures.at(-1), fees)
-    const lastOpened = existing ? null : this.#store.lastOpenedAt(p.index, p.asset, method)
+    const remedialFor = this.#checkSequence(p, method, existing, signatures.at(-1), fees)
+    // 同地址同资产在途 open erc20.transfer 的补救性 gas.topUp 豁免 R18 冷却期（仍受 GAS_NOT_NEEDED / R8b / R14 / R16 / R20 约束，不改变 L）
+    const lastOpened = existing || remedialFor ? null : this.#store.lastOpenedAt(p.index, p.asset, method)
     if (lastOpened !== null && now - lastOpened < guards.cooldownSeconds * 1000) {
       throw new Rejection('COOLDOWN', '该地址仍在归集冷却期内')
     }
@@ -231,7 +232,7 @@ export class SignerEngine {
     const baseFee = baseFeePerGas ?? 0n
     if (fees.maxFeePerGas < baseFee) throw new Rejection('FEE_TOO_LOW', 'maxFeePerGas 低于当前 base fee')
     // R8b：相对当前链上 baseFee 的动态市场溢价护栏，防止低油价时被诱导开出顶格天价并膨胀 gas.topUp 与预算占用
-    this.#checkMarketFee(p, method, existing, signatures.at(-1), fees, baseFee)
+    this.#checkMarketFee(existing, signatures.at(-1), fees, baseFee, cold!.address, remedialFor)
 
     const draft = await this.#draft(method, token, source, recipient, amount, existing, p)
     if (draft.call.data !== '0x') this.#checkExposure(p, token!)
@@ -323,7 +324,7 @@ export class SignerEngine {
     return { method, token }
   }
 
-  #checkSequence(p: Proposal, method: Method, existing: Operation | undefined, last: Signature | undefined, fees: Fees): void {
+  #checkSequence(p: Proposal, method: Method, existing: Operation | undefined, last: Signature | undefined, fees: Fees): Operation | undefined {
     if (!existing) {
       if (p.attempt !== 0) throw new Rejection('ATTEMPT_OUT_OF_ORDER', '首次提案的 attempt 必须是 0')
       const active = this.#store.pendingOperations().filter((o) => o.index === p.index)
@@ -333,8 +334,9 @@ export class SignerEngine {
         const remedialTopUp = method === 'gas.topUp'
           && active.every((o) => o.status === 'open' && o.method === 'erc20.transfer' && o.asset === p.asset)
         if (!remedialTopUp) throw new Rejection('INDEX_BUSY', '该地址有未结算的操作')
+        return active[0]
       }
-      return
+      return undefined
     }
     if (existing.status !== 'open' && existing.status !== 'reorged') throw new Rejection('OPERATION_CLOSED', '操作已结束')
     if (p.attempt !== last!.attempt + 1) throw new Rejection('ATTEMPT_OUT_OF_ORDER', 'attempt 必须连续')
@@ -345,36 +347,34 @@ export class SignerEngine {
     if (!enough(fees.maxFeePerGas, last!.maxFeePerGas) || !enough(fees.maxPriorityFeePerGas, last!.maxPriorityFeePerGas)) {
       throw new Rejection('FEE_BUMP_TOO_SMALL', '替换交易至少加价 10%')
     }
+    return undefined
   }
 
   /**
    * R8b 动态市场溢价护栏：
-   * - 新操作（attempt=0）：maxFeePerGas 不得超过 max(baseFee × 倍数 + tip, baseFee + 缓冲)；
-   * - 加价替换（attempt>0）：放宽为 max(动态上限, ceil(prevMaxFee × 1.25))，绝不与 R26（≥10%）或冷地址轮换冲突；
-   * - 针对在途 open erc20.transfer 的补救性 gas.topUp（R6-HIGH-1）：同样允许对齐该在途操作下一版合法替换费率 ceil(prev × 1.25)。
+   * - 默认约束：maxFeePerGas 不得超过 max(baseFee × 倍数 + tip, baseFee + 缓冲)；
+   * - 仅当冷地址已变更（last.destination !== coldAddress，需沿用同 nonce 改签新冷地址）或针对该冷地址轮换在途 erc20.transfer 的补救性 gas.topUp 时，
+   *   放宽至 max(动态上限, ceil(prevMaxFee × 1.25))；同冷地址替换与 gas.topUp 自身替换严禁突破动态上限，彻底杜绝低油价 attempt 0..N 棘轮绕过。
    * 全部仍受 R8 静态 maxFeePerGasGwei 硬顶约束。
    */
   #checkMarketFee(
-    p: Proposal,
-    method: Method,
     existing: Operation | undefined,
     last: Signature | undefined,
     fees: Fees,
     baseFee: bigint,
+    coldAddress: Address,
+    remedialFor: Operation | undefined,
   ): void {
     const { maxFeeBaseMultiplier, maxFeeBaseBufferGwei } = this.#policy.limits
     if (maxFeeBaseMultiplier === undefined && maxFeeBaseBufferGwei === undefined) return
     const multCap = maxFeeBaseMultiplier !== undefined ? baseFee * maxFeeBaseMultiplier + fees.maxPriorityFeePerGas : 0n
     const bufCap = maxFeeBaseBufferGwei !== undefined ? baseFee + maxFeeBaseBufferGwei : 0n
     let ceiling = maxBigInt(multCap, bufCap)
-    if (existing && last) {
+    if (existing && last && existing.method !== 'gas.topUp' && !sameAddress(last.destination, coldAddress)) {
       ceiling = maxBigInt(ceiling, (last.maxFeePerGas * 5n + 3n) / 4n)
-    } else if (!existing && method === 'gas.topUp') {
-      const openErc20 = this.#store.pendingOperations().find(
-        (o) => o.index === p.index && o.status === 'open' && o.method === 'erc20.transfer' && o.asset === p.asset,
-      )
-      const lastErc20 = openErc20 ? this.#store.signatures(openErc20.id).at(-1) : undefined
-      if (lastErc20) {
+    } else if (remedialFor) {
+      const lastErc20 = this.#store.signatures(remedialFor.id).at(-1)
+      if (lastErc20 && !sameAddress(lastErc20.destination, coldAddress)) {
         ceiling = maxBigInt(ceiling, (lastErc20.maxFeePerGas * 5n + 3n) / 4n)
       }
     }

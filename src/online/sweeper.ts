@@ -18,6 +18,7 @@ export class Sweeper {
   readonly #config: Config
   readonly #signer: SignerClient
   readonly #onBalanceMismatch?: () => void
+  readonly #retryBackoff = new Map<string, { failures: number; nextAt: number }>()
 
   constructor(sources: Sources, store: LedgerStore, config: Config, signer: SignerClient, onBalanceMismatch?: () => void) {
     this.#sources = sources
@@ -69,18 +70,21 @@ export class Sweeper {
   async #plan(status: SignerStatus): Promise<void> {
     const accounts = this.#store.sweepable(Date.now())
     if (accounts.length === 0) return
-    const fees = await this.#sources.currentFees()
-    if (
-      fees.maxFeePerGas > BigInt(status.maxFeePerGas) ||
-      fees.maxPriorityFeePerGas > BigInt(status.maxPriorityFeePerGas) ||
-      fees.maxPriorityFeePerGas > fees.maxFeePerGas
-    ) {
+    const [baseFee, rawFees] = await Promise.all([this.#sources.latestBaseFee(), this.#sources.currentFees()])
+    const feeCap = BigInt(status.maxFeePerGas)
+    const tipCap = BigInt(status.maxPriorityFeePerGas)
+    if (baseFee > feeCap || rawFees.maxPriorityFeePerGas > tipCap) {
       alert('network-fee', '网络费用高于策略上限，暂停归集', {
-        maxFeePerGas: fees.maxFeePerGas,
-        maxPriorityFeePerGas: fees.maxPriorityFeePerGas,
+        baseFee,
+        maxFeePerGas: rawFees.maxFeePerGas,
+        maxPriorityFeePerGas: rawFees.maxPriorityFeePerGas,
       })
       return
     }
+    // 只要实际 baseFee <= feeCap 即把 1.5x 缓冲夹紧至策略上限，消除 34~49 gwei 静默盲区
+    const maxFeePerGas = max(baseFee, min(rawFees.maxFeePerGas, feeCap))
+    const maxPriorityFeePerGas = min(rawFees.maxPriorityFeePerGas, min(tipCap, feeCap - baseFee))
+    const fees: Fees = { maxFeePerGas, maxPriorityFeePerGas: min(maxPriorityFeePerGas, maxFeePerGas) }
     const tokens = new Map(status.tokens.map((t) => [t.address as Asset, t]))
     const busy = new Set<number>()
     // sweepable 已把代币排在原生币之前：先用地址上现有的原生币支付代币归集
@@ -171,9 +175,13 @@ export class Sweeper {
             maxFeePerGas: BigInt(proposal.maxFeePerGas),
             maxPriorityFeePerGas: BigInt(proposal.maxPriorityFeePerGas),
           }, status)
+          const openedTopUp = this.#store.operations('open').some((o) => o.index === op.index && o.method === 'gas.topUp')
+          if (openedTopUp) this.#retryBackoff.delete(op.id)
+          else this.#recordRetryBackoff(op.id)
         }
         return
       }
+      this.#recordRetryBackoff(op.id)
       alert(`replace:${op.id}:${err.code}`, '替换交易被签名机拒绝，继续等待原交易', { id: op.id, code: err.code, reason: err.message })
       return
     }
@@ -207,18 +215,21 @@ export class Sweeper {
       if (result.blockNumber > (this.#store.cursor()?.number ?? -1)) return
       crashpoint('online:before-close')
       this.#store.settle(op, result.hash, result.blockNumber, BigInt(result.received))
+      this.#retryBackoff.delete(op.id)
       log.info(op.method === 'gas.topUp' ? '补 gas 完成' : '归集完成', { id: op.id, index: op.index, asset: op.asset, received: result.received, tx: result.hash })
       return
     }
     if (result.status === 'failed') {
       this.#store.fail(op.id, result.reason, result.blockNumber)
       this.#store.backoff(op.index, op.asset)
+      this.#retryBackoff.delete(op.id)
       alert(`failed:${op.id}`, '归集失败，退避后重试', { id: op.id, index: op.index, asset: op.asset, reason: result.reason })
       return
     }
 
     if (result.status === 'suspended') {
       this.#store.suspend(op.id)
+      this.#retryBackoff.delete(op.id)
       log.warn('充值被重组带走，归集无法上链，已挂起', { id: op.id, index: op.index, asset: op.asset })
       return
     }
@@ -230,9 +241,13 @@ export class Sweeper {
       if (!moved) await this.#broadcast(op, currentDestination)
       return
     }
+    if (this.#isBackedOff(op.id)) {
+      if (!moved) await this.#broadcast(op, currentDestination)
+      return
+    }
     if (moved || Date.now() - last.createdAt >= this.#config.stuckAfterMs) {
-      const now = await this.#sources.currentFees()
-      const fees = nextFees(last.proposal, status, now)
+      const [baseFee, now] = await Promise.all([this.#sources.latestBaseFee(), this.#sources.currentFees()])
+      const fees = nextFees(last.proposal, status, now, baseFee)
       if (fees) {
         this.#store.addAttempt({
           ...last.proposal,
@@ -242,7 +257,10 @@ export class Sweeper {
           maxPriorityFeePerGas: fees.maxPriorityFeePerGas.toString(),
         })
         await this.#sign(op, this.#store.attempts(op.id).at(-1)!, status)
-        if (this.#store.attempts(op.id).length > attempts.length) return
+        if (this.#store.attempts(op.id).length > attempts.length) {
+          this.#retryBackoff.delete(op.id)
+          return
+        }
         if (op.method === 'erc20.transfer' && this.#store.operations('open').some((o) => o.index === op.index && o.method === 'gas.topUp')) {
           if (!moved) await this.#broadcast(op, currentDestination)
           return
@@ -286,8 +304,8 @@ export class Sweeper {
         // 目标冷地址已变更：已 reopen 的交给下一轮 #track 改签新冷地址；
         // 若因同地址已有更高 nonce 的活跃操作未能 reopen（或属于 relayer 队列），在此直接加价改签新冷地址以疏通 nonce 空洞，绝不重播旧签名。
         if (!reopened && (relayed || blocksActiveNonce)) {
-          const now = await this.#sources.currentFees()
-          const fees = nextFees(last.proposal, status, now)
+          const [baseFee, now] = await Promise.all([this.#sources.latestBaseFee(), this.#sources.currentFees()])
+          const fees = nextFees(last.proposal, status, now, baseFee)
           if (fees) {
             this.#store.addAttempt({
               ...last.proposal,
@@ -343,6 +361,18 @@ export class Sweeper {
   #address(index: number): DepositAddress {
     return this.#store.addresses().find((a) => a.index === index)!
   }
+
+  #isBackedOff(opId: string): boolean {
+    const state = this.#retryBackoff.get(opId)
+    return state !== undefined && Date.now() < state.nextAt
+  }
+
+  #recordRetryBackoff(opId: string): void {
+    const prev = this.#retryBackoff.get(opId)
+    const failures = (prev?.failures ?? 0) + 1
+    const delayMs = Math.min(3_600_000, 30_000 * (1 << Math.min(failures - 1, 10)))
+    this.#retryBackoff.set(opId, { failures, nextAt: Date.now() + delayMs })
+  }
 }
 
 function raise(p: Proposal): Pick<Proposal, 'maxFeePerGas' | 'maxPriorityFeePerGas'> {
@@ -350,10 +380,11 @@ function raise(p: Proposal): Pick<Proposal, 'maxFeePerGas' | 'maxPriorityFeePerG
   return { maxFeePerGas: up(p.maxFeePerGas), maxPriorityFeePerGas: up(p.maxPriorityFeePerGas) }
 }
 
-function nextFees(last: Proposal, status: SignerStatus, now?: Fees): Fees | null {
+function nextFees(last: Proposal, status: SignerStatus, now?: Fees, baseFee?: bigint): Fees | null {
   const maxFeeCap = BigInt(status.maxFeePerGas)
   const maxTipCap = BigInt(status.maxPriorityFeePerGas)
-  if (now && (now.maxFeePerGas > maxFeeCap || now.maxPriorityFeePerGas > maxTipCap)) return null
+  if (baseFee !== undefined && baseFee > maxFeeCap) return null
+  if (now && now.maxPriorityFeePerGas > maxTipCap) return null
   const minBump = (v: string) => {
     const n = BigInt(v)
     return n === 0n ? 1n : (n * 11n + 9n) / 10n
@@ -362,10 +393,12 @@ function nextFees(last: Proposal, status: SignerStatus, now?: Fees): Fees | null
   const minTip = minBump(last.maxPriorityFeePerGas)
   if (minFee > maxFeeCap || minTip > maxTipCap || minTip > maxFeeCap) return null
   const bumped = raise(last)
-  const maxFeePerGas = min(max(now?.maxFeePerGas ?? 0n, BigInt(bumped.maxFeePerGas)), maxFeeCap)
+  const clampedNowFee = now ? min(now.maxFeePerGas, maxFeeCap) : 0n
+  const clampedNowTip = now ? min(now.maxPriorityFeePerGas, maxTipCap) : 0n
+  const maxFeePerGas = min(max(max(clampedNowFee, baseFee ?? 0n), BigInt(bumped.maxFeePerGas)), maxFeeCap)
   const maxPriorityFeePerGas = min(
-    max(now?.maxPriorityFeePerGas ?? 0n, BigInt(bumped.maxPriorityFeePerGas)),
-    min(maxTipCap, maxFeePerGas),
+    max(clampedNowTip, BigInt(bumped.maxPriorityFeePerGas)),
+    min(maxTipCap, baseFee !== undefined ? min(maxFeePerGas, maxFeeCap - baseFee) : maxFeePerGas),
   )
   if (maxFeePerGas < minFee || maxPriorityFeePerGas < minTip) return null
   return { maxFeePerGas, maxPriorityFeePerGas }
