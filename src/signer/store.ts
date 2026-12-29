@@ -24,7 +24,8 @@ CREATE TABLE IF NOT EXISTS operations (
   settled_hash TEXT,
   signed_at INTEGER NOT NULL
 ) STRICT;
-CREATE UNIQUE INDEX IF NOT EXISTS operations_open_index ON operations (idx) WHERE status = 'open';
+DROP INDEX IF EXISTS operations_open_index;
+CREATE UNIQUE INDEX IF NOT EXISTS operations_open_slot ON operations (idx, (method = 'gas.topUp')) WHERE status = 'open';
 CREATE UNIQUE INDEX IF NOT EXISTS operations_open_nonce ON operations (sender, nonce) WHERE status = 'open';
 CREATE INDEX IF NOT EXISTS operations_recent ON operations (signed_at);
 CREATE TABLE IF NOT EXISTS signatures (
@@ -382,11 +383,22 @@ export class SignerStore extends Database {
    */
   reopen(op: Operation): boolean {
     return this.transaction(() => {
-      const conflict = this.get(
-        `SELECT 1 FROM operations WHERE status = 'open' AND id <> ? AND (idx = ? OR (sender = ? AND nonce = ?))`,
-        op.id, op.index, op.sender, op.nonce,
+      const nonceConflict = this.get(
+        `SELECT 1 FROM operations WHERE status = 'open' AND id <> ? AND sender = ? AND nonce = ?`,
+        op.id, op.sender, op.nonce,
       )
-      if (!conflict) {
+      const sameIndexOpen = this.all(
+        `SELECT method, asset FROM operations WHERE status = 'open' AND id <> ? AND idx = ?`,
+        op.id, op.index,
+      )
+      const indexConflict = sameIndexOpen.some((other) => {
+        const m = other.method as Method
+        const a = other.asset as Asset
+        const remedialPair = (op.method === 'gas.topUp' && m === 'erc20.transfer' && op.asset === a)
+          || (op.method === 'erc20.transfer' && m === 'gas.topUp' && op.asset === a)
+        return !remedialPair
+      })
+      if (!nonceConflict && !indexConflict) {
         this.run(`UPDATE operations SET status = 'open', settled_hash = NULL WHERE id = ?`, op.id)
         return true
       }

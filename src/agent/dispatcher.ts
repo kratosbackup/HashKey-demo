@@ -1,5 +1,8 @@
-import { parseTransaction } from 'viem'
+import { randomUUID } from 'node:crypto'
+import { parseTransaction, recoverTransactionAddress, type TransactionSerialized } from 'viem'
+import { LOCAL_CHAIN_ID } from '../shared/chain.ts'
 import type { Sources } from '../online/sources.ts'
+import type { LedgerStore } from '../online/store.ts'
 import { crashpoint } from '../shared/crashpoint.ts'
 import { alert, errorMessage, log } from '../shared/log.ts'
 import { proposalSchema, Rejection, type Proposal, type SignerClient, type SignerStatus } from '../shared/protocol.ts'
@@ -22,11 +25,13 @@ export class Dispatcher {
   readonly #sources: Sources
   readonly #journal: Journal
   readonly #signer: SignerClient
+  readonly #ledger?: LedgerStore
 
-  constructor(sources: Sources, journal: Journal, signer: SignerClient) {
+  constructor(sources: Sources, journal: Journal, signer: SignerClient, ledger?: LedgerStore) {
     this.#sources = sources
     this.#journal = journal
     this.#signer = signer
+    if (ledger) this.#ledger = ledger
   }
 
   async submit(proposals: unknown[]): Promise<Outcome> {
@@ -93,7 +98,13 @@ export class Dispatcher {
         }
         next.destination = latest.destination.address
         this.#journal.record(next)
-        if (depth < 2) return await this.#sign(next, depth + 1)
+        if (depth < 2) {
+          const code = await this.#sign(next, depth + 1)
+          if (code === 'NEEDS_GAS' && next.method === 'erc20.transfer') {
+            await this.#requestRemedialTopUp(next)
+          }
+          return code
+        }
         return err.code
       }
       this.#journal.reject(p, err.code)
@@ -111,7 +122,13 @@ export class Dispatcher {
       })
       if (!ok) recheckFailed = true
     }
-    for (const op of this.#journal.operations('open')) await this.#isolated(op, () => this.#settle(op, status, cursor))
+    // 先推进补气操作再推进归集操作：补气在当前轮结算后，同地址在途 erc20.transfer 可在同一轮立即加价替换
+    const open = this.#journal.operations('open').sort((a, b) => {
+      const am = this.#journal.attempts(a.id)[0]?.proposal.method === 'gas.topUp'
+      const bm = this.#journal.attempts(b.id)[0]?.proposal.method === 'gas.topUp'
+      return Number(bm) - Number(am)
+    })
+    for (const op of open) await this.#isolated(op, () => this.#settle(op, status, cursor))
     if (recheckFailed) {
       alert('recheck-failed', '重组操作核实未全部完成，暂停本轮 Agent 决策以避免 nonce 冲突')
     }
@@ -151,9 +168,16 @@ export class Dispatcher {
       case 'suspended':
         return this.#journal.conclude(op.id, 'suspended')
       case 'pending': {
-        const active = this.#journal.operations('open').find(
+        const sameIndexOpen = this.#journal.operations('open').filter(
           (o) => o.id !== op.id && this.#journal.attempts(o.id)[0]?.proposal.index === last.proposal.index,
         )
+        const active = sameIndexOpen.find((o) => {
+          const p = this.#journal.attempts(o.id)[0]?.proposal
+          if (!p) return false
+          const remedialPair = (last.proposal.method === 'gas.topUp' && p.method === 'erc20.transfer' && last.proposal.asset === p.asset)
+            || (last.proposal.method === 'erc20.transfer' && p.method === 'gas.topUp' && last.proposal.asset === p.asset)
+          return !remedialPair
+        })
         const indexBusy = active !== undefined
         const relayed = last.proposal.method === 'gas.topUp' || last.proposal.method === 'erc3009.transferWithAuthorization'
         const activeLast = active ? this.#journal.attempts(active.id).findLast((a) => a.raw !== null) : undefined
@@ -178,18 +202,60 @@ export class Dispatcher {
   async #push(attempts: JournalAttempt[], status: SignerStatus): Promise<void> {
     const { proposal, raw } = attempts.at(-1)!
     const moved = proposal.method !== 'gas.topUp' && proposal.destination !== status.destination!.address
+    const hasOpenTopUp = proposal.method === 'erc20.transfer' && this.#journal.operations('open').some((o) => {
+      const p = this.#journal.attempts(o.id)[0]?.proposal
+      return p?.index === proposal.index && p?.method === 'gas.topUp'
+    })
+    if (hasOpenTopUp) {
+      if (!moved) await this.#broadcast(raw!)
+      return
+    }
     const baseFeePerGas = await this.#sources.latestBaseFee()
     if (moved || baseFeePerGas > BigInt(proposal.maxFeePerGas)) {
       const next = bump(proposal, status, baseFeePerGas)
       if (next) {
         if (moved) next.destination = status.destination!.address
         this.#journal.record(next)
-        if ((await this.#sign(next)) === null) return
+        const code = await this.#sign(next)
+        if (code === null) return
+        // 在途 erc20.transfer 替换遇 NEEDS_GAS 时自动发起同资产补救性 gas.topUp，解除费用上涨/冷地址轮换死锁
+        if (code === 'NEEDS_GAS' && proposal.method === 'erc20.transfer') {
+          const topUpCode = await this.#requestRemedialTopUp(next, raw!)
+          if (topUpCode === null) {
+            if (!moved) await this.#broadcast(raw!)
+            return
+          }
+        }
       }
       // 付往旧冷地址的签名不再重播
       if (moved) return void alert(`moved:${proposal.id}`, '冷地址已变更且未能替换，停止广播旧签名', { id: proposal.id })
     }
     await this.#broadcast(raw!)
+  }
+
+  async #requestRemedialTopUp(next: Proposal, raw?: `0x${string}`): Promise<string | null> {
+    const hasOpenTopUp = this.#journal.operations('open').some((o) => {
+      const p = this.#journal.attempts(o.id)[0]?.proposal
+      return p?.index === next.index && p?.method === 'gas.topUp'
+    })
+    if (hasOpenTopUp) return null
+    const depositAddress = this.#ledger?.addresses().find((a) => a.index === next.index)?.address
+      ?? (raw ? await recoverTransactionAddress({ serializedTransaction: raw as TransactionSerialized }) : undefined)
+    if (!depositAddress) return 'NEEDS_GAS'
+    const topUp: Proposal = {
+      id: randomUUID(),
+      attempt: 0,
+      chainId: LOCAL_CHAIN_ID,
+      method: 'gas.topUp',
+      index: next.index,
+      asset: next.asset,
+      amount: next.amount,
+      destination: depositAddress,
+      maxFeePerGas: next.maxFeePerGas,
+      maxPriorityFeePerGas: next.maxPriorityFeePerGas,
+    }
+    this.#journal.record(topUp)
+    return this.#sign(topUp)
   }
 
   async #broadcast(raw: `0x${string}`): Promise<void> {

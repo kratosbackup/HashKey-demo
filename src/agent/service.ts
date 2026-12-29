@@ -52,7 +52,7 @@ export class AgentService {
     this.#finality = status.finality
     this.#reconcileIntervalMs = config.reconcileIntervalMs
     this.#scanner = new Scanner(this.#sources, ledger, config, status)
-    this.#dispatcher = new Dispatcher(this.#sources, journal, signer)
+    this.#dispatcher = new Dispatcher(this.#sources, journal, signer, ledger)
     const paid = agent.gasApiPaid && agent.gasApiUrl ? new PaidFeed(signer, agent.gasApiUrl) : null
     this.#context = new ContextBuilder(this.#sources.primary, ledger, journal, {
       gasApi: () => (paid ? paid.read() : readFeed(agent.gasApiUrl)), tickets: agent.ticketsUrl,

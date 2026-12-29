@@ -51,7 +51,8 @@ CREATE TABLE IF NOT EXISTS operations (
   error TEXT,
   created_at INTEGER NOT NULL
 ) STRICT;
-CREATE UNIQUE INDEX IF NOT EXISTS operations_open ON operations (idx) WHERE status = 'open';
+DROP INDEX IF EXISTS operations_open;
+CREATE UNIQUE INDEX IF NOT EXISTS operations_open_slot ON operations (idx, (method = 'gas.topUp')) WHERE status = 'open';
 CREATE TABLE IF NOT EXISTS attempts (
   operation_id TEXT NOT NULL REFERENCES operations(id),
   attempt INTEGER NOT NULL,
@@ -422,13 +423,26 @@ export class LedgerStore extends Database {
     this.run(`UPDATE operations SET status = 'reorged' WHERE id = ?`, id)
   }
 
-  /** 该地址没有其他未结束的操作时重新打开；返回是否成功重新打开。 */
+  /** 该地址没有冲突的未结束操作时重新打开（允许同资产 erc20.transfer 与补救性 gas.topUp 并存）；返回是否成功重新打开。 */
   reopen(op: Operation): boolean {
-    return this.run(
-      `UPDATE operations SET status = 'open', block_number = NULL, error = NULL
-       WHERE id = ? AND NOT EXISTS (SELECT 1 FROM operations o WHERE o.idx = ? AND o.status = 'open')`,
-      op.id, op.index,
-    ) > 0
+    return this.transaction(() => {
+      const sameIndexOpen = this.all(
+        `SELECT method, asset FROM operations WHERE idx = ? AND status = 'open' AND id <> ?`,
+        op.index, op.id,
+      )
+      const conflict = sameIndexOpen.some((other) => {
+        const m = other.method as Method
+        const a = other.asset as Asset
+        const remedialPair = (op.method === 'gas.topUp' && m === 'erc20.transfer' && op.asset === a)
+          || (op.method === 'erc20.transfer' && m === 'gas.topUp' && op.asset === a)
+        return !remedialPair
+      })
+      if (conflict) return false
+      return this.run(
+        `UPDATE operations SET status = 'open', block_number = NULL, error = NULL WHERE id = ?`,
+        op.id,
+      ) > 0
+    })
   }
 
   /** 见过的最大冷地址 nonce；签名机状态倒退时返回 false。 */

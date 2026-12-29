@@ -1446,3 +1446,249 @@ test('R5-LOW-1：策略精度截断归零拒绝、Keystore 拒绝符号链接、
   assert.notEqual(bad2.code, 0)
   assert.match(bad2.output, /无效的 --url/)
 })
+
+test('R6-HIGH-1A：波动 gas（2 -> 15 gwei）下 Sweeper 与 Agent 均能为在途 erc20.transfer 发起补救性 gas.topUp 并完成加价归集', async (t) => {
+  await t.test('Part A（OnlineService / Sweeper）', async (t) => {
+    const world = await createWorld(t, { users: 1, guards: { cooldownSeconds: 0 } })
+    const { env } = world
+    await world.deposit(0, env.plain, PLAIN('200'))
+    await world.jump(0, 2)
+    await world.mine(CONFIRMATIONS)
+
+    const service = await env.online({ stuckAfterMs: 100 })
+    await service.tick() // 首次 gas.topUp（按 2 gwei 留 1.5x 余量）
+    await world.mine(CONFIRMATIONS + 1)
+    await service.tick() // 结算补气并签发 erc20.transfer attempt=0
+    assert.equal(env.store.operations('open')[0]?.method, 'erc20.transfer')
+
+    // 未打包前 baseFee 升至 15 gwei（远低于 50 gwei 策略上限）
+    await env.chain.request({ method: 'anvil_dropAllTransactions', params: [] } as never)
+    await world.jump(1, 15)
+    await world.mine(CONFIRMATIONS)
+    await new Promise((r) => setTimeout(r, 150))
+
+    // 触发加价 -> NEEDS_GAS -> 自动发起补救性 gas.topUp -> 补气确认 -> 加价替换上链结算
+    for (let i = 0; i < 6; i++) {
+      await service.tick()
+      await world.mine(CONFIRMATIONS + 1)
+    }
+    assert.equal(await env.tokenBalance(env.plain, env.cold.address), PLAIN('200'), 'Sweeper 必须通过补救性 gas.topUp 完成归集')
+    assert.equal(await env.tokenBalance(env.plain, world.users[0]!.address), 0n)
+    assert.equal(env.store.operations('open').length, 0)
+    assert.deepEqual(await world.watchdog.check(), [])
+  })
+
+  await t.test('Part B（AgentService / Dispatcher）', async (t) => {
+    const world = await createWorld(t, { users: 1, guards: { cooldownSeconds: 0 } })
+    const { env } = world
+    await world.deposit(0, env.plain, PLAIN('200'))
+    await world.jump(0, 2)
+    await world.mine(CONFIRMATIONS)
+
+    const service = await agentWith(world, 'scheduler')
+    await service.tick() // 首次 gas.topUp
+    await world.mine(CONFIRMATIONS + 1)
+    await service.tick() // 结算补气并签发 erc20.transfer attempt=0
+    const [op0] = world.journal.operations('open')
+    assert.ok(op0 && world.journal.attempts(op0.id)[0]?.proposal.method === 'erc20.transfer')
+
+    await env.chain.request({ method: 'anvil_dropAllTransactions', params: [] } as never)
+    await world.jump(1, 15)
+    await world.mine(CONFIRMATIONS)
+
+    for (let i = 0; i < 6; i++) {
+      await service.tick()
+      await world.mine(CONFIRMATIONS + 1)
+    }
+    assert.equal(await env.tokenBalance(env.plain, env.cold.address), PLAIN('200'), 'Agent/Dispatcher 必须通过补救性 gas.topUp 完成归集')
+    assert.equal(await env.tokenBalance(env.plain, world.users[0]!.address), 0n)
+    assert.equal(world.journal.operations('open').length, 0)
+    assert.deepEqual(await world.watchdog.check(), [])
+  })
+})
+
+test('R6-HIGH-1B：多次冷地址轮换推高费用超初始 1.5x 补气余量后，Sweeper 与 Agent 均可补救补气并归集至最新冷地址', async (t) => {
+  await t.test('Part A（OnlineService / Sweeper）', async (t) => {
+    const world = await createWorld(t, { users: 1, guards: { cooldownSeconds: 0 } })
+    const { env } = world
+    await world.deposit(0, env.plain, PLAIN('200'))
+    await world.jump(0, 2)
+    await world.mine(CONFIRMATIONS)
+
+    const service = await env.online({ stuckAfterMs: 60_000 })
+    await service.tick()
+    await world.mine(CONFIRMATIONS + 1)
+    await service.tick()
+    assert.equal(env.store.operations('open')[0]?.method, 'erc20.transfer')
+
+    await env.chain.request({ method: 'anvil_dropAllTransactions', params: [] } as never)
+    const oldColds = [env.cold.address]
+    let latestCold = env.cold.address
+    for (let r = 0; r < 4; r++) {
+      const nextCold = privateKeyToAccount(generatePrivateKey())
+      await env.signer.authorizeDestination(await env.authorization(nextCold))
+      latestCold = nextCold.address
+      if (r < 3) oldColds.push(nextCold.address)
+      await service.tick()
+      await env.chain.request({ method: 'anvil_dropAllTransactions', params: [] } as never)
+    }
+
+    await world.jump(1, 1)
+    for (let k = 0; k < 10; k++) {
+      await service.tick()
+      await world.mine(2)
+    }
+    assert.equal(await env.tokenBalance(env.plain, latestCold), PLAIN('200'), '资金必须全部归集至最新冷地址')
+    for (const old of oldColds) {
+      assert.equal(await env.tokenBalance(env.plain, old), 0n, '旧冷地址不得收到任何资金')
+    }
+    assert.equal(await env.tokenBalance(env.plain, world.users[0]!.address), 0n)
+    assert.equal(env.store.operations('open').length, 0)
+  })
+
+  await t.test('Part B（AgentService / Dispatcher）', async (t) => {
+    const world = await createWorld(t, { users: 1, guards: { cooldownSeconds: 0 } })
+    const { env } = world
+    await world.deposit(0, env.plain, PLAIN('200'))
+    await world.jump(0, 2)
+    await world.mine(CONFIRMATIONS)
+
+    const service = await agentWith(world, 'scheduler')
+    await service.tick()
+    await world.mine(CONFIRMATIONS + 1)
+    await service.tick()
+    const [op0] = world.journal.operations('open')
+    assert.ok(op0 && world.journal.attempts(op0.id)[0]?.proposal.method === 'erc20.transfer')
+
+    // Dispatcher 每次轮换加价 1.1x，5 次轮换即 1.1^5 = 1.61x > 1.5x 初始补气余量
+    await env.chain.request({ method: 'anvil_dropAllTransactions', params: [] } as never)
+    const oldColds = [env.cold.address]
+    let latestCold = env.cold.address
+    for (let r = 0; r < 5; r++) {
+      const nextCold = privateKeyToAccount(generatePrivateKey())
+      await env.signer.authorizeDestination(await env.authorization(nextCold))
+      latestCold = nextCold.address
+      if (r < 4) oldColds.push(nextCold.address)
+      await service.tick()
+      await env.chain.request({ method: 'anvil_dropAllTransactions', params: [] } as never)
+    }
+
+    await world.jump(1, 1)
+    for (let k = 0; k < 10; k++) {
+      await service.tick()
+      await world.mine(2)
+    }
+    assert.equal(await env.tokenBalance(env.plain, latestCold), PLAIN('200'), 'Agent/Dispatcher 必须补救补气并归集至最新冷地址')
+    for (const old of oldColds) {
+      assert.equal(await env.tokenBalance(env.plain, old), 0n, '旧冷地址不得收到任何资金')
+    }
+    assert.equal(await env.tokenBalance(env.plain, world.users[0]!.address), 0n)
+    assert.equal(world.journal.operations('open').length, 0)
+  })
+})
+
+test('R6-HIGH-1 反向安全边界：仅允许为同地址同资产在途 open erc20.transfer 发起单笔补救性 gas.topUp，其余并发一律拒为 INDEX_BUSY', async (t) => {
+  const env = await setup(t, { authorize: true, policy: (base) => referencePolicy(base, { guards: { cooldownSeconds: 0 } }) })
+  await env.processes.signer.kill9()
+  // 在策略中额外注册第二个 ERC-20 代币以测试跨资产 INDEX_BUSY 拒绝
+  const { abi, bytecode } = compileSolidity(
+    `// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+contract SecondToken {
+  string public name = "Second";
+  string public symbol = "SEC";
+  uint8 public decimals = 18;
+  mapping(address => uint256) public balanceOf;
+  event Transfer(address indexed from, address indexed to, uint256 value);
+  function mint(address to, uint256 amount) external { balanceOf[to] += amount; emit Transfer(address(0), to, amount); }
+  function transfer(address to, uint256 amount) external returns (bool) {
+    require(balanceOf[msg.sender] >= amount, "bal");
+    balanceOf[msg.sender] -= amount;
+    balanceOf[to] += amount;
+    emit Transfer(msg.sender, to, amount);
+    return true;
+  }
+}`,
+    'SecondToken',
+  )
+  const secondToken = getAddress((await env.wait(await env.chain.deployContract({ abi, bytecode, args: [] } as never))).contractAddress!)
+  const rawPolicy = JSON.parse(readFileSync(env.paths.policy, 'utf8'))
+  rawPolicy.tokens.push({ ...rawPolicy.tokens[1], address: secondToken, symbol: 'SEC' })
+  writeFileSync(env.paths.policy, JSON.stringify(rawPolicy, null, 2))
+  await env.restartSigner()
+
+  const users = [env.user('u0'), env.user('u1'), env.user('u2'), env.user('u3')]
+  await env.send(env.relayer, parseEther('5'))
+  // u0：持有 env.plain 与 secondToken + 少量原生币（够 4 gwei erc20.transfer，不够 25 gwei）
+  await env.call(env.plain, 'mint', [users[0]!.address, PLAIN('200')])
+  await env.call(secondToken, 'mint', [users[0]!.address, PLAIN('200')], 0n, abi)
+  await env.send(users[0]!.address, parseEther('0.0005'))
+  // u1：持有原生币 + env.plain（用于测 open native.transfer 禁止并发 gas.topUp）
+  await env.send(users[1]!.address, parseEther('0.5'))
+  await env.call(env.plain, 'mint', [users[1]!.address, PLAIN('200')])
+  // u2：持有 USD + env.plain（用于测 open erc3009 禁止并发 gas.topUp）
+  await env.call(env.usd, 'mint', [users[2]!.address, USD('200')])
+  await env.call(env.plain, 'mint', [users[2]!.address, PLAIN('200')])
+  // u3：仅持有 env.plain 无原生币（用于测 open gas.topUp 禁止并发发起新归集）
+  await env.call(env.plain, 'mint', [users[3]!.address, PLAIN('200')])
+  await env.mine(CONFIRMATIONS)
+
+  const fee = (gwei: string) => ({ maxFeePerGas: parseGwei(gwei).toString(), maxPriorityFeePerGas: parseGwei('1').toString() })
+
+  // 1) u0 开启 erc20.transfer（PLAIN）
+  await env.signer.propose({
+    id: randomUUID(), attempt: 0, chainId: 31337, method: 'erc20.transfer', index: 0, asset: env.plain,
+    amount: PLAIN('200').toString(), destination: env.cold.address, ...fee('4'),
+  })
+  // 1a) 不同资产（secondToken）的 gas.topUp 必须拒为 INDEX_BUSY
+  await rejects(env.signer.propose({
+    id: randomUUID(), attempt: 0, chainId: 31337, method: 'gas.topUp', index: 0, asset: secondToken,
+    amount: PLAIN('200').toString(), destination: users[0]!.address, ...fee('25'),
+  }), 'INDEX_BUSY')
+  // 1b) 另一笔 erc20.transfer 必须拒为 INDEX_BUSY
+  await rejects(env.signer.propose({
+    id: randomUUID(), attempt: 0, chainId: 31337, method: 'erc20.transfer', index: 0, asset: env.plain,
+    amount: PLAIN('200').toString(), destination: env.cold.address, ...fee('4'),
+  }), 'INDEX_BUSY')
+  // 1c) 同资产（PLAIN）的首笔补救性 gas.topUp 放行
+  await env.signer.propose({
+    id: randomUUID(), attempt: 0, chainId: 31337, method: 'gas.topUp', index: 0, asset: env.plain,
+    amount: PLAIN('200').toString(), destination: users[0]!.address, ...fee('25'),
+  })
+  // 1d) 第二笔并发 gas.topUp 必须拒为 INDEX_BUSY
+  await rejects(env.signer.propose({
+    id: randomUUID(), attempt: 0, chainId: 31337, method: 'gas.topUp', index: 0, asset: env.plain,
+    amount: PLAIN('200').toString(), destination: users[0]!.address, ...fee('30'),
+  }), 'INDEX_BUSY')
+
+  // 2) u1 有 open native.transfer 时，gas.topUp 必须拒为 INDEX_BUSY
+  await env.signer.propose({
+    id: randomUUID(), attempt: 0, chainId: 31337, method: 'native.transfer', index: 1, asset: 'native',
+    amount: parseEther('0.5').toString(), destination: env.cold.address, ...fee('4'),
+  })
+  await rejects(env.signer.propose({
+    id: randomUUID(), attempt: 0, chainId: 31337, method: 'gas.topUp', index: 1, asset: env.plain,
+    amount: PLAIN('200').toString(), destination: users[1]!.address, ...fee('25'),
+  }), 'INDEX_BUSY')
+
+  // 3) u2 有 open erc3009 时，gas.topUp 必须拒为 INDEX_BUSY
+  await env.signer.propose({
+    id: randomUUID(), attempt: 0, chainId: 31337, method: 'erc3009.transferWithAuthorization', index: 2, asset: env.usd,
+    amount: USD('200').toString(), destination: env.cold.address, ...fee('4'),
+  })
+  await rejects(env.signer.propose({
+    id: randomUUID(), attempt: 0, chainId: 31337, method: 'gas.topUp', index: 2, asset: env.plain,
+    amount: PLAIN('200').toString(), destination: users[2]!.address, ...fee('25'),
+  }), 'INDEX_BUSY')
+
+  // 4) u3 有 open gas.topUp 时，新发起 erc20.transfer 必须拒为 INDEX_BUSY
+  await env.signer.propose({
+    id: randomUUID(), attempt: 0, chainId: 31337, method: 'gas.topUp', index: 3, asset: env.plain,
+    amount: PLAIN('200').toString(), destination: users[3]!.address, ...fee('4'),
+  })
+  await env.send(users[3]!.address, parseEther('0.01'))
+  await rejects(env.signer.propose({
+    id: randomUUID(), attempt: 0, chainId: 31337, method: 'erc20.transfer', index: 3, asset: env.plain,
+    amount: PLAIN('200').toString(), destination: env.cold.address, ...fee('4'),
+  }), 'INDEX_BUSY')
+})

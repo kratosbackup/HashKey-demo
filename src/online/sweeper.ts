@@ -37,7 +37,9 @@ export class Sweeper {
       alert('destination-rollback', '签名机的冷地址授权 nonce 倒退，疑似数据库被回滚，归集暂停', { nonce: status.destination.nonce })
       return
     }
-    for (const op of this.#store.operations('open')) {
+    // 先推进补气操作再推进归集操作：补气在当前轮结算后，同地址在途 erc20.transfer 可在同一轮立即加价替换
+    const open = this.#store.operations('open').sort((a, b) => Number(b.method === 'gas.topUp') - Number(a.method === 'gas.topUp'))
+    for (const op of open) {
       await this.#isolated(op, () => this.#track(op, status))
     }
     let recheckFailed = false
@@ -160,6 +162,18 @@ export class Sweeper {
       // 替换被拒，之前的签名仍然有效，继续等它上链
       this.#store.removeAttempt(op.id, attempt.attempt)
       if (err.code === 'NONCE_CONSUMED') return // 刚好上链了，等结算即可
+      // 在途 erc20.transfer 因费用上涨或冷地址轮换加价替换而余额不足时，发起同资产补救性 gas.topUp 解除死锁
+      if (err.code === 'NEEDS_GAS' && op.method === 'erc20.transfer') {
+        const hasOpenTopUp = this.#store.operations('open').some((o) => o.index === op.index && o.method === 'gas.topUp')
+        if (!hasOpenTopUp) {
+          const { address } = this.#address(op.index)
+          await this.#start('gas.topUp', op.index, op.asset, BigInt(proposal.amount), address, {
+            maxFeePerGas: BigInt(proposal.maxFeePerGas),
+            maxPriorityFeePerGas: BigInt(proposal.maxPriorityFeePerGas),
+          }, status)
+        }
+        return
+      }
       alert(`replace:${op.id}:${err.code}`, '替换交易被签名机拒绝，继续等待原交易', { id: op.id, code: err.code, reason: err.message })
       return
     }
@@ -211,6 +225,11 @@ export class Sweeper {
 
     const currentDestination = status.destination!.address
     const moved = op.method !== 'gas.topUp' && last.proposal.destination.toLowerCase() !== currentDestination.toLowerCase()
+    // 同地址已有补救性 gas.topUp 在途时先等待其确认，避免重复撞 NEEDS_GAS 浪费提案配额
+    if (op.method === 'erc20.transfer' && this.#store.operations('open').some((o) => o.index === op.index && o.method === 'gas.topUp')) {
+      if (!moved) await this.#broadcast(op, currentDestination)
+      return
+    }
     if (moved || Date.now() - last.createdAt >= this.#config.stuckAfterMs) {
       const now = await this.#sources.currentFees()
       const fees = nextFees(last.proposal, status, now)
@@ -224,6 +243,10 @@ export class Sweeper {
         })
         await this.#sign(op, this.#store.attempts(op.id).at(-1)!, status)
         if (this.#store.attempts(op.id).length > attempts.length) return
+        if (op.method === 'erc20.transfer' && this.#store.operations('open').some((o) => o.index === op.index && o.method === 'gas.topUp')) {
+          if (!moved) await this.#broadcast(op, currentDestination)
+          return
+        }
         if (moved) {
           alert(`moved:${op.id}`, '冷地址已变更且替换交易未成功，停止广播旧签名', { id: op.id })
           return
@@ -250,7 +273,9 @@ export class Sweeper {
       }
       const last = attempts.findLast((a) => a.raw !== null)
       const relayed = op.method === 'gas.topUp' || op.method === 'erc3009.transferWithAuthorization'
-      const active = reopened ? undefined : this.#store.operations('open').find((o) => o.index === op.index)
+      const active = reopened
+        ? undefined
+        : this.#store.operations('open').find((o) => o.index === op.index && (o.method === 'native.transfer' || o.method === 'erc20.transfer'))
       const activeSigned = active ? this.#store.attempts(active.id).findLast((a) => a.raw !== null) : undefined
       const blocksActiveNonce = Boolean(
         !reopened && !relayed && last?.raw && active && activeSigned?.raw &&

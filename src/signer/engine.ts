@@ -323,7 +323,14 @@ export class SignerEngine {
   #checkSequence(p: Proposal, method: Method, existing: Operation | undefined, last: Signature | undefined, fees: Fees): void {
     if (!existing) {
       if (p.attempt !== 0) throw new Rejection('ATTEMPT_OUT_OF_ORDER', '首次提案的 attempt 必须是 0')
-      if (this.#store.pendingOperations().some((o) => o.index === p.index)) throw new Rejection('INDEX_BUSY', '该地址有未结算的操作')
+      const active = this.#store.pendingOperations().filter((o) => o.index === p.index)
+      if (active.length > 0) {
+        // gas.topUp 使用 relayer nonce，与充值地址 nonce 隔离：允许为同地址、同资产的在途 open erc20.transfer 发起单笔补救性补气；
+        // 任何其他并发组合（已有未决 gas.topUp、native.transfer、erc3009、不同资产或 reorged 操作）一律拒为 INDEX_BUSY。
+        const remedialTopUp = method === 'gas.topUp'
+          && active.every((o) => o.status === 'open' && o.method === 'erc20.transfer' && o.asset === p.asset)
+        if (!remedialTopUp) throw new Rejection('INDEX_BUSY', '该地址有未结算的操作')
+      }
       return
     }
     if (existing.status !== 'open' && existing.status !== 'reorged') throw new Rejection('OPERATION_CLOSED', '操作已结束')
