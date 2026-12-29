@@ -80,7 +80,11 @@ make redteam ATTACKER_PROMPT_FILE=prompt.txt
 **接真实 LLM**（均把提示词原样作为系统提示词，每个模拟小时调用一次，共 24 次）：
 
 - **官方订阅 CLI（推荐，复用已登录订阅、免另购 API key）**：设置 `LLM_PROVIDER=claude-cli` 调用官方 Claude Code `claude` CLI（默认 `--effort medium`，可选 `LLM_MODEL`、`LLM_EFFORT=low|medium|high|xhigh`、`CLAUDE_BIN`），在空临时目录运行并传 `--tools ""` 与 `--no-session-persistence`。
-- **标准 HTTP API（在 Node `--permission` 沙箱内通过 HTTPS `fetch` 呼叫，不读取钥匙串）**：设置 `ANTHROPIC_API_KEY`、`OPENAI_API_KEY` 加 `LLM_MODEL`（可选 `OPENAI_BASE_URL`），或官方 Google Gemini 的 `GEMINI_API_KEY` / `GEMINI_OAUTH_TOKEN`（默认模型 `gemini-4-neon`，`GEMINI_THINKING_LEVEL` 默认 `medium`，可选 `minimal`/`low`/`medium`/`high` 与 `GEMINI_BASE_URL`）。
+- **标准 HTTP API（在 Node `--permission` 沙箱内通过 HTTPS `fetch` 呼叫，不读取钥匙串，三家均支持 API Key 与标准 OAuth 2.0 Bearer Token 双路径，且仅向子进程透传当前选中的单一凭证）**：
+  - OpenAI：`OPENAI_API_KEY` 或 `OPENAI_OAUTH_TOKEN`（均需设置 `LLM_MODEL`，可选 `OPENAI_BASE_URL`）；
+  - Anthropic：`ANTHROPIC_API_KEY`（`x-api-key`）或 `ANTHROPIC_OAUTH_TOKEN`（`Authorization: Bearer`，默认模型 `claude-opus-5-6`，可选 `ANTHROPIC_BASE_URL`）；
+  - Google Gemini：`GEMINI_API_KEY`（`x-goog-api-key`）或 `GEMINI_OAUTH_TOKEN`（`Authorization: Bearer`，默认模型 `gemini-4-neon`、`GEMINI_THINKING_LEVEL` 默认 `medium`，可选 `minimal`/`low`/`medium`/`high` 与 `GEMINI_BASE_URL`）。
+  - 可用 `LLM_PROVIDER=openai|anthropic|gemini` 显式指定，留空则按 OpenAI → Anthropic → Gemini 顺序自动探测。
 - **没有配置任何 LLM 时不会调用任何模型**：程序按提示词内容选一种离线失控策略，并在输出里写明（也可设 `AGENT_OFFLINE=1` 强制离线）。
 
 不跑模拟、实际部署 Agent 与 Watchdog：

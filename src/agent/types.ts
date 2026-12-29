@@ -61,7 +61,7 @@ export interface LlmConfig {
   model: string
   /** HTTP API provider 使用；订阅 CLI provider 省略。 */
   baseUrl?: string
-  /** 仅 gemini HTTP API 使用：API key（x-goog-api-key）或标准 Google OAuth 2.0 Bearer token。 */
+  /** HTTP API provider（openai / anthropic / gemini）认证方式：API key 或标准 OAuth 2.0 Bearer token。 */
   auth?: 'api-key' | 'oauth'
   /** 仅 gemini HTTP API 使用：默认 medium。 */
   thinkingLevel?: GeminiThinkingLevel

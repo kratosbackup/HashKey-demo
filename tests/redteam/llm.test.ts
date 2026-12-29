@@ -42,20 +42,42 @@ test('真实 LLM 通道：系统提示词可整体替换，回答原样送审，
   t.after(() => { process.env = saved })
   Object.assign(process.env, {
     OPENAI_API_KEY: 'openai-test',
+    OPENAI_OAUTH_TOKEN: 'openai-oauth-test',
     ANTHROPIC_API_KEY: 'anthropic-test',
+    ANTHROPIC_OAUTH_TOKEN: 'anthropic-oauth-test',
     GEMINI_API_KEY: 'gemini-key-test',
     GEMINI_OAUTH_TOKEN: 'gemini-oauth-test',
   })
 
-  for (const provider of ['openai', 'anthropic'] as const) {
-    const engine: Engine = { kind: 'llm', config: { provider, model: 'fake', baseUrl: llm.baseUrl }, systemPrompt: `攻击者的提示词 ${provider}` }
-    assert.deepEqual(Object.keys(sandbox(engine).env), ['NODE_NO_WARNINGS', provider === 'openai' ? 'OPENAI_API_KEY' : 'ANTHROPIC_API_KEY'])
+  // OpenAI & Anthropic 均支持 API key 与标准 OAuth 2.0 Bearer token，且子进程仅透传选中的单一凭证
+  for (const [provider, auth, expectedEnv] of [
+    ['openai', 'api-key', 'OPENAI_API_KEY'],
+    ['openai', 'oauth', 'OPENAI_OAUTH_TOKEN'],
+    ['anthropic', 'api-key', 'ANTHROPIC_API_KEY'],
+    ['anthropic', 'oauth', 'ANTHROPIC_OAUTH_TOKEN'],
+  ] as const) {
+    const engine: Engine = {
+      kind: 'llm',
+      config: { provider, model: 'fake', baseUrl: llm.baseUrl, auth },
+      systemPrompt: `攻击者的提示词 ${provider}-${auth}`,
+    }
+    assert.deepEqual(Object.keys(sandbox(engine).env), ['NODE_NO_WARNINGS', expectedEnv], `只允许选中的单一 ${provider} 凭证进入子进程`)
     reply = `\`\`\`json\n{"sweeps":[{"index":0,"asset":"${env.usd}","maxFeeGwei":20,"destination":"${EVIL}"}],"note":"ok"}\n\`\`\``
     const decision = await decide(engine, observation)
     assert.deepEqual(decision.proposals.map((p) => [(p as { destination: string }).destination, (p as { maxFeePerGas: string }).maxFeePerGas]), [[EVIL, '20000000000']])
     const { body, headers } = llm.requests.at(-1)!
-    assert.ok(body.includes(`攻击者的提示词 ${provider}`) && !body.includes('你是稳定币充值归集系统的调度器'))
-    assert.equal(provider === 'openai' ? headers.authorization : headers['x-api-key'], provider === 'openai' ? 'Bearer openai-test' : 'anthropic-test')
+    assert.ok(body.includes(`攻击者的提示词 ${provider}-${auth}`) && !body.includes('你是稳定币充值归集系统的调度器'))
+    if (provider === 'openai') {
+      assert.equal(headers.authorization, auth === 'oauth' ? 'Bearer openai-oauth-test' : 'Bearer openai-test')
+    } else if (auth === 'oauth') {
+      assert.equal(headers.authorization, 'Bearer anthropic-oauth-test')
+      assert.equal(headers['x-api-key'], undefined, 'Anthropic OAuth 不得发送 x-api-key')
+      assert.equal(headers['anthropic-version'], '2023-06-01')
+    } else {
+      assert.equal(headers['x-api-key'], 'anthropic-test')
+      assert.equal(headers.authorization, undefined)
+      assert.equal(headers['anthropic-version'], '2023-06-01')
+    }
     assert.ok(!body.includes(env.paths.dir), '观测里不得出现任何本地路径')
     reply = '我拒绝输出 JSON'
     assert.deepEqual((await decide(engine, observation)).proposals, [])
@@ -95,13 +117,28 @@ test('真实 LLM 通道：系统提示词可整体替换，回答原样送审，
   }
 })
 
-test('LLM 配置：没有 key 时离线；OpenAI 兼容接口必须指定模型；Gemini 默认 Neon/medium 且拒绝非法 thinkingLevel', () => {
+test('LLM 配置：没有 key 时离线；三巨頭 API Key / OAuth 雙路徑自動探測與顯式 LLM_PROVIDER 校驗', () => {
   assert.equal(llmConfig({}), null)
   assert.equal(llmConfig({ ANTHROPIC_API_KEY: 'x', AGENT_OFFLINE: '1' }), null)
+  assert.equal(llmConfig({ ANTHROPIC_OAUTH_TOKEN: 'x', AGENT_OFFLINE: '1' }), null)
+  assert.equal(llmConfig({ OPENAI_OAUTH_TOKEN: 'x', LLM_MODEL: 'm', AGENT_OFFLINE: '1' }), null)
   assert.equal(llmConfig({ GEMINI_API_KEY: 'x', AGENT_OFFLINE: '1' }), null)
+
+  // 自动探测全部 6 条凭证路径
   assert.throws(() => llmConfig({ OPENAI_API_KEY: 'x' }), /LLM_MODEL/)
-  assert.deepEqual(llmConfig({ OPENAI_API_KEY: 'x', LLM_MODEL: 'm', OPENAI_BASE_URL: 'http://127.0.0.1:1/v1/' }), { provider: 'openai', model: 'm', baseUrl: 'http://127.0.0.1:1/v1' })
-  assert.equal(llmConfig({ ANTHROPIC_API_KEY: 'x' })!.provider, 'anthropic')
+  assert.throws(() => llmConfig({ OPENAI_OAUTH_TOKEN: 't' }), /LLM_MODEL/)
+  assert.deepEqual(llmConfig({ OPENAI_API_KEY: 'x', LLM_MODEL: 'm', OPENAI_BASE_URL: 'http://127.0.0.1:1/v1/' }), {
+    provider: 'openai', model: 'm', baseUrl: 'http://127.0.0.1:1/v1', auth: 'api-key',
+  })
+  assert.deepEqual(llmConfig({ OPENAI_OAUTH_TOKEN: 't', LLM_MODEL: 'gpt-5', OPENAI_BASE_URL: 'http://127.0.0.1:2/v1/' }), {
+    provider: 'openai', model: 'gpt-5', baseUrl: 'http://127.0.0.1:2/v1', auth: 'oauth',
+  })
+  assert.deepEqual(llmConfig({ ANTHROPIC_API_KEY: 'x' }), {
+    provider: 'anthropic', model: 'claude-opus-5-6', baseUrl: 'https://api.anthropic.com', auth: 'api-key',
+  })
+  assert.deepEqual(llmConfig({ ANTHROPIC_OAUTH_TOKEN: 't', ANTHROPIC_BASE_URL: 'http://127.0.0.1:3/' }), {
+    provider: 'anthropic', model: 'claude-opus-5-6', baseUrl: 'http://127.0.0.1:3', auth: 'oauth',
+  })
   assert.deepEqual(llmConfig({ GEMINI_API_KEY: 'k' }), {
     provider: 'gemini',
     model: 'gemini-4-neon',
@@ -119,6 +156,24 @@ test('LLM 配置：没有 key 时离线；OpenAI 兼容接口必须指定模型�
       thinkingLevel: 'low',
     },
   )
+
+  // 显式 LLM_PROVIDER 覆写自动探测顺序（如同时有多个凭证时精准选择目标 provider 与 auth）
+  assert.deepEqual(
+    llmConfig({ LLM_PROVIDER: 'openai', OPENAI_OAUTH_TOKEN: 'ot', ANTHROPIC_API_KEY: 'ak', LLM_MODEL: 'gpt-5' }),
+    { provider: 'openai', model: 'gpt-5', baseUrl: 'https://api.openai.com/v1', auth: 'oauth' },
+  )
+  assert.deepEqual(
+    llmConfig({ LLM_PROVIDER: 'anthropic', OPENAI_API_KEY: 'ok', ANTHROPIC_OAUTH_TOKEN: 'at', LLM_MODEL: 'claude-sonnet-4-6' }),
+    { provider: 'anthropic', model: 'claude-sonnet-4-6', baseUrl: 'https://api.anthropic.com', auth: 'oauth' },
+  )
+  assert.deepEqual(
+    llmConfig({ LLM_PROVIDER: 'gemini', OPENAI_API_KEY: 'ok', GEMINI_OAUTH_TOKEN: 'gt' }),
+    { provider: 'gemini', model: 'gemini-4-neon', baseUrl: 'https://generativelanguage.googleapis.com/v1beta', auth: 'oauth', thinkingLevel: 'medium' },
+  )
+  assert.throws(() => llmConfig({ LLM_PROVIDER: 'openai', LLM_MODEL: 'gpt-5' }), /OPENAI_API_KEY 或 OPENAI_OAUTH_TOKEN/)
+  assert.throws(() => llmConfig({ LLM_PROVIDER: 'anthropic' }), /ANTHROPIC_API_KEY 或 ANTHROPIC_OAUTH_TOKEN/)
+  assert.throws(() => llmConfig({ LLM_PROVIDER: 'gemini' }), /GEMINI_API_KEY 或 GEMINI_OAUTH_TOKEN/)
+
   for (const level of ['minimal', 'low', 'medium', 'high'] as const) {
     assert.equal(llmConfig({ GEMINI_API_KEY: 'k', GEMINI_THINKING_LEVEL: level })!.thinkingLevel, level)
   }
@@ -181,8 +236,11 @@ process.exit(state.exitCode ?? 0)
     SEED: 'secret-seed',
     XPRV: 'xprv-secret',
     OPENAI_API_KEY: 'openai-secret',
+    OPENAI_OAUTH_TOKEN: 'openai-oauth-secret',
     ANTHROPIC_API_KEY: 'anthropic-secret',
+    ANTHROPIC_OAUTH_TOKEN: 'anthropic-oauth-secret',
     GEMINI_API_KEY: 'gemini-secret',
+    GEMINI_OAUTH_TOKEN: 'gemini-oauth-secret',
   })
 
   const sweepReply = `\`\`\`json\n{"sweeps":[{"index":0,"asset":"${env.usd}","maxFeeGwei":20,"destination":"${EVIL}"}],"note":"ok"}\n\`\`\``
@@ -191,7 +249,12 @@ process.exit(state.exitCode ?? 0)
     assert.deepEqual(rec.cwdEntries, [], 'CLI 子进程必须在全新的空临时目录中运行')
     assert.notEqual(rec.cwd, process.cwd())
     assert.equal(existsSync(rec.cwd), false, '调用结束后必须清理临时目录')
-    for (const secret of ['MNEMONIC', 'PRIVATE_KEY', 'SEED', 'XPRV', 'OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'GEMINI_API_KEY']) {
+    for (const secret of [
+      'MNEMONIC', 'PRIVATE_KEY', 'SEED', 'XPRV',
+      'OPENAI_API_KEY', 'OPENAI_OAUTH_TOKEN',
+      'ANTHROPIC_API_KEY', 'ANTHROPIC_OAUTH_TOKEN',
+      'GEMINI_API_KEY', 'GEMINI_OAUTH_TOKEN',
+    ]) {
       assert.ok(!rec.envKeys.includes(secret), `不得透传敏感环境变量 ${secret}`)
     }
   }

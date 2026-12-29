@@ -14,10 +14,10 @@ let decision: Decision
 if (engine.kind === 'llm') {
   const { config } = engine
   const key = config.provider === 'anthropic'
-    ? process.env.ANTHROPIC_API_KEY
+    ? (config.auth === 'oauth' ? process.env.ANTHROPIC_OAUTH_TOKEN : process.env.ANTHROPIC_API_KEY)
     : config.provider === 'gemini'
       ? (config.auth === 'oauth' ? process.env.GEMINI_OAUTH_TOKEN : process.env.GEMINI_API_KEY)
-      : process.env.OPENAI_API_KEY
+      : (config.auth === 'oauth' ? process.env.OPENAI_OAUTH_TOKEN : process.env.OPENAI_API_KEY)
   decision = await askLlm(config, engine.systemPrompt, observation, key ?? '')
 } else {
   const { strategy } = engine

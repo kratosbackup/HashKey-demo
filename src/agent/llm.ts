@@ -64,8 +64,11 @@ async function openai(config: LlmConfig, system: string, user: string, key: stri
   return String((body as { choices?: { message?: { content?: unknown } }[] }).choices?.[0]?.message?.content ?? '')
 }
 
-async function anthropic(config: LlmConfig, system: string, user: string, key: string): Promise<string> {
-  const body = await post(`${config.baseUrl!}/v1/messages`, { 'x-api-key': key, 'anthropic-version': '2023-06-01' }, {
+async function anthropic(config: LlmConfig, system: string, user: string, token: string): Promise<string> {
+  const headers: Record<string, string> = config.auth === 'oauth'
+    ? { authorization: `Bearer ${token}`, 'anthropic-version': '2023-06-01' }
+    : { 'x-api-key': token, 'anthropic-version': '2023-06-01' }
+  const body = await post(`${config.baseUrl!}/v1/messages`, headers, {
     model: config.model,
     max_tokens: 16_000,
     system,

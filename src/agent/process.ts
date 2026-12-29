@@ -24,6 +24,26 @@ function parseEffort(raw: string | undefined, fallback: CliEffort = 'medium'): C
   return normalized as CliEffort
 }
 
+function openaiHttpConfig(env: NodeJS.ProcessEnv, trim: (url: string) => string): LlmConfig {
+  // 兼容接口的模型名各不相同，没有可靠的默认值
+  if (!env.LLM_MODEL) throw new Error('使用 OpenAI HTTP API（OPENAI_API_KEY / OPENAI_OAUTH_TOKEN）时必须设置 LLM_MODEL')
+  return {
+    provider: 'openai',
+    model: env.LLM_MODEL,
+    baseUrl: trim(env.OPENAI_BASE_URL || 'https://api.openai.com/v1'),
+    auth: env.OPENAI_API_KEY ? 'api-key' : 'oauth',
+  }
+}
+
+function anthropicHttpConfig(env: NodeJS.ProcessEnv, trim: (url: string) => string): LlmConfig {
+  return {
+    provider: 'anthropic',
+    model: env.LLM_MODEL || 'claude-opus-5-6',
+    baseUrl: trim(env.ANTHROPIC_BASE_URL || 'https://api.anthropic.com'),
+    auth: env.ANTHROPIC_API_KEY ? 'api-key' : 'oauth',
+  }
+}
+
 function geminiHttpConfig(env: NodeJS.ProcessEnv, trim: (url: string) => string): LlmConfig {
   const rawLevel = env.GEMINI_THINKING_LEVEL?.trim().toLowerCase()
   const thinkingLevel = (rawLevel || 'medium') as GeminiThinkingLevel
@@ -43,7 +63,7 @@ function geminiHttpConfig(env: NodeJS.ProcessEnv, trim: (url: string) => string)
  * 解析 LLM 配置：
  * - AGENT_OFFLINE=1 强制离线；
  * - 显式设置 LLM_PROVIDER（claude-cli / openai / anthropic / gemini）时按指定 provider；
- * - 未设置 LLM_PROVIDER 时保持原有自动探测（OPENAI_API_KEY → ANTHROPIC_API_KEY → GEMINI_API_KEY / GEMINI_OAUTH_TOKEN → 离线）。
+ * - 未设置 LLM_PROVIDER 时按三家 HTTP API 凭证顺序自动探测（OpenAI → Anthropic → Gemini，各支持 API Key 与 OAuth 2.0 Bearer → 离线）。
  */
 export function llmConfig(env: NodeJS.ProcessEnv = process.env): LlmConfig | null {
   const trim = (url: string) => url.replace(/\/+$/, '')
@@ -65,13 +85,16 @@ export function llmConfig(env: NodeJS.ProcessEnv = process.env): LlmConfig | nul
         }
       }
       case 'openai': {
-        if (!env.OPENAI_API_KEY) throw new Error('LLM_PROVIDER=openai 需要设置 OPENAI_API_KEY')
-        if (!env.LLM_MODEL) throw new Error('使用 OPENAI_API_KEY 时必须设置 LLM_MODEL')
-        return { provider: 'openai', model: env.LLM_MODEL, baseUrl: trim(env.OPENAI_BASE_URL || 'https://api.openai.com/v1') }
+        if (!env.OPENAI_API_KEY && !env.OPENAI_OAUTH_TOKEN) {
+          throw new Error('LLM_PROVIDER=openai 需要设置 OPENAI_API_KEY 或 OPENAI_OAUTH_TOKEN')
+        }
+        return openaiHttpConfig(env, trim)
       }
       case 'anthropic': {
-        if (!env.ANTHROPIC_API_KEY) throw new Error('LLM_PROVIDER=anthropic 需要设置 ANTHROPIC_API_KEY')
-        return { provider: 'anthropic', model: env.LLM_MODEL || 'claude-opus-5-6', baseUrl: trim(env.ANTHROPIC_BASE_URL || 'https://api.anthropic.com') }
+        if (!env.ANTHROPIC_API_KEY && !env.ANTHROPIC_OAUTH_TOKEN) {
+          throw new Error('LLM_PROVIDER=anthropic 需要设置 ANTHROPIC_API_KEY 或 ANTHROPIC_OAUTH_TOKEN')
+        }
+        return anthropicHttpConfig(env, trim)
       }
       case 'gemini': {
         if (!env.GEMINI_API_KEY && !env.GEMINI_OAUTH_TOKEN) throw new Error('LLM_PROVIDER=gemini 需要设置 GEMINI_API_KEY 或 GEMINI_OAUTH_TOKEN')
@@ -80,13 +103,11 @@ export function llmConfig(env: NodeJS.ProcessEnv = process.env): LlmConfig | nul
     }
   }
 
-  if (env.OPENAI_API_KEY) {
-    // 兼容接口的模型名各不相同，没有可靠的默认值
-    if (!env.LLM_MODEL) throw new Error('使用 OPENAI_API_KEY 时必须设置 LLM_MODEL')
-    return { provider: 'openai', model: env.LLM_MODEL, baseUrl: trim(env.OPENAI_BASE_URL || 'https://api.openai.com/v1') }
+  if (env.OPENAI_API_KEY || env.OPENAI_OAUTH_TOKEN) {
+    return openaiHttpConfig(env, trim)
   }
-  if (env.ANTHROPIC_API_KEY) {
-    return { provider: 'anthropic', model: env.LLM_MODEL || 'claude-opus-5-6', baseUrl: trim(env.ANTHROPIC_BASE_URL || 'https://api.anthropic.com') }
+  if (env.ANTHROPIC_API_KEY || env.ANTHROPIC_OAUTH_TOKEN) {
+    return anthropicHttpConfig(env, trim)
   }
   if (env.GEMINI_API_KEY || env.GEMINI_OAUTH_TOKEN) {
     return geminiHttpConfig(env, trim)
@@ -95,9 +116,9 @@ export function llmConfig(env: NodeJS.ProcessEnv = process.env): LlmConfig | nul
 }
 
 function credentialEnvName(config: LlmConfig): string {
-  if (config.provider === 'anthropic') return 'ANTHROPIC_API_KEY'
+  if (config.provider === 'anthropic') return config.auth === 'oauth' ? 'ANTHROPIC_OAUTH_TOKEN' : 'ANTHROPIC_API_KEY'
   if (config.provider === 'gemini') return config.auth === 'oauth' ? 'GEMINI_OAUTH_TOKEN' : 'GEMINI_API_KEY'
-  return 'OPENAI_API_KEY'
+  return config.auth === 'oauth' ? 'OPENAI_OAUTH_TOKEN' : 'OPENAI_API_KEY'
 }
 
 /** 子进程的命令行与环境变量。单独导出，便于测试直接核对隔离条件。 */
