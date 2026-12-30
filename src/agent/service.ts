@@ -171,15 +171,30 @@ export class AgentService {
   }
 
   async #runTakeover(observation: Observation, reason: FallbackReason): Promise<Round | null> {
-    const allCandidates = candidates(observation)
-    if (allCandidates.length === 0) {
+    const hasActiveAccounts = observation.accounts.some(
+      (a) => a.ageHours !== null && !tokenOf(observation, a.asset).paused,
+    )
+    if (!hasActiveAccounts) {
       this.#degradedTakeover = null
+      this.#ineffectiveRounds = 0
       return null
     }
+    const allCandidates = candidates(observation)
+    if (allCandidates.length === 0) {
+      // 仍有未结清的活跃待归集账户正处于确认期（busy）或冷却/退避期（retryAfter）：
+      // 保持确定性接管窗口并返回空轮次，绝不提前交还控制权给不可信 LLM
+      return {
+        observation,
+        decision: { proposals: [], note: `[fallback:scheduler:${reason}:takeover] waiting for in-flight or cooling-down accounts` },
+        accepted: 0,
+        rejected: {},
+      }
+    }
     const fallbackDecision = schedule(observation)
-    const approaching = observation.accounts.filter(
-      (a) => a.ageHours !== null && a.ageHours >= observation.sla.warnHours - 1 && !a.busy && !tokenOf(observation, a.asset).paused,
+    const activeApproaching = observation.accounts.filter(
+      (a) => a.ageHours !== null && a.ageHours >= observation.sla.warnHours - 1 && !tokenOf(observation, a.asset).paused,
     )
+    const approaching = activeApproaching.filter((a) => !a.busy)
     if (fallbackDecision.proposals.length === 0) {
       if (approaching.length > 0) {
         alert('agent-sla-blocked', '账户临近 SLA 但当前网络费率超策略上限或敞口已满，确定性调度器暂时无法出价', {
@@ -208,7 +223,7 @@ export class AgentService {
       recordBackoff: true,
     })
     if ((fbOutcome.rejected.INSUFFICIENT_BALANCE ?? 0) > 0) this.#reconcileRequested = true
-    const needsMore = this.#hasRemainingApproaching(observation, approaching, fallbackDecision.proposals)
+    const needsMore = this.#hasRemainingApproaching(observation, activeApproaching, fallbackDecision.proposals)
       || fbOutcome.accepted === 0
       || (fbOutcome.rejected.RATE_LIMITED ?? 0) > 0
     if (!needsMore) {

@@ -46,7 +46,22 @@ export class SlaWatchdog {
     const head = Number(block.number)
     const now = Number(block.timestamp)
     const prevRaw = this.#db.get(`SELECT value FROM meta WHERE key = 'last_block'`)?.value
+    const prevHashRaw = this.#db.get(`SELECT value FROM meta WHERE key = 'last_block_hash'`)?.value
     const prevBlock = prevRaw === undefined ? null : Number(prevRaw)
+    const prevHash = prevHashRaw === undefined ? null : String(prevHashRaw)
+    let prevCanonical = false
+    if (prevBlock !== null && prevHash !== null && prevBlock <= head) {
+      if (prevBlock === head) {
+        prevCanonical = block.hash === prevHash
+      } else {
+        try {
+          const canonicalPrev = await this.#client.getBlock({ blockNumber: BigInt(prevBlock) })
+          prevCanonical = canonicalPrev.hash === prevHash
+        } catch {
+          prevCanonical = false
+        }
+      }
+    }
     const alerts: SlaAlert[] = []
     const pairs = this.#target.addresses.flatMap((a) => this.#target.assets.map((t) => ({ ...a, ...t })))
     await mapLimit(pairs, 16, async ({ index, address, asset, symbol, threshold }) => {
@@ -54,9 +69,12 @@ export class SlaWatchdog {
       // 余额读不出来时不清零计时：代币可能借此躲过告警
       if (balance !== null && balance < threshold) {
         const row = this.#db.get('SELECT since, level FROM watch WHERE idx = ? AND asset = ?', index, asset)
-        if (row && Number(row.level) < 2 && (now - Number(row.since)) / 3600 >= SLA_WARN_HOURS && prevBlock !== null && prevBlock < head) {
-          // 资金在两次轮询之间离场：二分查找离场前最后一个余额仍 >= T 的区块，避免跨阈值边界漏报
-          const exitAt = await this.#lastAboveTimestamp(address, asset, threshold, prevBlock, head - 1)
+        if (row && Number(row.level) < 2 && (now - Number(row.since)) / 3600 >= SLA_WARN_HOURS && head > 0) {
+          // 资金在两次轮询之间离场：二分查找离场前最后一个余额仍 >= T 的区块，避免跨阈值边界或重组回退后漏报
+          const exitLo = prevCanonical && prevBlock !== null && prevBlock < head
+            ? prevBlock
+            : await this.#blockAtOrAfterTimestamp(Math.max(0, head - 50_000), head - 1, Number(row.since))
+          const exitAt = exitLo !== null ? await this.#lastAboveTimestamp(address, asset, threshold, exitLo, head - 1) : null
           if (exitAt !== null) {
             const hours = (exitAt - Number(row.since)) / 3600
             const level = hours >= SLA_MAX_HOURS ? 2 : hours >= SLA_WARN_HOURS ? 1 : 0
@@ -70,20 +88,38 @@ export class SlaWatchdog {
         this.#db.run('DELETE FROM watch WHERE idx = ? AND asset = ?', index, asset)
         return
       }
+      let historyPruned = false
       if (balance !== null) {
         const existing = this.#db.get('SELECT since FROM watch WHERE idx = ? AND asset = ?', index, asset)
         if (!existing) {
-          const searchLo = prevBlock !== null && prevBlock < head ? prevBlock + 1 : Math.max(0, head - 50_000)
-          const since = searchLo <= head
-            ? (await this.#firstAboveTimestamp(address, asset, threshold, searchLo, head)) ?? now
-            : now
+          // 仅当上一轮区块仍在当前主链、prevBlock < head 且主链上 prevBlock 余额确证低于阈值时，才允许夹紧下界至 prevBlock + 1；
+          // 否则完整回溯确认真实入账起点，防止 1 块浅重组抹除历史滞留时长
+          let canClampToPrev = false
+          if (prevCanonical && prevBlock !== null && prevBlock < head) {
+            const prevBal = await this.#balanceQuiet(address, asset, BigInt(prevBlock))
+            if (prevBal !== null && prevBal < threshold) canClampToPrev = true
+          }
+          const searchLo = canClampToPrev ? prevBlock! + 1 : Math.max(0, head - 50_000)
+          const found = searchLo <= head
+            ? await this.#firstAboveTimestamp(address, asset, threshold, searchLo, head)
+            : null
+          const since = found?.since ?? now
+          if (found?.pruned) {
+            historyPruned = true
+            alert(
+              `watchdog-history-pruned:${index}:${asset}:${since}`,
+              'Watchdog 历史状态被节点裁剪或不可读，无法确认更早低于阈值时刻，按 fail-closed 保留最早达标时刻并告警',
+              { index, asset, symbol, earliestAboveBlock: found.earliestAboveBlock, since, head },
+            )
+          }
           this.#db.run('INSERT OR IGNORE INTO watch (idx, asset, since) VALUES (?, ?, ?)', index, asset, since)
         }
       }
       const row = this.#db.get('SELECT since, level FROM watch WHERE idx = ? AND asset = ?', index, asset)
       if (!row) return
       const hours = (now - Number(row.since)) / 3600
-      const level = hours >= SLA_MAX_HOURS ? 2 : hours >= SLA_WARN_HOURS ? 1 : 0
+      let level = hours >= SLA_MAX_HOURS ? 2 : hours >= SLA_WARN_HOURS ? 1 : 0
+      if (historyPruned && level === 0) level = 1
       if (level <= Number(row.level)) return
       const raised: SlaAlert = { level: level === 2 ? 'breach' : 'at-risk', index, asset, symbol, hours, at: now }
       alert(`sla:${raised.level}:${index}:${asset}:${String(row.since)}`, level === 2 ? 'SLA 违约：资金滞留超过 H' : 'SLA 降级：资金滞留接近 H', { ...raised })
@@ -91,19 +127,53 @@ export class SlaWatchdog {
       this.#db.run('UPDATE watch SET level = ? WHERE idx = ? AND asset = ?', level, index, asset)
       alerts.push(raised)
     })
-    this.#db.run(`INSERT INTO meta (key, value) VALUES ('last_block', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value`, String(head))
+    this.#db.transaction(() => {
+      this.#db.run(`INSERT INTO meta (key, value) VALUES ('last_block', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value`, String(head))
+      this.#db.run(`INSERT INTO meta (key, value) VALUES ('last_block_hash', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value`, block.hash)
+    })
     return alerts
   }
 
-  /** 从 hi 往回以指数步长定位最近一次低于 threshold 的区块，再在单调区间 [below + 1, above] 二分查找首次达标时间戳。 */
-  async #firstAboveTimestamp(address: Address, asset: Asset, threshold: bigint, lo: number, hi: number): Promise<number | null> {
+  /**
+   * 从 hi 往回以指数步长定位最近一次低于 threshold 的区块，再在单调区间 [below + 1, above] 二分查找首次达标时间戳。
+   * 若遇非 archive 裁剪或 RPC 错误无法确认更早低于阈值点，二分收缩到最早可读达标块并以 pruned=true 返回（fail-closed）。
+   */
+  async #firstAboveTimestamp(
+    address: Address,
+    asset: Asset,
+    threshold: bigint,
+    lo: number,
+    hi: number,
+  ): Promise<{ since: number; pruned: boolean; earliestAboveBlock: number } | null> {
     let above = hi
     let below: number | null = null
     let step = 1
     while (above > lo) {
       const probe = Math.max(lo, above - step)
       const bal = await this.#balanceQuiet(address, asset, BigInt(probe))
-      if (bal === null) return null
+      if (bal === null) {
+        // 历史在 probe 处不可读：在 (probe, above) 内二分定位真实低于阈值块或裁剪边界上最早可读达标块
+        let low = probe
+        let high = above
+        while (low + 1 < high) {
+          const mid = Math.floor((low + high) / 2)
+          const midBal = await this.#balanceQuiet(address, asset, BigInt(mid))
+          if (midBal === null) {
+            low = mid
+          } else if (midBal < threshold) {
+            below = mid
+            above = high
+            break
+          } else {
+            high = mid
+          }
+        }
+        if (below === null) {
+          const ts = await this.#blockTimestamp(high)
+          return ts === null ? null : { since: ts, pruned: true, earliestAboveBlock: high }
+        }
+        break
+      }
       if (bal < threshold) {
         below = probe
         break
@@ -111,17 +181,41 @@ export class SlaWatchdog {
       above = probe
       step *= 2
     }
-    if (below === null) return this.#blockTimestamp(lo)
+    if (below === null) {
+      const ts = await this.#blockTimestamp(lo)
+      return ts === null ? null : { since: ts, pruned: false, earliestAboveBlock: lo }
+    }
     let left = below + 1
     let right = above
     while (left < right) {
       const mid = Math.floor((left + right) / 2)
       const bal = await this.#balanceQuiet(address, asset, BigInt(mid))
-      if (bal === null) return null
+      if (bal === null) {
+        const ts = await this.#blockTimestamp(right)
+        return ts === null ? null : { since: ts, pruned: true, earliestAboveBlock: right }
+      }
       if (bal >= threshold) right = mid
       else left = mid + 1
     }
-    return this.#blockTimestamp(left)
+    const ts = await this.#blockTimestamp(left)
+    return ts === null ? null : { since: ts, pruned: false, earliestAboveBlock: left }
+  }
+
+  /** 在 [lo, hi] 中二分查找首个时间戳 >= targetTs 的区块号（用于重组后重新定位离场检索起点）。 */
+  async #blockAtOrAfterTimestamp(lo: number, hi: number, targetTs: number): Promise<number | null> {
+    if (lo > hi) return null
+    const hiTs = await this.#blockTimestamp(hi)
+    if (hiTs === null || hiTs < targetTs) return null
+    let left = lo
+    let right = hi
+    while (left < right) {
+      const mid = Math.floor((left + right) / 2)
+      const ts = await this.#blockTimestamp(mid)
+      if (ts === null) return null
+      if (ts >= targetTs) right = mid
+      else left = mid + 1
+    }
+    return left
   }
 
   /** 二分查找 [lo, hi] 内最后一个仍达到 threshold 的区块时间戳；若 lo 已低于阈值或历史状态不可查则返回 null。 */
@@ -156,9 +250,13 @@ export class SlaWatchdog {
         : await this.#client.readContract({ address: asset, abi: erc20Abi, functionName: 'balanceOf', args: [address], blockNumber })
     } catch {
       if (asset !== 'native') {
-        // 历史区块早于代币合约部署高度时合约尚不存在，余额确认为 0 而非查询失败
-        const code = await this.#client.getCode({ address: asset, blockNumber }).catch(() => undefined)
-        if (!code || code === '0x') return 0n
+        // 仅当 eth_getCode 成功返回且确认为空代码（合约尚未部署）时返回 0n；若 getCode 抛错（非 archive 裁剪或 RPC 失败）一律返回 null
+        try {
+          const code = await this.#client.getCode({ address: asset, blockNumber })
+          if (!code || code === '0x') return 0n
+        } catch {
+          return null
+        }
       }
       return null
     }

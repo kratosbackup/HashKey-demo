@@ -841,9 +841,19 @@ export class SignerEngine {
       address: token, abi: erc20Abi, functionName: 'balanceOf', args: [from], blockNumber: BigInt(op.startBlock),
     }).catch(() => null)
     if (balStart === null) {
-      // 非 archive 节点裁剪历史状态时回退至签发时落盘的 sourceBalance；若合约在该高度尚未部署则跳过
-      const code = await this.#client.getCode({ address: token, blockNumber: BigInt(op.startBlock) }).catch(() => undefined)
-      if (code === undefined || code === '0x') return false
+      // 非 archive 节点裁剪历史状态时回退至签发时落盘的 sourceBalance；仅当明确查得合约在该高度尚未部署时跳过
+      let code: Hex | undefined
+      let codeChecked = false
+      try {
+        code = await this.#client.getCode({ address: token, blockNumber: BigInt(op.startBlock) })
+        codeChecked = true
+      } catch {
+        // 非 archive 裁剪（missing trie node）或 RPC 错误：绝不误判为合约未部署，fail-closed 回退至 op.sourceBalance
+      }
+      if (codeChecked && (!code || code === '0x')) return false
+      if (op.sourceBalance < op.amount) {
+        throw new Error(`无法读取历史区块 ${op.startBlock} 的发送方余额且缺少有效签发基准，阻断 EIP-3009 静默盗币核验`)
+      }
       balStart = op.sourceBalance
     }
     const balFinal = await this.#client.readContract({

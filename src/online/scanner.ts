@@ -141,7 +141,14 @@ export class Scanner {
           blockNumber === lastBlock ? Promise.resolve(undefined) : this.balanceAt(index, asset, address, lastBlock),
         ])
         const actualEnd = endActual === undefined ? blockActual : endActual
-        const floor = prevActual !== null && prevActual > base ? prevActual : base
+        const floor = await this.#resolvePrevFloor(index, asset, address, blockNumber, prevActual, base)
+        if (floor === null) {
+          held.set(key, 'unavailable')
+          alert(`held-unverifiable:${key}`, '前置历史区块连续不可读，无法核实单块净增基线，充值暂不入账待人工核查', {
+            index, asset, blockNumber, lookback: MAX_REVERT_LOOKBACK,
+          })
+          return
+        }
         const expectedBlock = floor + delta
         const expectedEnd = base + delta
         if (blockActual !== null && actualEnd !== null && blockActual >= expectedBlock && actualEnd >= expectedEnd) return
@@ -153,26 +160,53 @@ export class Scanner {
       }
       const endActual = await this.balanceAt(index, asset, address, lastBlock)
       let running = base
+      const acceptedDeltas: { blockNumber: number; delta: bigint }[] = []
       for (const [blockNumber, blockList] of [...byBlock.entries()].sort(([a], [b]) => a - b)) {
         const delta = blockList.reduce((sum, m) => sum + m.delta, 0n)
         if (!blockList.some((m) => m.kind === 'deposit')) {
           running += delta
+          acceptedDeltas.push({ blockNumber, delta })
           continue
         }
         const [prevActual, blockActual] = await Promise.all([
           this.#balanceBefore(index, asset, address, blockNumber - 1),
           blockNumber === lastBlock ? Promise.resolve(endActual) : this.balanceAt(index, asset, address, blockNumber),
         ])
-        const floor = prevActual !== null && prevActual > running ? prevActual : running
+        const floor = await this.#resolvePrevFloor(index, asset, address, blockNumber, prevActual, running, (afterBlock) =>
+          acceptedDeltas
+            .filter((e) => e.blockNumber > afterBlock && e.blockNumber < blockNumber)
+            .reduce((sum, e) => sum + e.delta, 0n),
+        )
+        if (floor === null) {
+          let nonDepositDelta = 0n
+          for (const m of blockList) {
+            if (m.kind === 'deposit') held.set(movementKey(m), 'unavailable')
+            else {
+              running += m.delta
+              nonDepositDelta += m.delta
+            }
+          }
+          if (nonDepositDelta !== 0n) acceptedDeltas.push({ blockNumber, delta: nonDepositDelta })
+          alert(`held-unverifiable:${key}`, '前置历史区块连续不可读，无法核实单块净增基线，充值暂不入账待人工核查', {
+            index, asset, blockNumber, lookback: MAX_REVERT_LOOKBACK,
+          })
+          continue
+        }
         if (blockActual !== null && endActual !== null && blockActual >= floor + delta) {
           running += delta
+          acceptedDeltas.push({ blockNumber, delta })
           continue
         }
         const reason: HoldReason = blockActual === null || endActual === null ? 'unavailable' : 'deficit'
+        let nonDepositDelta = 0n
         for (const m of blockList) {
           if (m.kind === 'deposit') held.set(movementKey(m), reason)
-          else running += m.delta
+          else {
+            running += m.delta
+            nonDepositDelta += m.delta
+          }
         }
+        if (nonDepositDelta !== 0n) acceptedDeltas.push({ blockNumber, delta: nonDepositDelta })
         alert(`deficit:${key}`, '账面高于链上余额或单块净增不足，充值暂不入账', {
           index, asset, expected: floor + delta, actual: blockActual ?? endActual,
         })
@@ -226,7 +260,13 @@ export class Scanner {
         if (blockActual !== null) {
           // 单块历史状态可读：严格校验单块真实净增（计入同块已确认 final 出账/手续费，防止正向 rebase 盈余洗白虚假事件，也不误杀同块出账+真充值）且游标处账面不超链上余额
           const bookBefore = this.#store.finalBalanceUpTo(index, asset, blockNumber - 1)
-          const floor = prevActual !== null && prevActual > bookBefore ? prevActual : bookBefore
+          const floor = await this.#resolvePrevFloor(index, asset, address, blockNumber, prevActual, bookBefore)
+          if (floor === null) {
+            alert(`held-unverifiable:${accountKey(index, asset)}`, '前置历史区块连续不可读，无法核实前期盈余，暂不自动放行待人工核查', {
+              index, asset, blockNumber, lookback: MAX_REVERT_LOOKBACK,
+            })
+            continue
+          }
           const finalBlockDelta = this.#store.finalDeltaInBlock(index, asset, blockNumber)
           if (blockActual >= floor + finalBlockDelta + blockDelta && actual >= confirmedNow + blockDelta) {
             this.#store.releaseBlock(index, asset, blockNumber, 'unavailable')
@@ -282,6 +322,32 @@ export class Scanner {
   }
 
   /**
+   * 推算 blockNumber 之前的真实链上基线下界（不低于账面 bookBefore）：
+   * - prevActual 可读时直接取 max(prevActual, bookBefore)；
+   * - prevActual 不可读时（例如 B-1 单块开启 BalanceReverts）严禁静默退回 bookBefore，
+   *   而是回溯最近可读历史块 lastReadable 并叠加 (lastReadable.block, blockNumber - 1] 期间已确认净变动；
+   *   若回溯窗口内全部不可读，返回 null（fail-closed 挂起为 unavailable）。
+   */
+  async #resolvePrevFloor(
+    index: number,
+    asset: Asset,
+    address: Address,
+    blockNumber: number,
+    prevActual: bigint | null,
+    bookBefore: bigint,
+    batchDeltaAfter?: (afterBlock: number) => bigint,
+  ): Promise<bigint | null> {
+    if (prevActual !== null) return prevActual > bookBefore ? prevActual : bookBefore
+    const last = await this.#lastReadableBalance(index, asset, address, blockNumber - 1)
+    if (last.kind === 'exhausted') return null
+    const finalInStore = this.#store.finalBalanceUpTo(index, asset, blockNumber - 1)
+      - this.#store.finalBalanceUpTo(index, asset, last.block)
+    const batchDelta = batchDeltaAfter ? batchDeltaAfter(last.block) : 0n
+    const inferredPrev = last.balance + finalInStore + batchDelta
+    return inferredPrev > bookBefore ? inferredPrev : bookBefore
+  }
+
+  /**
    * 从 fromBlock 往回逐块线性分批扫描（每批并行查 RPC_CONCURRENCY 个相邻区块），找到最高的可读历史余额区块。
    * 不假设合约可读性单调（防止交错 BalanceReverts 窗口绕过指数跳跃）；超过 MAX_REVERT_LOOKBACK 仍全部不可读时返回 exhausted 以 fail-closed 拒绝放行。
    */
@@ -291,9 +357,8 @@ export class Scanner {
     address: Address,
     fromBlock: number,
   ): Promise<{ kind: 'found'; block: number; balance: bigint } | { kind: 'exhausted' }> {
-    const minBlock = Math.max(0, this.#config.startBlock ?? 0)
-    if (fromBlock < minBlock) return { kind: 'found', block: minBlock, balance: 0n }
-    const floorBlock = Math.max(minBlock, fromBlock - MAX_REVERT_LOOKBACK + 1)
+    if (fromBlock <= 0) return { kind: 'found', block: 0, balance: 0n }
+    const floorBlock = Math.max(0, fromBlock - MAX_REVERT_LOOKBACK + 1)
     for (let batchTop = fromBlock; batchTop >= floorBlock; batchTop -= RPC_CONCURRENCY) {
       const batchLow = Math.max(floorBlock, batchTop - RPC_CONCURRENCY + 1)
       const blocks: number[] = []

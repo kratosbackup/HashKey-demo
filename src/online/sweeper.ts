@@ -340,31 +340,54 @@ export class Sweeper {
         (active.method === 'native.transfer' || active.method === 'erc20.transfer') &&
         parseTransaction(last.raw).nonce! < parseTransaction(activeSigned.raw).nonce!,
       )
-      if (op.method !== 'gas.topUp' && last && last.proposal.destination.toLowerCase() !== currentDestination.toLowerCase()) {
-        // 目标冷地址已变更：已 reopen 的交给下一轮 #track 改签新冷地址；
-        // 若因同地址已有更高 nonce 的活跃操作未能 reopen（或属于 relayer 队列），在此直接加价改签新冷地址以疏通 nonce 空洞，绝不重播旧签名。
-        if (!reopened && (relayed || blocksActiveNonce)) {
-          const [baseFee, now] = await Promise.all([this.#sources.latestBaseFee(), this.#sources.currentFees()])
-          const fees = nextFees(last.proposal, status, now, baseFee)
-          if (fees) {
-            this.#store.addAttempt({
-              ...last.proposal,
-              attempt: last.attempt + 1,
-              destination: currentDestination,
-              maxFeePerGas: fees.maxFeePerGas.toString(),
-              maxPriorityFeePerGas: fees.maxPriorityFeePerGas.toString(),
-            })
-            await this.#sign(op, this.#store.attempts(op.id).at(-1)!, status)
-          } else {
-            alert(`moved:${op.id}`, '冷地址已变更但重组操作加价会超过策略上限，停止广播旧签名', { id: op.id })
-          }
-        }
+      const moved = Boolean(op.method !== 'gas.topUp' && last && last.proposal.destination.toLowerCase() !== currentDestination.toLowerCase())
+      if (moved && reopened) {
+        // 目标冷地址已变更且已 reopen：交给下一轮 #track 改签新冷地址，绝不重播旧签名
         return
       }
       if (!reopened && !relayed && !blocksActiveNonce) {
         // 充值地址自付手续费的旧操作与同地址当前 open 操作共用同一地址 nonce，禁止重播劫持新操作
+        if (moved) return
         log.warn('同地址已有活跃操作，跳过重播已挂起的旧签名', { id: op.id, method: op.method, index: op.index })
         return
+      }
+      // 对于未能 reopen 但阻塞 relayer 队列或同地址更早 nonce 的重组操作：
+      // 只要冷地址变更、当前 baseFee 高于已签 maxFeePerGas 或已超时卡住（且未处于退避期），立即加价/改签疏通 nonce 空洞
+      if (!reopened && last && (relayed || blocksActiveNonce)) {
+        if (!this.#isBackedOff(op.id)) {
+          const [baseFee, now] = await Promise.all([this.#sources.latestBaseFee(), this.#sources.currentFees()])
+          const needBump = moved || baseFee > BigInt(last.proposal.maxFeePerGas) || Date.now() - last.createdAt >= this.#config.stuckAfterMs
+          if (needBump) {
+            const fees = nextFees(last.proposal, status, now, baseFee)
+            if (fees) {
+              this.#store.addAttempt({
+                ...last.proposal,
+                attempt: last.attempt + 1,
+                destination: op.method === 'gas.topUp' ? last.proposal.destination : currentDestination,
+                maxFeePerGas: fees.maxFeePerGas.toString(),
+                maxPriorityFeePerGas: fees.maxPriorityFeePerGas.toString(),
+              })
+              await this.#sign(op, this.#store.attempts(op.id).at(-1)!, status)
+              if (this.#store.attempts(op.id).length > attempts.length) {
+                this.#retryBackoff.delete(op.id)
+                return
+              }
+              if (moved) {
+                alert(`moved:${op.id}`, '冷地址已变更且重组操作替换未成功，停止广播旧签名', { id: op.id })
+                return
+              }
+            } else {
+              alert(
+                moved ? `moved:${op.id}` : `stuck:${op.id}`,
+                moved ? '冷地址已变更但重组操作加价会超过策略上限，停止广播旧签名' : '重组操作卡住且加价会超过策略上限，继续等待',
+                { id: op.id },
+              )
+              if (moved) return
+            }
+          }
+        } else if (moved) {
+          return
+        }
       }
       // relayer 发出的操作，或深重组回滚后 nonce 严格早于同地址活跃操作的旧自付交易，仍要重播以避免 nonce 空洞卡死后续操作
       await this.#broadcast(op, currentDestination)
@@ -443,7 +466,7 @@ function nextFees(last: Proposal, status: SignerStatus, now?: Fees, baseFee?: bi
   const maxFeePerGas = min(max(max(clampedNowFee, baseFee ?? 0n), BigInt(bumped.maxFeePerGas)), maxFeeCap)
   const maxPriorityFeePerGas = min(
     max(clampedNowTip, BigInt(bumped.maxPriorityFeePerGas)),
-    min(maxTipCap, baseFee !== undefined ? min(maxFeePerGas, maxFeeCap - baseFee) : maxFeePerGas),
+    min(maxTipCap, maxFeePerGas),
   )
   if (maxFeePerGas < minFee || maxPriorityFeePerGas < minTip) return null
   return { maxFeePerGas, maxPriorityFeePerGas }

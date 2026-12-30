@@ -328,6 +328,7 @@ export class Dispatcher {
 
 function bump(p: Proposal, status: SignerStatus, baseFee: bigint): Proposal | null {
   const min = (a: bigint, b: bigint) => (a < b ? a : b)
+  const max = (a: bigint, b: bigint) => (a > b ? a : b)
   const raise = (v: string) => {
     const n = BigInt(v)
     return n === 0n ? 1n : (n * 11n + 9n) / 10n
@@ -335,10 +336,11 @@ function bump(p: Proposal, status: SignerStatus, baseFee: bigint): Proposal | nu
   const tip = raise(p.maxPriorityFeePerGas)
   const floor = raise(p.maxFeePerGas)
   const [feeCap, tipCap] = [BigInt(status.maxFeePerGas), BigInt(status.maxPriorityFeePerGas)]
-  if (floor > feeCap || tip > tipCap || baseFee + tip > feeCap) return null
+  if (floor > feeCap || tip > tipCap || baseFee > feeCap || tip > feeCap) return null
   const wanted = (baseFee * 5n) / 4n + tip
+  const maxFeePerGas = min(max(max(wanted, floor), baseFee), feeCap)
   return {
     ...p, attempt: p.attempt + 1,
-    maxFeePerGas: min(wanted > floor ? wanted : floor, feeCap).toString(), maxPriorityFeePerGas: tip.toString(),
+    maxFeePerGas: maxFeePerGas.toString(), maxPriorityFeePerGas: tip.toString(),
   }
 }
