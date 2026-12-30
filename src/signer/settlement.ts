@@ -21,6 +21,8 @@ import type { FaultKind, Operation, Signature, SignerStore } from './store.ts'
 
 /** 重组后交易可能落在比签名时更低的高度，查找事件时往前多看这么多块。 */
 const REORG_MARGIN = 512
+/** 重放后每次只读查询的固定 gas：互不挤占，也不受原区块剩余 gas 影响。 */
+const PROBE_GAS = 200_000n
 
 export interface SettlerDeps {
   client: Client
@@ -277,13 +279,15 @@ export class Settler {
 
     const seen = await this.#observe(token, block, receipt, {
       sender: from,
-      owners: [target, ...others.map((o) => this.#from(o)), ...siblings.flatMap((s) => s.signatures.map((x) => x.destination))],
+      owners: [...new Set([target, ...others.map((o) => this.#from(o)), ...siblings.flatMap((s) => s.signatures.map((x) => x.destination))])],
       auths: siblings.map((s) => s.auth),
     })
     if (!seen) return null
     const gained = (owner: Address) => seen.after.balances.get(lower(owner))! - seen.before.balances.get(lower(owner))!
 
-    let owed = sig.amount
+    // 每个目的地在这笔交易里合计应收多少；同一笔到账绝不能抵给两份授权
+    const owed = new Map([[lower(target), sig.amount]])
+    const owe = (owner: Address, amount: bigint) => owed.set(lower(owner), (owed.get(lower(owner)) ?? 0n) + amount)
     const authorized = new Map([[lower(from), sig.amount]])
     const loggedKeys = new Set(logged.map(authKey))
     for (const { auth, signatures } of siblings) {
@@ -293,14 +297,15 @@ export class Settler {
         if (!seen.before.used.get(key) && seen.after.used.get(key)) return null
         continue
       }
-      // 一份授权最多交付一个地址。日志称付往另一个冷地址时，必须那边真的收到，否则按付往本地址计
-      const elsewhere = signatures.find((s) =>
-        !sameAddress(s.destination, target) && transferred(receipt.logs, token, auth.authorizer, s) && gained(s.destination) >= s.amount)
+      // 授权确已执行，且最多交付一个地址。日志称付往另一个冷地址时，那边必须在已认领的部分之外还收到这么多，
+      // 否则按付往本地址计；日志对不上任何签名时取最大签名额，过期与否都不能当作没发生
+      const elsewhere = signatures.find((s) => !sameAddress(s.destination, target)
+        && transferred(receipt.logs, token, auth.authorizer, s)
+        && gained(s.destination) >= (owed.get(lower(s.destination)) ?? 0n) + s.amount)
       const here = signatures.filter((s) => sameAddress(s.destination, target))
       const exact = here.find((s) => transferred(receipt.logs, token, auth.authorizer, s))
-      const amount = (elsewhere ?? exact)?.amount
-        ?? largest(here.filter((s) => s.live || (authorizationExpiry(s.raw) ?? 0n) > block.timestamp))
-      if (!elsewhere) owed += amount
+      const amount = (elsewhere ?? exact)?.amount ?? largest(here.length > 0 ? here : signatures)
+      owe(elsewhere?.destination ?? target, amount)
       authorized.set(lower(auth.authorizer), (authorized.get(lower(auth.authorizer)) ?? 0n) + amount)
     }
     for (const owner of new Set(others.map((o) => this.#from(o)))) {
@@ -309,10 +314,10 @@ export class Settler {
       if (unexplained <= 0n) continue
       const signed = others.filter((o) => sameAddress(this.#from(o), owner))
         .flatMap((o) => this.#store.signatures(o.id).filter((s) => this.#deliversToken(o, s) && sameAddress(s.destination, target)))
-      owed += maxOf(unexplained, largest(signed))
+      owe(target, maxOf(unexplained, largest(signed)))
     }
 
-    if (gained(target) < owed) return null
+    if ([...owed].some(([owner, amount]) => gained(owner as Address) < amount)) return null
     return { sig, receipt, overdebited: overdebited(seen.before.sender, seen.after.sender, authorized.get(lower(from))!) }
   }
 
@@ -324,7 +329,7 @@ export class Settler {
     return [...unique.values()].flatMap((auth) => {
       const signatures = this.#store.operationsByAuthNonce(token, auth.nonce)
         .filter((o) => sameAddress(this.#from(o), auth.authorizer))
-        .flatMap((o) => this.#store.signatures(o.id).filter((s) => this.#deliversToken(o, s)).map((s) => ({ ...s, live: isLive(o) })))
+        .flatMap((o) => this.#store.signatures(o.id).filter((s) => this.#deliversToken(o, s)))
       return signatures.length === 0 ? [] : [{ auth, signatures }]
     })
   }
@@ -397,25 +402,27 @@ export class Settler {
       ...[probes.sender, ...probes.owners].map((owner) => encodeFunctionData({ abi: erc20Abi, functionName: 'balanceOf', args: [owner] })),
       ...probes.auths.map((a) => encodeFunctionData({ abi: eip3009Abi, functionName: 'authorizationState', args: [a.authorizer, a.nonce] })),
     ]
-    const [simulated] = await this.#client.simulateBlocks({
+    // 协议要求时间戳严格递增；只有 Anvil 会在同一秒内连续出块，此时只能取允许的最小值
+    const time = maxOf(block.timestamp, parentTime + 1n)
+    // 只读查询单独放在下一块：接近满的区块没有余下的 gas 给它们，而改大原区块的上限又会让代币识别出重放
+    const [executed, probed] = await this.#client.simulateBlocks({
       blockNumber: block.number - 1n,
       blocks: [{
         blockOverrides: {
           number: block.number,
-          // 协议要求时间戳严格递增；只有 Anvil 会在同一秒内连续出块，此时只能取允许的最小值
-          time: maxOf(block.timestamp, parentTime + 1n),
+          time,
           feeRecipient: block.miner,
           gasLimit: block.gasLimit,
           prevRandao: BigInt(block.mixHash),
           ...(block.baseFeePerGas === null ? {} : { baseFeePerGas: block.baseFeePerGas }),
         },
-        calls: [
-          ...block.transactions.slice(0, receipts.length).map(replayCall),
-          ...reads.map((data) => ({ to: token, data })),
-        ] as { to: Address; data: Hex }[],
+        calls: block.transactions.slice(0, receipts.length).map(replayCall) as { to: Address; data: Hex }[],
+      }, {
+        blockOverrides: { number: block.number + 1n, time: time + 1n, gasLimit: PROBE_GAS * BigInt(reads.length), baseFeePerGas: 0n },
+        calls: reads.map((data) => ({ to: token, data, gas: PROBE_GAS })),
       }],
     })
-    const calls = simulated!.calls as { status: string; gasUsed: bigint; data: Hex; logs?: Log[] }[]
+    const calls = executed!.calls as { status: string; gasUsed: bigint; logs?: Log[] }[]
     const faithful = receipts.every((real, i) => {
       const call = calls[i]!
       return call.status === (real.status === 'success' ? 'success' : 'failure')
@@ -423,7 +430,7 @@ export class Settler {
         && sameLogs(call.logs ?? [], real.logs)
     })
     if (!faithful) return null
-    const [sender, ...words] = calls.slice(receipts.length).map(({ status, data }) =>
+    const [sender, ...words] = probed!.calls.map(({ status, data }) =>
       status === 'success' && /^0x[0-9a-f]{64}$/i.test(data) ? BigInt(data) : null)
     const flags = words.slice(probes.owners.length)
     if (words.includes(null) || flags.some((w) => w! > 1n)) throw new TokenFault(new Error('代币只读方法在重放中失败或返回异常数据'))

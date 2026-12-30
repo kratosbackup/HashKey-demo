@@ -9,6 +9,7 @@ import { keccak256, parseEther, parseGwei, parseUnits, stringToHex, type Hex } f
 import { generatePrivateKey, HDKey, privateKeyToAccount } from 'viem/accounts'
 import { mnemonicToSeedSync } from '@scure/bip39'
 import { Rejection, type Proposal } from '../src/shared/protocol.ts'
+import { isSelfCancelRaw } from '../src/shared/self-cancel.ts'
 import { Keystore } from '../src/signer/keystore.ts'
 import { CONFIRMATIONS, drain, runNode, setup, transfersFrom, type Env } from './harness.ts'
 
@@ -240,8 +241,8 @@ test('充值→签出→重组挂起→冷地址轮换→新充值：不重播�
   assert.ok((await env.balance(next.address)) > parseEther('0.99'), '资金必须进入新冷地址')
 })
 
-test('冷地址变更且替换被策略上限/预算拒绝时，#track 不重播旧冷地址签名', async (t) => {
-  await t.test('预算耗尽拒绝替换', async (t) => {
+test('冷地址变更且替换受策略上限/预算阻断时，#track 不重播旧冷地址签名', async (t) => {
+  await t.test('预算耗尽时替换降级为自取消', async (t) => {
     const budgetCap = '0.0005'
     const env = await setup(t, { limits: { relayerDailyBudget: budgetCap } })
     const alice = env.user('alice')
@@ -257,7 +258,7 @@ test('冷地址变更且替换被策略上限/预算拒绝时，#track 不重播
     await env.chain.dropTransaction({ hash: first.hash! })
     await env.chain.setAutomine(true)
 
-    // 读取 attempt=0 的实际预算占用，精确耗尽剩余日预算，确保 alice 的加价替换必然触发 BUDGET_EXCEEDED
+    // 读取 attempt=0 的实际预算占用，精确耗尽剩余日预算，确保 alice 的原样替换必然触发 BUDGET_EXCEEDED
     const db = new DatabaseSync(env.paths.signerDb, { readOnly: true })
     const aliceBudget = BigInt((db.prepare('SELECT budget FROM operations WHERE id = ?').get(op.id) as { budget: string }).budget)
     db.close()
@@ -278,8 +279,10 @@ test('冷地址变更且替换被策略上限/预算拒绝时，#track 不重播
     await service.tick()
     await env.mine(CONFIRMATIONS + 2)
     await service.tick()
-    assert.equal(env.store.attempts(op.id).length, 1, '前提：替换交易被 BUDGET_EXCEEDED 拒绝后移除')
-    assert.equal(await env.tokenBalance(env.usd, env.cold.address), 0n, '替换失败后绝不能重播指向旧冷地址的签名')
+    const replacement = env.store.attempts(op.id).at(-1)!
+    assert.equal(replacement.attempt, 1)
+    assert.ok(isSelfCancelRaw(replacement.raw!, env.relayer), '前提：原样替换超出预算，只签出不付款的自取消')
+    assert.equal(await env.tokenBalance(env.usd, env.cold.address), 0n, '绝不能重播指向旧冷地址的签名')
     assert.equal(await env.tokenBalance(env.usd, next.address), 0n)
   })
   await t.test('加价超过策略上限拒绝替换', async (t) => {

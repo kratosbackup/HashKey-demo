@@ -141,7 +141,8 @@ for (const seed of seeds(3)) {
       await env.chain.setBalance({ address: thirsty.address, value: 0n })
     }
     assert.ok(codes.has('BUDGET_EXCEEDED'), 'INV-3：没有触及单地址日补给上限')
-    codes.clear()
+    // 只重新要求撞上日预算；其余拒绝码已由上面的全组合确定覆盖，不能依赖随机序列碰巧再抽到
+    codes.delete('BUDGET_EXCEEDED')
     for (let step = 0; step < STEPS; step++) {
       switch (random.weighted({ valid: 30, poison: 30, bump: 10, replay: 8, broadcast: 14, drainGas: 4, partialFund: 2, kill: 1, rotate: 1 })) {
         case 'valid':

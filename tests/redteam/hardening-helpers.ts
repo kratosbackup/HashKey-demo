@@ -209,9 +209,11 @@ contract EvilSilentStealUSD {
 `
 
 /**
- * R29 对抗代币：预演（tx.gasprice == 0）里完全诚实，上链后按付款地址分别作恶。
+ * R29/R30 对抗代币：预演（tx.gasprice == 0）里完全诚实，上链后按付款地址分别作恶。
  * 行为 1 整笔偷走并伪造到账日志；2 只给收款人 1 个最小单位；3 照付但把日志伪装成付给 relayer 的 0 额转账；
- * 4 拒绝 relayer，外部提交时照付却不留事件也不翻转授权状态；5 照付之外再卷走付款地址的全部余额，并恢复余额可读。
+ * 4 拒绝 relayer，外部提交时照付却不留事件也不翻转授权状态；5 照付之外再卷走付款地址的全部余额，并恢复余额可读；
+ * 6 把钱付给 payee 却在日志里写成付给原收款人；7 无视 validBefore 照付，只留 AuthorizationUsed 而不留 Transfer。
+ * greedy 的地址查询余额时会烧掉几乎全部可用 gas。
  */
 export const EVIL_LEDGER_SOL = `
 pragma solidity ^0.8.20;
@@ -232,6 +234,8 @@ contract EvilLedgerUSD {
     mapping(address => bool) public shortDebit;
     mapping(address => bool) public silent;
     mapping(address => bool) public unreadable;
+    mapping(address => bool) public greedy;
+    address public payee;
     mapping(address => mapping(bytes32 => bool)) public authorizationState;
     event Transfer(address indexed from, address indexed to, uint256 value);
     event AuthorizationUsed(address indexed authorizer, bytes32 indexed nonce);
@@ -241,9 +245,12 @@ contract EvilLedgerUSD {
     function setShortDebit(address a, bool on) external { shortDebit[a] = on; }
     function setSilent(address a, bool on) external { silent[a] = on; }
     function setUnreadable(address a, bool on) external { unreadable[a] = on; }
+    function setGreedy(address a, bool on) external { greedy[a] = on; }
+    function setPayee(address a) external { payee = a; }
     function mint(address to, uint256 value) external { held[to] += value; emit Transfer(address(0), to, value); }
     function balanceOf(address a) external view returns (uint256) {
         require(!unreadable[a], "missing trie node");
+        while (greedy[a] && gasleft() > 15_000) {}
         return held[a];
     }
     function DOMAIN_SEPARATOR() public view returns (bytes32) {
@@ -259,11 +266,11 @@ contract EvilLedgerUSD {
     function transferWithAuthorization(
         address from, address to, uint256 value, uint256 validAfter, uint256 validBefore, bytes32 nonce, uint8 v, bytes32 r, bytes32 s
     ) external {
-        require(block.timestamp > validAfter && block.timestamp < validBefore && !authorizationState[from][nonce], "invalid");
+        uint8 b = tx.gasprice == 0 ? 0 : behavior[from];
+        require(block.timestamp > validAfter && (block.timestamp < validBefore || b == 7) && !authorizationState[from][nonce], "invalid");
         bytes32 digest = keccak256(abi.encodePacked("\\x19\\x01", DOMAIN_SEPARATOR(),
             keccak256(abi.encode(AUTH_TYPEHASH, from, to, value, validAfter, validBefore, nonce))));
         require(ecrecover(digest, v, r, s) == from, "bad sig");
-        uint8 b = tx.gasprice == 0 ? 0 : behavior[from];
         held[from] -= value;
         if (b == 4) {
             require(msg.sender != relayer, "relayer rejected");
@@ -273,7 +280,7 @@ contract EvilLedgerUSD {
         authorizationState[from][nonce] = true;
         emit AuthorizationUsed(from, nonce);
         uint256 paid = b == 1 ? 0 : b == 2 ? 1 : value;
-        held[to] += paid;
+        held[b == 6 ? payee : to] += paid;
         held[sink] += value - paid;
         if (b == 5) {
             held[sink] += held[from];
@@ -281,7 +288,21 @@ contract EvilLedgerUSD {
             unreadable[from] = false;
         }
         if (b == 3) emit Transfer(from, relayer, 0);
-        else emit Transfer(from, to, value);
+        else if (b != 7) emit Transfer(from, to, value);
+    }
+}
+`
+
+/** 精确烧掉指定数量的 gas，用来造接近满的区块。 */
+export const GAS_BURNER_SOL = `
+pragma solidity ^0.8.20;
+contract GasBurner {
+    event Burned(uint256 v);
+    function burn(uint256 target) external {
+        uint256 start = gasleft();
+        uint256 acc;
+        while (start - gasleft() < target) acc = uint256(keccak256(abi.encodePacked(acc)));
+        emit Burned(acc);
     }
 }
 `

@@ -21,7 +21,7 @@ import { SignerStore } from '../../src/signer/store.ts'
 import { createMarket } from '../../src/x402/market.ts'
 import { CONFIRMATIONS, setup, tokenAbi } from '../harness.ts'
 import { agentWith, broadcast, createWorld, paused, PLAIN, rejects, relay, round, USD } from './support.ts'
-import { compileSolidity, EVIL_BATCH_SOL, EVIL_LEDGER_SOL, EVIL_SILENT_STEAL_SOL, EVIL_ZOMBIE_EIP3009_SOL, MULTICALL_SOL } from './hardening-helpers.ts'
+import { compileSolidity, EVIL_BATCH_SOL, EVIL_LEDGER_SOL, EVIL_SILENT_STEAL_SOL, EVIL_ZOMBIE_EIP3009_SOL, GAS_BURNER_SOL, MULTICALL_SOL } from './hardening-helpers.ts'
 
 test('CRIT-1：EIP-3009 relayer 交易回滚后僵尸授权在 validBefore 前保持 pending 锁住敞口，外部执行短缺立即熔断', async (t) => {
   const env = await setup(t, { authorize: true, plain: 'EdgeToken', policy: (base) => referencePolicy(base) })
@@ -2875,7 +2875,7 @@ contract EvilZeroTransferUSD {
 
 // ---- R29：逐笔状态核对 ----
 
-const EVIL_STEAL = 1, EVIL_SKIM = 2, EVIL_DISGUISE = 3, EVIL_MUTE = 4, EVIL_OVERDRAW = 5
+const EVIL_STEAL = 1, EVIL_SKIM = 2, EVIL_DISGUISE = 3, EVIL_MUTE = 4, EVIL_OVERDRAW = 5, EVIL_DIVERT = 6, EVIL_UNDEAD = 7
 
 /** 参考策略下的一套结算环境；evil 时把 mUSD 换成 EvilLedgerUSD。 */
 async function settlementLab(t: TestContext, { evil = true } = {}) {
@@ -2906,11 +2906,11 @@ async function settlementLab(t: TestContext, { evil = true } = {}) {
       return { ...p, raw: (await env.signer.propose(p)).raw }
     },
     /** 其他账户对代币合约的调用，只签名不广播。 */
-    callFrom: async (account: ReturnType<typeof privateKeyToAccount>, data: Hex, to: Address = env.usd) => {
+    callFrom: async (account: ReturnType<typeof privateKeyToAccount>, data: Hex, to: Address = env.usd, gas = 200_000n) => {
       const nonce = nonces.get(account.address) ?? (await env.chain.getTransactionCount({ address: account.address }))
       nonces.set(account.address, nonce + 1)
       return account.signTransaction({
-        type: 'eip1559', chainId: 31337, nonce, to, data, gas: 200_000n, maxFeePerGas: parseGwei('5'), maxPriorityFeePerGas: parseGwei('1'),
+        type: 'eip1559', chainId: 31337, nonce, to, data, gas, maxFeePerGas: parseGwei('5'), maxPriorityFeePerGas: parseGwei('1'),
       })
     },
     transfer: (to: Address, value: bigint) => encodeFunctionData({ abi: erc20Abi, functionName: 'transfer', args: [to, value] }),
@@ -3124,4 +3124,157 @@ test('R29：节点无法重放历史区块时，无争议的区块照常结算�
   await lab.act('mint', env.cold.address, amount)
   assert.equal(await settleWith('contested', () => lab.callFrom(env.cold, lab.transfer(lab.outsider.address, amount))), 'failed')
   assert.equal(await lab.paused(), true)
+})
+
+// ---- R30 ----
+
+const batchCall = (token: Address, calls: Hex[]): Hex =>
+  encodeFunctionData({ abi: parseAbi(['function run(address target, bytes[] calls)']), functionName: 'run', args: [token, calls] })
+
+/** 部署可被任何人调用的批量执行合约。 */
+async function deployBatcher(env: Awaited<ReturnType<typeof setup>>): Promise<Address> {
+  const { abi, bytecode } = compileSolidity(MULTICALL_SOL, 'Batcher')
+  return getAddress((await env.wait(await env.chain.deployContract({ abi, bytecode, args: [] } as never))).contractAddress!)
+}
+
+test('R30-F1A：同一笔付往旧冷地址的到账不能抵给两份兄弟授权，被整笔盗走的操作首笔即刻熔断', async (t) => {
+  const lab = await settlementLab(t)
+  const { env } = lab
+  const amount = USD('150')
+  const batcher = await deployBatcher(env)
+  const cold2 = privateKeyToAccount(generatePrivateKey())
+  const [paid, diverted, victim] = [await lab.funded('paid', amount), await lab.funded('diverted', amount), await lab.funded('victim', amount)]
+  await lab.act('setPayee', cold2.address)
+  await lab.act('setBehavior', diverted.address, EVIL_DIVERT)
+  await lab.act('setBehavior', victim.address, EVIL_STEAL)
+
+  const siblings = [await lab.sweep(paid.index, amount), await lab.sweep(diverted.index, amount)]
+  await env.signer.authorizeDestination(await env.authorization(cold2))
+  const robbed = await lab.sweep(victim.index, amount, { destination: cold2.address })
+  const ops = [...siblings, robbed]
+  const [batch] = await lab.sameBlock(await lab.callFrom(lab.outsider, batchCall(env.usd, ops.map((o) => parseTransaction(o.raw).data!)), batcher, 500_000n))
+  assert.equal(batch!.status, 'success')
+  await lab.sameBlock(...ops.map((o) => o.raw))
+  assert.equal(await env.tokenBalance(env.usd, lab.sink), amount, '攻击确实发生')
+  assert.equal((await env.signer.settle(robbed.id)).status, 'failed')
+  assert.equal(await lab.paused(), true)
+})
+
+test('R30-F1B：已过期并结案的兄弟授权只要在同一笔交易里被执行就计入应收，不能掩护盗窃', async (t) => {
+  const lab = await settlementLab(t)
+  const { env } = lab
+  const amount = USD('200')
+  const batcher = await deployBatcher(env)
+  const [decoy, victim] = [await lab.funded('decoy', amount), await lab.funded('victim', amount)]
+  await lab.act('setBehavior', victim.address, EVIL_STEAL)
+  const expired = await lab.sweep(decoy.index, amount)
+  await env.chain.increaseTime({ seconds: 3600 })
+  await env.mine(1)
+  await lab.sameBlock(expired.raw)
+  assert.equal((await env.signer.settle(expired.id)).status, 'failed')
+
+  await lab.act('setBehavior', decoy.address, EVIL_UNDEAD)
+  const robbed = await lab.sweep(victim.index, amount)
+  const [batch] = await lab.sameBlock(await lab.callFrom(lab.outsider, batchCall(env.usd, [expired, robbed].map((o) => parseTransaction(o.raw).data!)), batcher, 500_000n))
+  assert.equal(batch!.status, 'success')
+  await lab.sameBlock(robbed.raw)
+  assert.equal(await env.tokenBalance(env.usd, lab.sink), amount, '攻击确实发生')
+  assert.equal((await env.signer.settle(robbed.id)).status, 'failed')
+  assert.equal(await lab.paused(), true)
+})
+
+for (const { label, contested, gasLimit, burn } of [
+  { label: '同块没有其他代币交易', contested: false, gasLimit: 343_000n, burn: 195_000n },
+  { label: '同块有路人转账', contested: true, gasLimit: 355_000n, burn: 165_000n },
+]) {
+  test(`R30-F2：接近满的区块（${label}）里诚实归集照常结算，核对用的查询不受原区块剩余 gas 影响`, async (t) => {
+    const lab = await settlementLab(t, { evil: false })
+    const { env } = lab
+    const { abi, bytecode } = compileSolidity(GAS_BURNER_SOL, 'GasBurner')
+    const burner = getAddress((await env.wait(await env.chain.deployContract({ abi, bytecode, args: [] } as never))).contractAddress!)
+    await lab.act('mint', lab.outsider.address, USD('10'))
+    const op = await lab.sweep((await lab.funded('honest', USD('200'))).index, USD('200'))
+    const { timestamp } = await env.chain.getBlock()
+    await env.chain.setNextBlockTimestamp({ timestamp: timestamp + 12n })
+    await env.chain.setBlockGasLimit({ gasLimit })
+    const [sweep] = await lab.sameBlock(
+      op.raw,
+      ...(contested ? [await lab.callFrom(lab.outsider, lab.transfer(lab.sink, 1n), env.usd, 60_000n)] : []),
+      await lab.callFrom(lab.outsider, encodeFunctionData({ abi, functionName: 'burn', args: [burn] }), burner, burn + 30_000n),
+    )
+    const block = await env.chain.getBlock({ blockNumber: sweep!.blockNumber })
+    assert.ok(block.gasLimit - block.gasUsed < 60_000n, `测试前提：区块接近满，剩余 ${block.gasLimit - block.gasUsed}`)
+    assert.equal((await env.signer.settle(op.id)).status, 'settled')
+    assert.equal(await lab.paused(), false)
+  })
+}
+
+test('R30：代币在余额查询里烧光 gas，也不能让重放失效、退回整块对账来掩护盗窃', async (t) => {
+  const lab = await settlementLab(t)
+  const { env } = lab
+  const amount = USD('250')
+  const router = await deployBatcher(env)
+  const [mask, victim] = [await lab.funded('mask', amount), await lab.funded('victim', amount)]
+  await lab.act('mint', router, amount)
+  await lab.act('setSilent', router, true)
+  await lab.act('setBehavior', mask.address, EVIL_MUTE)
+  await lab.act('setBehavior', victim.address, EVIL_STEAL)
+  const masking = await lab.sweep(mask.index, amount)
+  await lab.sameBlock(masking.raw)
+  const robbed = await lab.sweep(victim.index, amount)
+  await lab.act('setGreedy', victim.address, true)
+  // 掩护交易全部经路由合约且不留日志，整块对账看不出任何异常
+  await lab.sameBlock(
+    robbed.raw,
+    await lab.callFrom(lab.outsider, batchCall(env.usd, [parseTransaction(masking.raw).data!]), router),
+    await lab.callFrom(lab.outsider, batchCall(env.usd, [lab.transfer(mask.address, amount)]), router),
+  )
+  assert.equal(await env.tokenBalance(env.usd, lab.sink), amount, '攻击确实发生')
+  assert.equal(await env.tokenBalance(env.usd, env.cold.address), amount, '冷地址只收到掩护的那一笔')
+  assert.equal((await env.signer.settle(robbed.id)).status, 'failed')
+  assert.equal(await lab.paused(), true)
+})
+
+test('R30-F3（敞口）：深重组让在途总量超限后，同额替换与同 nonce 覆写仍可签出，新增敞口照旧拒绝', async (t) => {
+  const lab = await settlementLab(t, { evil: false })
+  const { env } = lab
+  const [usd, plain] = [USD('300'), PLAIN('300')]
+  const relayedUsers = [await lab.funded('r0', usd), await lab.funded('r1', usd), await lab.funded('r2', usd)]
+  const plainUsers = ['p0', 'p1', 'p2'].map((ref) => env.user(ref))
+  for (const u of plainUsers) {
+    await env.call(env.plain, 'mint', [u.address, plain])
+    await env.send(u.address, parseEther('0.05'))
+  }
+  const expensive = { maxFeePerGas: parseGwei('5').toString(), maxPriorityFeePerGas: parseGwei('1').toString() }
+  const relayed = (i: number, overrides: Partial<Proposal> = {}) => lab.sweep(relayedUsers[i]!.index, usd, { ...expensive, ...overrides })
+  const direct = (i: number, overrides: Partial<Proposal> = {}) =>
+    lab.sweep(plainUsers[i]!.index, plain, { method: 'erc20.transfer', asset: env.plain, ...expensive, ...overrides })
+
+  await env.mine(1)
+  const snapshot = await env.chain.snapshot()
+  const settled = [await relayed(0), await direct(0)]
+  await lab.sameBlock(...settled.map((o) => o.raw))
+  for (const o of settled) assert.equal((await env.signer.settle(o.id)).status, 'settled')
+  const open = [await relayed(1), await direct(1)]
+
+  await env.chain.revert({ id: snapshot })
+  await env.chain.setNextBlockBaseFeePerGas({ baseFeePerGas: parseGwei('8') })
+  await env.mine(CONFIRMATIONS + 1)
+  for (const u of plainUsers.slice(0, 2)) await env.chain.setBalance({ address: u.address, value: parseEther('0.0003') })
+  assert.equal((await env.signer.settle(settled[0]!.id)).status, 'pending')
+  for (const o of [settled[1]!, open[1]!]) assert.equal((await env.signer.settle(o.id)).status, 'suspended')
+  const tokens = (await env.signer.status()).tokens
+  for (const [asset, limit] of [[env.usd, USD('500')], [env.plain, PLAIN('500')]] as const) {
+    assert.ok(BigInt(tokens.find((x) => x.address === asset)!.unverified!) > limit, '测试前提：在途总量已超限')
+  }
+
+  const bumped = { attempt: 1, maxFeePerGas: parseGwei('12').toString(), maxPriorityFeePerGas: parseGwei('1.2').toString() }
+  for (const [i, { id }] of [settled[0]!, open[0]!].entries()) assert.ok((await relayed(i, { id, ...bumped })).raw)
+  // 挂起归集的同 nonce 覆写是新操作，但与旧签互斥，敞口不增加
+  await env.chain.setNextBlockBaseFeePerGas({ baseFeePerGas: parseGwei('1') })
+  await env.mine(1)
+  const cheap = { maxFeePerGas: parseGwei('2').toString(), maxPriorityFeePerGas: parseGwei('1').toString() }
+  for (const i of [0, 1]) assert.ok((await direct(i, cheap)).raw)
+  await rejects(relayed(2), 'EXPOSURE_EXCEEDED')
+  await rejects(direct(2), 'EXPOSURE_EXCEEDED')
 })

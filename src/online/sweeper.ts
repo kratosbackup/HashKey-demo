@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { parseTransaction, type Address } from 'viem'
-import { erc20Abi, LOCAL_CHAIN_ID, type Fees } from '../shared/chain.ts'
+import { erc20Abi, LOCAL_CHAIN_ID, nonceCleanupCost, type Fees } from '../shared/chain.ts'
 import { crashpoint } from '../shared/crashpoint.ts'
 import { buildReplacement, computeInitialFees, feePolicyOf, type Market } from '../shared/fees.ts'
 import { alert, errorMessage, log } from '../shared/log.ts'
@@ -396,14 +396,13 @@ export class Sweeper {
                 if (!opened) this.#recordRetryBackoff(op.id)
               }
             } else if (tokenBal !== null && tokenBal < opAmount) {
-              // 分支 C（代币消失）：有 >= 21k gas ETH 发 amount=0 清理 native.transfer（R25-A4：后续加价替换不撞 BELOW_MINIMUM）；否则先发极小额清理 gas.topUp
-              if (ethBal >= 21_000n * fees.maxFeePerGas) {
-                const opened = await this.#start('native.transfer', op.index, 'native', 0n, status.destination!.address, fees, status)
-                if (!opened) this.#recordRetryBackoff(op.id)
-              } else {
-                const opened = await this.#start('gas.topUp', op.index, op.asset, opAmount, address, fees, status)
-                if (!opened) this.#recordRetryBackoff(op.id)
-              }
+              // 分支 C（代币消失）：付得起就发 amount=0 清理 native.transfer（R25-A4：后续加价替换不撞 BELOW_MINIMUM）；
+              // 付不起，或估算之后 L1 费用又上涨而被拒，则先发极小额清理 gas.topUp
+              const cold = status.destination!.address
+              const cost = await nonceCleanupCost(this.#sources.primary, cold, parseTransaction(last.raw!).nonce!, fees)
+              const opened = (ethBal >= cost && (await this.#start('native.transfer', op.index, 'native', 0n, cold, fees, status)))
+                || (await this.#start('gas.topUp', op.index, op.asset, opAmount, address, fees, status))
+              if (!opened) this.#recordRetryBackoff(op.id)
             }
           }
         }

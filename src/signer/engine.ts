@@ -50,6 +50,7 @@ const CANCEL_GAS = 21_000n
 /** relayer 操作遇到客观紧急情况、又因这些原因无法原样替换时，改签自取消交易释放 nonce。 */
 const CANCEL_FALLBACK_CODES = new Set([
   'COST_TOO_HIGH', 'GAS_NOT_NEEDED', 'INSUFFICIENT_BALANCE', 'SIMULATION_FAILED', 'GAS_LIMIT_EXCEEDED', 'TOPUP_TOO_LARGE', 'UNECONOMIC',
+  'EXPOSURE_EXCEEDED', 'BUDGET_EXCEEDED', 'RELAYER_UNDERFUNDED',
 ])
 
 interface Cold { address: Address; nonce: number }
@@ -297,19 +298,19 @@ export class SignerEngine {
       remedialFor: remedialFor && remedialSig ? this.#previous(remedialFor, remedialSig, cold!.address, latest.timestamp) : undefined,
     })
 
-    const plan = previous?.selfCancel || cancelNeeded
-      ? await this.#cancelPlan(existing!, nonce, fees)
-      : await this.#transferPlan(admitted, {
-          emergency: objectiveEmergency, coldMoved: previous?.coldMoved ?? false,
-        }).catch(async (err: unknown) => {
-          const cancellable = existing && relayed && err instanceof Rejection && CANCEL_FALLBACK_CODES.has(err.code)
-            && (objectiveEmergency || (method === 'gas.topUp' && err.code === 'GAS_NOT_NEEDED'))
-          if (!cancellable) throw err
-          // 自取消只是释放 nonce，代币的故障仍要照常计数
-          await this.#recordSimulationFault(p, err)
-          return this.#cancelPlan(existing, nonce, fees)
-        })
-    return this.#sign(admitted, plan, relayed, fingerprint, now)
+    const sign = (plan: Plan) => this.#sign(admitted, plan, relayed, fingerprint, now)
+    if (!previous?.selfCancel && !cancelNeeded) {
+      try {
+        return await sign(await this.#transferPlan(admitted, { emergency: objectiveEmergency, coldMoved: previous?.coldMoved ?? false }))
+      } catch (err) {
+        const cancellable = existing && relayed && err instanceof Rejection && CANCEL_FALLBACK_CODES.has(err.code)
+          && (objectiveEmergency || (method === 'gas.topUp' && err.code === 'GAS_NOT_NEEDED'))
+        if (!cancellable) throw err
+        // 自取消只是释放 nonce，代币的故障仍要照常计数
+        await this.#recordSimulationFault(p, err)
+      }
+    }
+    return sign(await this.#cancelPlan(existing!, nonce, fees))
   }
 
   /** 预算占用按全部 attempt 的最大值保留；操作与签名同一事务落盘之后，签名才允许离开进程。 */
@@ -638,10 +639,15 @@ export class SignerEngine {
     return total + sum([...exclusive.values()])
   }
 
-  /** 在途敞口：代币在上链那一刻才变恶意时，最多只能吞掉已签名未核实的这部分。 */
+  /**
+   * 在途敞口：代币在上链那一刻才变恶意时，最多只能吞掉已签名未核实的这部分。
+   * 只拦截会增加敞口的提案：深重组重开旧操作可能让总量暂时超限，此时同额替换与同 nonce 覆写必须放行，否则在途操作互相锁死。
+   */
   #checkExposure(p: Proposal, token: TokenPolicy, method: Method, sender: Address, nonce: number): void {
     const total = this.#unverifiedExposure(token.address, p.id, { method, sender, nonce, amount: BigInt(p.amount) })
-    if (total > token.maxUnverified) throw new Rejection('EXPOSURE_EXCEEDED', '该代币未核实到账的在途总量超过上限')
+    if (total > token.maxUnverified && total > this.#unverifiedExposure(token.address)) {
+      throw new Rejection('EXPOSURE_EXCEEDED', '该代币未核实到账的在途总量超过上限')
+    }
   }
 
   async #cost(call: Call, nonce: number, gas: bigint, fees: Fees): Promise<bigint> {

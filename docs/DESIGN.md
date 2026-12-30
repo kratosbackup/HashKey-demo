@@ -93,7 +93,7 @@ On rotation, in-flight sweeps replace onto the new cold address using the same n
 | Pre-persist in signer | Signature never left process; re-signs cleanly |
 | Post-persist, pre-reply in signer | Retry returns persisted signature |
 
-Settlement is decided by the signer at finality. For tokens it measures the balance change of the settling transaction itself, replaying the block with `eth_simulateV1` when other transactions share it, and fails closed on any mismatch ([THREAT_MODEL.md](../THREAT_MODEL.md) §7.3); it also requires sender balance conservation. Native arrivals compare the cold wallet's balance change over the block (adding back its own outflows and OP Stack `l1Fee`) against signer-signed transfers. The cold wallet must never grant third-party ERC-20 allowances. `tests/crash.test.ts` halts child processes at each point and sends real `SIGKILL`, plus a randomized continuous-kill stress test.
+Settlement is decided by the signer at finality. For tokens it measures the balance change of the settling transaction itself, replaying the block with `eth_simulateV1` when other transactions share it (balance probes run in a separate simulated block), and fails closed on any mismatch ([THREAT_MODEL.md](../THREAT_MODEL.md) §7.3); it also requires sender balance conservation. Native arrivals compare the cold wallet's balance change over the block (adding back its own outflows and OP Stack `l1Fee`) against signer-signed transfers. The cold wallet must never grant third-party ERC-20 allowances. `tests/crash.test.ts` halts child processes at each point and sends real `SIGKILL`, plus a randomized continuous-kill stress test.
 
 ## 7. Chain Reorgs
 

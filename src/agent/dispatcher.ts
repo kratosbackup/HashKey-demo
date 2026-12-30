@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { parseTransaction, recoverTransactionAddress, type TransactionSerialized } from 'viem'
-import { erc20Abi, LOCAL_CHAIN_ID, type Fees } from '../shared/chain.ts'
+import { erc20Abi, LOCAL_CHAIN_ID, nonceCleanupCost, type Fees } from '../shared/chain.ts'
 import type { Sources } from '../online/sources.ts'
 import type { LedgerStore } from '../online/store.ts'
 import { crashpoint } from '../shared/crashpoint.ts'
@@ -276,8 +276,11 @@ export class Dispatcher {
                   }
                 }
               } else if (tokenBal !== null && tokenBal < opAmount) {
-                // 分支 C：代币消失 -> 有 >= 21k gas ETH 发 amount=0 清理 native.transfer（R25-A4）；否则先发极小额清理 gas.topUp
-                if (ethBal >= 21_000n * maxFee) {
+                // 分支 C：代币消失 -> 付得起就发 amount=0 清理 native.transfer（R25-A4）；
+                // 付不起，或估算之后 L1 费用又上涨而被拒，则先发极小额清理 gas.topUp
+                const cost = await nonceCleanupCost(this.#sources.primary, status.destination.address, parseTransaction(last.raw!).nonce!, fees)
+                let code: string | null = 'INSUFFICIENT_BALANCE'
+                if (ethBal >= cost) {
                   const chainTime = await this.#latestTimestamp()
                   const cleanup: Proposal = {
                     id: randomUUID(),
@@ -292,12 +295,10 @@ export class Dispatcher {
                     maxPriorityFeePerGas: tip.toString(),
                   }
                   this.#journal.record(cleanup, { chainTime })
-                  const code = await this.#sign(cleanup, 0, chainTime)
-                  if (code !== null) this.#recordRetryBackoff(op.id)
-                } else {
-                  const topUpCode = await this.#requestRemedialTopUp(priced, last.raw!)
-                  if (topUpCode !== null) this.#recordRetryBackoff(op.id)
+                  code = await this.#sign(cleanup, 0, chainTime)
                 }
+                if (code === 'INSUFFICIENT_BALANCE') code = await this.#requestRemedialTopUp(priced, last.raw!)
+                if (code !== null) this.#recordRetryBackoff(op.id)
               }
             }
           }

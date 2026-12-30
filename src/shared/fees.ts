@@ -202,9 +202,7 @@ export function checkFees(
   if (mustMeetTip && effectiveTip(fees, baseFee) < (emergency !== null || baseFee >= feeCap ? capped : attainable)) {
     throw new Rejection('FEE_TOO_LOW', '贴近手续费上限、自取消或紧急替换提案的实际有效小费低于当前市场小费，无法保证可替换性')
   }
-  checkMarketFee(policy, market, fees, {
-    last, remedialFor: p.remedialFor, emergency: emergency !== null || cancelNeeded || Boolean(last?.selfCancel),
-  })
+  checkMarketFee(policy, market, fees, { last, remedialFor: p.remedialFor, emergency: objective })
   if (!last && nearTipCap && !(nearFeeCap && attainable > initialCap(tipCap))) {
     throw new Rejection('FEE_TOO_HIGH', '首次提案小费过于接近上限，无法保留至少一轮 +10% 替换空间')
   }

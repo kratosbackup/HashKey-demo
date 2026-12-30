@@ -127,6 +127,12 @@ export async function rollupFee(
   return ((l1Fee + operatorFee) * 3n) / 2n
 }
 
+/** 只为消费 nonce 的 0 值转账的完整成本，含 OP Stack 的 L1 费用。 */
+export async function nonceCleanupCost(client: Client, to: Address, nonce: number, fees: Fees): Promise<bigint> {
+  const gas = 21_000n
+  return gas * fees.maxFeePerGas + (await rollupFee(client, { nonce, to, value: 0n, data: '0x', gas, ...fees }))
+}
+
 /** 节点或网络层面的失败（应重试），区别于合约执行失败。 */
 export function isTransportError(err: unknown): boolean {
   return (
