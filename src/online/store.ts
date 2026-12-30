@@ -196,6 +196,14 @@ export class LedgerStore extends Database {
     ).reduce((sum, r) => sum + BigInt(r.delta!), 0n)
   }
 
+  /** 指定区块内已确认（final）净变动之和（含同块归集转出、手续费与已确认充值）。 */
+  finalDeltaInBlock(index: number, asset: Asset, blockNumber: number): bigint {
+    return this.all(
+      `SELECT delta FROM movements WHERE idx = ? AND asset = ? AND status = 'final' AND block_number = ?`,
+      index, asset, blockNumber,
+    ).reduce((sum, r) => sum + BigInt(r.delta!), 0n)
+  }
+
   /** 截至指定区块（含）仍处于 held 且指定挂起原因的充值总额。 */
   heldBalanceUpTo(index: number, asset: Asset, blockNumber: number, reason: HoldReason): bigint {
     return this.all(

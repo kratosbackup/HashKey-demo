@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto'
 import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { createServer, request as httpRequest } from 'node:http'
 import { createRequire } from 'node:module'
-import { connect as connectSocket, type AddressInfo } from 'node:net'
+import { connect as connectSocket, type AddressInfo, type Socket } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
@@ -3172,4 +3172,147 @@ test('R13-LOW-1：#checkErc20SenderDebit 非 archive 回退在 targetBlock === o
   const settled = await engine.settle(opId)
   assert.equal(settled.status, 'settled')
   assert.equal((await engine.status()).tokens.find((tok) => tok.address === baseEnv.plain)!.paused, false, '诚实代币不得因同块重组误熔断')
+})
+
+test('R14-MED-1：正向 rebase 后开启链上 BalanceReverts 发假 Transfer，releaseHeld() 定位 lastReadable 盈余阻断洗白', async (t) => {
+  const src = `
+pragma solidity ^0.8.20;
+contract RebaseRevertFakeToken {
+    uint8 public constant decimals = 18;
+    uint256 public multiplier;
+    bool public balanceReverts;
+    mapping(address => uint256) private _shares;
+    event Transfer(address indexed from, address indexed to, uint256 value);
+    function _mult() internal view returns (uint256) { return multiplier == 0 ? 1e18 : multiplier; }
+    function setBalanceReverts(bool v) external { balanceReverts = v; }
+    function rebase(uint256 n, uint256 d) external { multiplier = _mult() * n / d; }
+    function balanceOf(address a) public view returns (uint256) {
+        require(!balanceReverts, "balance unavailable");
+        return _shares[a] * _mult() / 1e18;
+    }
+    function mint(address to, uint256 v) external {
+        _shares[to] += v * 1e18 / _mult();
+        emit Transfer(address(0), to, v);
+    }
+    function fakeTransfer(address to, uint256 v) external { emit Transfer(msg.sender, to, v); }
+}`
+  const { abi, bytecode } = compileSolidity(src, 'RebaseRevertFakeToken')
+  const env = await setup(t, { authorize: true })
+  const deployed = await env.wait(await env.chain.deployContract({ abi, bytecode }))
+  await env.chain.setCode({ address: env.plain, bytecode: (await env.chain.getCode({ address: deployed.contractAddress! }))! })
+  const alice = env.user('alice')
+  const status = await env.signer.status()
+  const scanner = new Scanner(new Sources([env.rpcUrl]), env.store, { ...env.config, startBlock: 0 }, status)
+  const scanToFinal = async () => {
+    const final = Number(await env.chain.getBlockNumber()) - CONFIRMATIONS
+    if (final >= 0) await scanner.scan(final)
+  }
+
+  await env.call(env.plain, 'mint', [alice.address, parseEther('100')], 0n, abi)
+  await env.mine(CONFIRMATIONS + 1)
+  await scanToFinal()
+  assert.equal(env.store.balance(alice.index, env.plain), parseEther('100'))
+
+  await env.call(env.plain, 'rebase', [2n, 1n], 0n, abi)
+  await env.call(env.plain, 'setBalanceReverts', [true], 0n, abi)
+  const fakeRec = await env.call(env.plain, 'fakeTransfer', [alice.address, parseEther('100')], 0n, abi)
+  await env.mine(CONFIRMATIONS + 1)
+  await scanToFinal()
+
+  await env.call(env.plain, 'setBalanceReverts', [false], 0n, abi)
+  await env.mine(CONFIRMATIONS + 1)
+  await scanToFinal()
+  await scanner.releaseHeld()
+
+  const fakeMov = env.store.movements(alice.index).find((m) => m.txHash === fakeRec.transactionHash)
+  assert.equal(fakeMov?.status, 'held', '虚假 Transfer 绝不得借 BalanceReverts 回退被洗白成 final')
+  assert.equal(fakeMov?.holdReason, 'deficit')
+  assert.equal(env.store.balance(alice.index, env.plain), parseEther('100'))
+})
+
+test('R14-MED-2：同块合法归集出账（final）+ 合法新充值（unavailable），releaseHeld() 计入同块 finalDeltaInBlock 正常放行真实充值', async (t) => {
+  const env = await setup(t, { authorize: true })
+  const alice = env.user('alice')
+  const status = await env.signer.status()
+  const scanner = new Scanner(new Sources([env.rpcUrl]), env.store, { ...env.config, startBlock: 0 }, status)
+  const scanToFinal = async () => {
+    const final = Number(await env.chain.getBlockNumber()) - CONFIRMATIONS
+    if (final >= 0) await scanner.scan(final)
+  }
+
+  await env.send(alice.address, parseEther('0.1'))
+  await env.call(env.plain, 'mint', [alice.address, parseEther('100')])
+  await env.mine(CONFIRMATIONS + 1)
+  await scanToFinal()
+  assert.equal(env.store.balance(alice.index, env.plain), parseEther('100'))
+
+  const p: Proposal = {
+    id: randomUUID(), attempt: 0, chainId: 31337, method: 'erc20.transfer', index: alice.index, asset: env.plain,
+    amount: parseEther('100').toString(), destination: env.cold.address,
+    maxFeePerGas: parseGwei('5').toString(), maxPriorityFeePerGas: parseGwei('1').toString(),
+  }
+  const signed = await env.signer.propose(p)
+
+  await env.chain.setAutomine(false)
+  const sweepHash = await env.chain.sendRawTransaction({ serializedTransaction: signed.raw })
+  const depHash = await env.chain.writeContract({ address: env.plain, abi: tokenAbi, functionName: 'mint', args: [alice.address, parseEther('80')] })
+  await env.mine(1)
+  const [sweepRec, depRec] = await Promise.all([env.wait(sweepHash), env.wait(depHash)])
+  assert.equal(sweepRec.blockNumber, depRec.blockNumber)
+
+  await env.chain.writeContract({ address: env.plain, abi: tokenAbi, functionName: 'setMode', args: [Mode.BalanceReverts] })
+  await env.mine(1)
+  await env.chain.setAutomine(true)
+  await env.mine(CONFIRMATIONS)
+  await scanToFinal()
+
+  await env.call(env.plain, 'setMode', [Mode.Normal])
+  await env.mine(CONFIRMATIONS + 1)
+  await scanToFinal()
+  await scanner.releaseHeld()
+
+  const depAfter = env.store.movements(alice.index).find((m) => m.txHash === depHash)
+  assert.equal(depAfter?.status, 'final', '同块归集出账后真实 +80 充值必须正常放行')
+  assert.equal(depAfter?.holdReason, null)
+  assert.equal(env.store.balance(alice.index, env.plain), parseEther('80'))
+})
+
+test('R14-LOW-1：SignerServer 强制不可重置总读取截止时间（readDeadlineMs），64 条 1-Byte 滴水 Slowloris 超时后全数断开并恢复服务', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'a2-slowloris-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const sockPath = join(dir, 'signer.sock')
+  const server = await serve({ async status() { return { ok: true } } } as never, sockPath, { idleTimeoutMs: 1_000, readDeadlineMs: 400 })
+  t.after(() => void server.close())
+
+  const slowSockets: Socket[] = []
+  const timers: ReturnType<typeof setInterval>[] = []
+  try {
+    await Promise.all(Array.from({ length: 64 }, () => new Promise<void>((resolve) => {
+      const s = connectSocket(sockPath)
+      slowSockets.push(s)
+      s.on('error', () => {})
+      s.once('connect', () => {
+        s.write(' ')
+        timers.push(setInterval(() => { if (!s.destroyed && s.writable) s.write(' ') }, 100))
+        resolve()
+      })
+    })))
+
+    await sleep(650)
+    const alive = slowSockets.filter((s) => !s.destroyed && s.writable).length
+    assert.equal(alive, 0, '硬性读取截止时间到达后，64 条滴水 Slowloris 连接必须全数断开')
+
+    const reply = await new Promise<string>((resolve, reject) => {
+      const s = connectSocket(sockPath)
+      let out = ''
+      s.on('connect', () => s.write('{"op":"status"}\n'))
+      s.on('data', (d) => (out += d))
+      s.on('close', () => resolve(out))
+      s.on('error', reject)
+    })
+    assert.equal(JSON.parse(reply).ok, true, '合法 IPC 请求必须立即恢复可用')
+  } finally {
+    for (const tm of timers) clearInterval(tm)
+    for (const s of slowSockets) s.destroy()
+  }
 })

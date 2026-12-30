@@ -222,23 +222,26 @@ export class Scanner {
         ])
         const confirmedNow = this.#store.balance(index, asset)
         if (blockActual !== null) {
-          // 单块历史状态可读：严格校验单块真实净增（防止正向 rebase 盈余洗白虚假事件）且游标处账面不超链上余额
+          // 单块历史状态可读：严格校验单块真实净增（计入同块已确认 final 出账/手续费，防止正向 rebase 盈余洗白虚假事件，也不误杀同块出账+真充值）且游标处账面不超链上余额
           const bookBefore = this.#store.finalBalanceUpTo(index, asset, blockNumber - 1)
           const floor = prevActual !== null && prevActual > bookBefore ? prevActual : bookBefore
-          if (blockActual >= floor + blockDelta && actual >= confirmedNow + blockDelta) {
+          const finalBlockDelta = this.#store.finalDeltaInBlock(index, asset, blockNumber)
+          if (blockActual >= floor + finalBlockDelta + blockDelta && actual >= confirmedNow + blockDelta) {
             this.#store.releaseBlock(index, asset, blockNumber, 'unavailable')
             log.info('余额查询恢复，单块暂挂充值核实通过并入账', { index, asset, blockNumber })
           } else {
             this.#store.markHeldDeficitBlock(index, asset, blockNumber)
             alert(`deficit:${accountKey(index, asset)}`, '余额查询恢复后单块净增不足，转为缺口隔离', {
-              index, asset, blockNumber, expected: floor + blockDelta, actual: blockActual,
+              index, asset, blockNumber, expected: floor + finalBlockDelta + blockDelta, actual: blockActual,
             })
           }
           continue
         }
-        // 历史区块合约本身 revert（如 Mode.BalanceReverts），当前游标已恢复：按游标基线净增核验该区块
-        const deficitBlock = this.#store.latestDeficitBlock(index, asset)
+        // 历史区块合约本身 revert（如 Mode.BalanceReverts），当前游标已恢复：
+        // 同时核计 deficitBlock 与 BalanceReverts 窗口前最后可读历史区块 lastReadable 处的未对账盈余，取二者最大值作为 priorSurplus，
+        // 防止恶意代币先正向 rebase 再开启 BalanceReverts 发假事件洗白入账。
         let priorSurplus = 0n
+        const deficitBlock = this.#store.latestDeficitBlock(index, asset)
         if (deficitBlock !== null) {
           const baseline = await this.balanceAt(index, asset, address, deficitBlock)
           if (baseline === null) continue
@@ -247,6 +250,17 @@ export class Scanner {
           if (baseline > confirmedAtBaseline + unavailableAtBaseline) {
             priorSurplus = baseline - confirmedAtBaseline - unavailableAtBaseline
           }
+        }
+        const lastReadable = prevActual !== null
+          ? { block: blockNumber - 1, balance: prevActual }
+          : await this.#lastReadableBalance(index, asset, address, blockNumber - 1)
+        if (lastReadable !== null) {
+          const confirmedAtLast = this.#store.finalBalanceUpTo(index, asset, lastReadable.block)
+          const unavailableAtLast = this.#store.heldBalanceUpTo(index, asset, lastReadable.block, 'unavailable')
+          const surplusAtLast = lastReadable.balance > confirmedAtLast + unavailableAtLast
+            ? lastReadable.balance - confirmedAtLast - unavailableAtLast
+            : 0n
+          if (surplusAtLast > priorSurplus) priorSurplus = surplusAtLast
         }
         if (actual >= confirmedNow + priorSurplus + blockDelta) {
           this.#store.releaseBlock(index, asset, blockNumber, 'unavailable')
@@ -259,6 +273,45 @@ export class Scanner {
         }
       }
     }
+  }
+
+  /** 从 fromBlock 往回以指数步长 + 二分定位最近一个可读的历史余额区块（边界至 startBlock）。 */
+  async #lastReadableBalance(
+    index: number,
+    asset: Asset,
+    address: Address,
+    fromBlock: number,
+  ): Promise<{ block: number; balance: bigint } | null> {
+    const minBlock = Math.max(0, this.#config.startBlock ?? 0)
+    if (fromBlock < minBlock) return null
+    let hi = fromBlock
+    let lo = fromBlock
+    let loBalance: bigint | null = null
+    let step = 1
+    while (lo > minBlock) {
+      const probe = Math.max(minBlock, fromBlock - step)
+      const bal = await this.#balanceBefore(index, asset, address, probe)
+      if (bal !== null) {
+        lo = probe
+        loBalance = bal
+        break
+      }
+      hi = probe
+      if (probe === minBlock) return null
+      step *= 2
+    }
+    if (loBalance === null) return null
+    while (lo + 1 < hi) {
+      const mid = Math.floor((lo + hi) / 2)
+      const bal = await this.#balanceBefore(index, asset, address, mid)
+      if (bal !== null) {
+        lo = mid
+        loBalance = bal
+      } else {
+        hi = mid
+      }
+    }
+    return { block: lo, balance: loBalance }
   }
 
   /**

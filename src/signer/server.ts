@@ -7,6 +7,7 @@ import type { SignerEngine } from './engine.ts'
 
 const MAX_REQUEST_BYTES = 64 * 1024
 const IDLE_TIMEOUT_MS = 10_000
+const READ_DEADLINE_MS = 10_000
 const MAX_CONNECTIONS = 64
 const MAX_QUEUE_DEPTH = 64
 const RATE_WINDOW_MS = 60_000
@@ -32,8 +33,15 @@ class SlidingLimiter {
   }
 }
 
+export interface ServeOptions {
+  idleTimeoutMs?: number
+  readDeadlineMs?: number
+}
+
 /** 只监听 Unix socket（0600，目录 0700），没有任何网络端口。调用方须先持有进程锁。 */
-export async function serve(engine: SignerEngine, socketPath: string): Promise<Server> {
+export async function serve(engine: SignerEngine, socketPath: string, options?: ServeOptions): Promise<Server> {
+  const idleTimeoutMs = options?.idleTimeoutMs ?? IDLE_TIMEOUT_MS
+  const readDeadlineMs = options?.readDeadlineMs ?? READ_DEADLINE_MS
   mkdirSync(dirname(socketPath), { recursive: true, mode: 0o700 })
   // 已持有进程锁，残留的 socket 文件只可能来自被 kill 的旧进程
   if (existsSync(socketPath)) unlinkSync(socketPath)
@@ -62,22 +70,32 @@ export async function serve(engine: SignerEngine, socketPath: string): Promise<S
     let buffer = ''
     let done = false
     let closed = false
+    const deadline = setTimeout(() => {
+      if (!done) markClosed()
+    }, readDeadlineMs)
+    deadline.unref?.()
+    const clearDeadline = () => clearTimeout(deadline)
     const markClosed = () => {
       closed = true
+      clearDeadline()
       if (!socket.destroyed) socket.destroy()
     }
     socket.setEncoding('utf8')
-    socket.setTimeout(IDLE_TIMEOUT_MS, () => done || socket.destroy())
+    socket.setTimeout(idleTimeoutMs, () => done || markClosed())
     socket.on('error', markClosed)
     socket.on('end', markClosed)
-    socket.on('close', () => { closed = true })
+    socket.on('close', () => {
+      closed = true
+      clearDeadline()
+    })
     socket.on('data', (chunk: string) => {
       if (done || closed) return
       buffer += chunk
-      if (buffer.length > MAX_REQUEST_BYTES) return socket.destroy()
+      if (buffer.length > MAX_REQUEST_BYTES) return markClosed()
       const end = buffer.indexOf('\n')
       if (end < 0) return
       done = true
+      clearDeadline()
       void enqueue(socket, () => closed, buffer.slice(0, end)).then((response) => {
         if (response !== null && !closed && !socket.destroyed && socket.writable) socket.end(`${toJson(response)}\n`)
       })
