@@ -239,7 +239,8 @@ export async function setup(t: TestContext, options: Options = {}) {
       previousDestination: current?.address ?? zeroAddress,
       newDestination: to.address,
       nonce: (current?.nonce ?? 0) + 1,
-      expiresAt: Math.floor(Date.now() / 1000) + 3600,
+      // 签名机按自己的时钟判断有效期，用例可能已把链上时间推到墙钟之后
+      expiresAt: Math.max(Math.floor(Date.now() / 1000), Number((await chain.getBlock()).timestamp)) + 3600,
       ...overrides,
     }
     return combine(change, await Promise.all([...signers, to].map((s) => s.signTypedData(changeTypedData(change)))))

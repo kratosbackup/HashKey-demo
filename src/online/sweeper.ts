@@ -230,7 +230,7 @@ export class Sweeper {
   /** 充值地址付不起在途操作的手续费时发起补气，发不出去则退避；返回这次拒绝是否由补气负责。 */
   async #remedied(op: Operation, proposal: Proposal, code: string, status: SignerStatus): Promise<boolean> {
     const suspended = this.#store.operations('suspended').flatMap((o) => this.#signed(o) ?? [])
-    const remedy = await remedyFor(proposal, this.#signed(op)?.raw, code, status, suspended)
+    const remedy = await remedyFor(proposal, this.#signed(op)?.raw, code, suspended)
     if (!remedy) return false
     if (this.#awaitingTopUp(op) || this.#isBackedOff(op.id)) return true // 后者是本轮已经试过
     const { fees } = await this.#initialFees(status)
@@ -349,24 +349,19 @@ export class Sweeper {
     }
   }
 
-  /** 挂起的代币归集仍占着敞口；同地址空闲时按 recoverSuspended 的判断让它有个了结。 */
+  /** 挂起的自付归集仍占着敞口与预算；同地址空闲时按 recoverSuspended 的判断让它有个了结。 */
   async #recoverSuspended(op: Operation, status: SignerStatus): Promise<void> {
     const stuck = this.#signed(op)
-    if (!stuck || op.method !== 'erc20.transfer' || this.#isBackedOff(op.id) || this.#store.operations('open').some((o) => o.index === op.index)) return
+    if (!stuck || isRelayed(op.method) || this.#isBackedOff(op.id) || this.#store.operations('open').some((o) => o.index === op.index)) return
     const { address } = this.#address(op.index)
     const { fees } = await this.#initialFees(status)
     if (!fees) return
-    const step = await recoverSuspended(this.#sources.primary, stuck, address, fees, status)
-    if (!step) return
-    const cold = status.destination!.address
-    const amount = BigInt(stuck.proposal.amount)
-    const topUp = () => this.#start('gas.topUp', op.index, op.asset, amount, address, fees, status)
-    let started = step === 'topUp' ? await topUp()
-      : step === 'cleanup' ? await this.#start('native.transfer', op.index, 'native', 0n, cold, fees, status)
-      : await this.#start('erc20.transfer', op.index, op.asset, amount, cold, fees, status)
-    // 估算之后 L1 费用又上涨，清理交易付不起了
-    if (step === 'cleanup' && started.rejected === 'INSUFFICIENT_BALANCE') started = await topUp()
-    if (!started.occupied) this.#recordRetryBackoff(op.id)
+    const code = await recoverSuspended(this.#sources.primary, stuck, address, fees, status, async (method, { asset, amount }, to) => {
+      const { occupied, rejected } = await this.#start(method, op.index, asset, amount, to, fees, status)
+      // 缺手续费时 #start 已顺带试过补气，不必再试一次
+      return occupied ? null : rejected === null || rejected === 'NEEDS_GAS' ? 'INTERNAL' : rejected
+    })
+    if (code !== null) this.#recordRetryBackoff(op.id)
   }
 
   /** 广播最新一份签名。付往旧冷地址或会调用已熔断代币的签名一律不广播；失败不影响状态，下一轮会重播。 */

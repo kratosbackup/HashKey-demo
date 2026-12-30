@@ -168,8 +168,8 @@ export class SignerStore extends Database {
     )
   }
 
-  addAuthorization(auth: Authorization): void {
-    this.run('INSERT INTO destinations (nonce, authorization, accepted_at) VALUES (?, ?, ?)', auth.change.nonce, JSON.stringify(auth), Date.now())
+  addAuthorization(auth: Authorization, now: number): void {
+    this.run('INSERT INTO destinations (nonce, authorization, accepted_at) VALUES (?, ?, ?)', auth.change.nonce, JSON.stringify(auth), now)
   }
 
   operation(id: string): Operation | undefined {

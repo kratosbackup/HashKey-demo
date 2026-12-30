@@ -166,6 +166,21 @@ export class Journal extends Database {
     return statuses.length === 0 ? rows : rows.filter((r) => statuses.includes(r.status))
   }
 
+  operation(id: string): JournalOperation | undefined {
+    const row = this.get('SELECT * FROM agent_operations WHERE id = ?', id)
+    return row && toOperation(row)
+  }
+
+  /** 上次全部结论都复查完毕时的扫块游标；从未复查过则为 -1，此时要查全部结论。 */
+  recheckedAt(): number {
+    return Number(this.get(`SELECT value FROM meta WHERE key = 'rechecked'`)?.value ?? -1)
+  }
+
+  markRechecked(cursor: number): void {
+    if (cursor === this.recheckedAt()) return
+    this.run(`INSERT INTO meta (key, value) VALUES ('rechecked', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value`, String(cursor))
+  }
+
   attempts(id: string): JournalAttempt[] {
     return this.all('SELECT * FROM agent_attempts WHERE id = ? ORDER BY attempt', id).map((r) => ({
       attempt: Number(r.attempt),

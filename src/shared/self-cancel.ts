@@ -1,5 +1,5 @@
 import { parseTransaction, recoverTransactionAddress, type Address, type Hex, type TransactionSerialized } from 'viem'
-import type { Proposal, SignerStatus } from './protocol.ts'
+import type { Proposal, RejectionCode, SignerStatus } from './protocol.ts'
 
 /**
  * 自取消：发送者付给自己的 0 值空交易，只用来消费自己的 nonce，不交付任何资金，也不碰任何合约。
@@ -21,6 +21,15 @@ export async function isSelfCancelRaw(raw: Hex | null | undefined): Promise<bool
     return false
   }
 }
+
+/**
+ * 因这些原因签不出原样的交易时，改签自取消来释放 nonce：在途操作遇到客观紧急情况，或挂起的归集再也发不出去。
+ * 其余拒绝要么是瞬态，要么是提案本身有错，换成自取消都无济于事。
+ */
+export const CANCEL_FALLBACK_CODES: ReadonlySet<string> = new Set<RejectionCode>([
+  'COST_TOO_HIGH', 'GAS_NOT_NEEDED', 'INSUFFICIENT_BALANCE', 'SIMULATION_FAILED', 'GAS_LIMIT_EXCEEDED', 'TOPUP_TOO_LARGE', 'UNECONOMIC',
+  'EXPOSURE_EXCEEDED', 'BUDGET_EXCEEDED', 'RELAYER_UNDERFUNDED',
+])
 
 /** staleReason 各取值的说明，供告警使用。 */
 export const STALE = { moved: '冷地址已变更', paused: '代币已熔断' } as const

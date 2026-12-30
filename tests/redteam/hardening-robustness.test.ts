@@ -5,14 +5,16 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
 import { encodeFunctionData, parseAbi, parseEther, parseGwei, type Hex, type TransactionReceipt } from 'viem'
-import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
+import { generatePrivateKey, HDKey, privateKeyToAccount } from 'viem/accounts'
 import { Scanner } from '../../src/online/scanner.ts'
 import { SourceDisagreement, Sources } from '../../src/online/sources.ts'
 import { connect, isCanonical, OP_GAS_PRICE_ORACLE, receiptRollupFee, rollupFee } from '../../src/shared/chain.ts'
 import { listenLocal, readJson } from '../../src/shared/http.ts'
 import { isSelfCancelRaw } from '../../src/shared/self-cancel.ts'
 import { referencePolicy } from '../../src/sim/world.ts'
+import { Keystore } from '../../src/signer/keystore.ts'
 import { serve } from '../../src/signer/server.ts'
+import { SignerStore } from '../../src/signer/store.ts'
 import { SlaWatchdog } from '../../src/watchdog/watchdog.ts'
 import { CONFIRMATIONS, runNode, setup, type Env } from '../harness.ts'
 import { compileSolidity } from './hardening-helpers.ts'
@@ -192,3 +194,39 @@ test('基线：签名机被强杀、在线服务与 Agent 都没有运行时，�
     assert.deepEqual((await watchdog.check()).map((a) => [a.index, a.asset, a.level]), [[user.index, env.usd, level]])
   }
 })
+
+test('R36-L1-03：并发查重共用同一次派生，每个序号只算一遍；命中与超出范围的判断不变', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'r36-keys-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const keys = Keystore.init(dir)
+  const inside = keys.depositAddress(700)
+  const derive = t.mock.method(HDKey.prototype, 'deriveChild')
+  const strangers = Array.from({ length: 8 }, () => privateKeyToAccount(generatePrivateKey()).address)
+  const found = await Promise.all([...strangers, inside].map((a) => keys.hasDepositAddressAsync(a, 999)))
+  assert.deepEqual(found, [...strangers.map(() => false), true])
+  assert.equal(derive.mock.callCount(), 1000)
+  assert.equal(await keys.hasDepositAddressAsync(inside, 699), false, '超出策略允许的序号')
+  assert.equal(keys.hasDepositAddress(strangers[0]!, 1023), false)
+  assert.equal(derive.mock.callCount(), 1024, '同步与异步共用一份索引')
+})
+
+for (const clock of ['system', 'chain'] as const) {
+  test(`R36-L2-F3：冷地址授权的有效期按签名机的单调时钟判断（clock = ${clock}），过期授权不因系统时间回拨而复活`, async (t) => {
+    const env = await setup(t, { policy: (base) => referencePolicy(base, { guards: { clock } }) })
+    const cold = privateKeyToAccount(generatePrivateKey())
+    const stale = await env.authorization(cold, { expiresAt: Math.floor(Date.now() / 1000) + 600 })
+    if (clock === 'chain') {
+      await env.chain.increaseTime({ seconds: 7200 })
+      await env.mine(1)
+    } else {
+      await env.processes.signer.kill9()
+      const store = new SignerStore(env.paths.signerDb)
+      store.advanceClock(Date.now() + 7_200_000)
+      store.close()
+      await env.restartSigner()
+    }
+    await assert.rejects(env.signer.authorizeDestination(stale), { code: 'AUTHORIZATION_INVALID' })
+    const fresh = await env.authorization(cold, { expiresAt: Math.floor(Date.now() / 1000) + 7200 + 600 })
+    assert.equal((await env.signer.authorizeDestination(fresh)).address, cold.address)
+  })
+}

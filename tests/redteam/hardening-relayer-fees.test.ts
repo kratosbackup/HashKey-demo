@@ -65,6 +65,7 @@ test('HIGH-3：OP Stack rollupFee 包含 65 字节虚拟签名且 native.transfe
 
   const alice = env.user('alice')
   await env.send(alice.address, parseEther('2'))
+  await env.mine(CONFIRMATIONS)
   const p: Proposal = {
     id: randomUUID(), attempt: 0, chainId: 31337, method: 'native.transfer', index: alice.index, asset: 'native',
     amount: parseEther('1').toString(), destination: env.cold.address,
@@ -2321,6 +2322,7 @@ test('R29-F7：base fee 49.5 gwei 且最小小费越过上限时，替换出价�
   const env = await setup(t, { policy: (base) => referencePolicy(base, { guards: strictGuards }) })
   const user = env.user('u0')
   await env.send(user.address, parseEther('1'))
+  await env.mine(CONFIRMATIONS)
   let p: Proposal = {
     id: randomUUID(), attempt: 0, chainId: 31337, method: 'native.transfer', index: user.index, asset: 'native',
     amount: parseEther('1').toString(), destination: env.cold.address, maxFeePerGas: parseGwei('40').toString(), maxPriorityFeePerGas: parseGwei('1.8').toString(),
@@ -2342,6 +2344,7 @@ test('RT29-04：冷地址轮换后，0.03005 ETH 的在途归集可以改付新�
   const [rotated, routine, tiny] = [env.user('rotated'), env.user('routine'), env.user('tiny')]
   const amount = parseEther('0.03005')
   for (const u of [rotated, routine, tiny]) await env.send(u.address, amount)
+  await env.mine(CONFIRMATIONS)
   const native = (index: number, maxFee: string, tip: string, overrides: Partial<Proposal> = {}): Proposal => ({
     id: randomUUID(), attempt: 0, chainId: 31337, method: 'native.transfer', index, asset: 'native', amount: amount.toString(),
     destination: env.cold.address, maxFeePerGas: parseGwei(maxFee).toString(), maxPriorityFeePerGas: parseGwei(tip).toString(), ...overrides,
@@ -2733,18 +2736,11 @@ contract FlatL1Oracle { function getL1Fee(bytes calldata) external pure returns 
   }
 })
 
-test('R31-F4：清理交易因冷却等余额以外的原因被拒时，Sweeper 不再多发补气', async (t) => {
-  const env = await setup(t, { policy: (base) => referencePolicy(base, { guards: { ...strictGuards, cooldownSeconds: 1200 } }) })
+test('R31-F4：清理交易因余额以外的原因被拒时，Sweeper 不再多发补气', async (t) => {
+  const env = await setup(t, { policy: (base) => referencePolicy(base, { guards: strictGuards }) })
   await env.send(env.relayer, parseEther('1'))
   const user = env.user('u0')
-  await env.send(user.address, parseEther('0.05'))
-  await env.mine(CONFIRMATIONS)
   const service = await env.online()
-  for (let i = 0; i < 6; i++) {
-    await service.tick()
-    await env.mine(1)
-  }
-  assert.equal(env.store.operations('settled').length, 1, '测试前提：原生币归集刚完成，处于冷却期')
   await env.chain.setBalance({ address: user.address, value: parseEther('0.01') })
   const snapshot = await env.chain.snapshot()
   await env.call(env.plain, 'mint', [user.address, PLAIN('500')])
@@ -2755,7 +2751,9 @@ test('R31-F4：清理交易因冷却等余额以外的原因被拒时，Sweeper 
   await env.chain.setAutomine(true)
   await env.chain.revert({ id: snapshot })
   await env.mine(CONFIRMATIONS + 1)
-  await service.tick()
+  const propose = env.signer.propose.bind(env.signer)
+  env.signer.propose = (p) => (p.amount === '0' ? Promise.reject(new Rejection('COOLDOWN', '')) : propose(p))
+  await new Sweeper(new Sources([env.rpcUrl]), env.store, env.config, env.signer).run()
 
   const last = env.store.operations().at(-1)!
   assert.deepEqual([last.method, last.status, last.error], ['native.transfer', 'failed', 'COOLDOWN'])
@@ -2805,6 +2803,7 @@ contract FlatOracle {
     const [alice, bob] = [env.user('alice'), env.user('bob')]
     await env.send(alice.address, parseEther('1'))
     await env.send(env.cold.address, parseEther('1'))
+    await env.mine(CONFIRMATIONS)
     const p: Proposal = {
       id: randomUUID(), attempt: 0, chainId: 31337, method: 'native.transfer', index: alice.index, asset: 'native',
       amount: parseEther('0.5').toString(), destination: env.cold.address,

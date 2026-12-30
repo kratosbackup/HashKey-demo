@@ -11,7 +11,7 @@ import { recoverSuspended, remedyFor, unaffordable, type Signed } from '../share
 import { STALE, staleReason } from '../shared/self-cancel.ts'
 import type { Journal, JournalAttempt, JournalOperation } from './journal.ts'
 
-/** 结论所在区块在这么多块以内仍会复查是否被重组。 */
+/** 结论所在区块比上次全部复查完毕时的游标早这么多块以上，才不再复查是否被重组。 */
 const RECHECK_DEPTH = 512
 /** 出价时为 base fee 上涨预留的百分比。 */
 const HEADROOM_PCT = 25n
@@ -159,14 +159,21 @@ export class Dispatcher {
   /** 推进所有未结算的操作，并复查近期结论是否被重组推翻。返回所有重组/历史复查是否全部成功。 */
   async track(status: SignerStatus, cursor: number): Promise<boolean> {
     let recheckFailed = false
+    let deferred = false
+    // 从上次全部复查完毕的高度往前算，而不是从当前游标：停机、报错或一次追很多块时，窗口不能越过还没复查的结论
+    const oldest = Math.min(cursor, this.#journal.recheckedAt()) - RECHECK_DEPTH
     for (const op of this.#journal.operations('settled', 'failed', 'suspended')) {
-      if (op.status !== 'suspended' && (op.blockNumber === null || op.blockNumber < cursor - RECHECK_DEPTH)) continue
+      if (op.status !== 'suspended' && (op.blockNumber === null || op.blockNumber < oldest)) continue
       const ok = await this.#isolated(op, async () => {
-        if (op.status === 'suspended' || (await this.#blockHash(op.blockNumber!)) !== op.blockHash) await this.#settle(op, status, cursor)
+        const reorged = op.status !== 'suspended' && (await this.#blockHash(op.blockNumber!)) !== op.blockHash
+        if (reorged || op.status === 'suspended') await this.#settle(op, status, cursor)
+        // 新结论所在的区块账本还没扫到，日志里仍是旧结论，下一轮必须再查
+        if (reorged && this.#journal.operation(op.id)?.blockHash === op.blockHash) deferred = true
       })
       // 仅对已结算/已失败的真实重组复查失败触发全局暂停；suspended 操作不持有未决 relayer nonce，单币异常不得拖死其他健康资产
       if (!ok && op.status !== 'suspended') recheckFailed = true
     }
+    if (!recheckFailed && !deferred) this.#journal.markRechecked(cursor)
     // 先推进补气操作再推进归集操作：补气在当前轮结算后，同地址在途 erc20.transfer 可在同一轮立即加价替换
     const open = this.#journal.operations('open').sort((a, b) => {
       const am = this.#journal.attempts(a.id)[0]?.proposal.method === 'gas.topUp'
@@ -239,7 +246,7 @@ export class Dispatcher {
         )
         if (op.status !== 'open') {
           if (indexBusy && !relayed && !blocksActiveNonce) {
-            // 签名机仍把它算作未决：转为每轮必查的 suspended，否则旧块高超出复查窗口后就没人推进，地址会一直被占用
+            // 签名机仍把它算作未决：转为每轮必查的 suspended，否则没人推进，地址会一直被占用
             if (op.status !== 'suspended') this.#journal.conclude(op.id, 'suspended')
             log.warn('同地址已有活跃操作，跳过重播已挂起的旧签名', { id: op.id, method: last.proposal.method, index: last.proposal.index })
             return
@@ -337,26 +344,19 @@ export class Dispatcher {
   async #topUpFor(proposal: Proposal, code: string, status: SignerStatus): Promise<string | null> {
     const raw = this.#signed(proposal.id)?.raw
     const suspended = this.#journal.operations('suspended').flatMap((o) => this.#signed(o.id) ?? [])
-    const remedy = await remedyFor(proposal, raw, code, status, suspended)
+    const remedy = await remedyFor(proposal, raw, code, suspended)
     return remedy ? this.#topUp(proposal.index, remedy, raw) : code
   }
 
-  /** 挂起的代币归集仍占着敞口；同地址空闲时按 recoverSuspended 的判断让它有个了结。 */
+  /** 挂起的自付归集仍占着敞口与预算；同地址空闲时按 recoverSuspended 的判断让它有个了结。 */
   async #recoverSuspended(stuck: Signed, status: SignerStatus): Promise<void> {
     const { proposal, raw } = stuck
-    if (proposal.method !== 'erc20.transfer' || !status.destination || this.#isBackedOff(proposal.id) || this.#open(proposal.index)) return
+    if (isRelayed(proposal.method) || !status.destination || this.#isBackedOff(proposal.id) || this.#open(proposal.index)) return
     const sender = (await this.#depositAddress(proposal.index, raw))!
     const fees = computeInitialFees(feePolicyOf(status), await this.#market(), HEADROOM_PCT)
-    const step = fees && (await recoverSuspended(this.#sources.primary, stuck, sender, fees, status))
-    if (!step) return
-    const own = { asset: proposal.asset, amount: BigInt(proposal.amount) }
-    const cold = status.destination.address
-    let code = step === 'topUp' ? 'NEEDS_GAS'
-      : step === 'cleanup' ? await this.#start('native.transfer', proposal.index, { asset: 'native', amount: 0n }, cold, fees)
-      : await this.#start('erc20.transfer', proposal.index, own, cold, fees)
-    // 本来就付不起，或估算之后费用又上涨而被拒
-    if (code === 'NEEDS_GAS' || (step === 'cleanup' && code === 'INSUFFICIENT_BALANCE')) code = await this.#topUp(proposal.index, own, raw)
-    this.#backoffUnlessTransient(proposal.id, code)
+    if (!fees) return
+    this.#backoffUnlessTransient(proposal.id, await recoverSuspended(this.#sources.primary, stuck, sender, fees, status, (method, sweep, to) =>
+      this.#start(method, proposal.index, sweep, to, fees)))
   }
 
   /** 为该地址补一笔 gas；已有一笔在路上时不重复。补气交易本身用当前市场费率，与目标替换的费率解耦（RT25-03）。 */

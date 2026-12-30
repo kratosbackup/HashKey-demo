@@ -16,6 +16,7 @@ import {
   InvalidInputRpcError,
   LimitExceededRpcError,
   parseAbi,
+  parseTransaction,
   RawContractError,
   ResourceUnavailableRpcError,
   RpcRequestError,
@@ -134,11 +135,10 @@ const ROLLUP_DUMMY_SIGNATURE = {
   s: '0x7fedcba987654321fedcba9876543210abcdef0123456789fedcba9876543210',
 } as const
 
-/** OP Stack 在 gas * price 之外收取的 L1 数据费与 operator fee，含 50% 余量；其他链为 0。 */
-export async function rollupFee(
-  client: Client,
-  tx: { nonce: number; to: Address; value: bigint; data: Hex; gas: bigint } & Fees,
-): Promise<bigint> {
+type Unsigned = { nonce: number; to: Address; value: bigint; data: Hex; gas: bigint } & Fees
+
+/** OP Stack 按当前价格在 gas * price 之外收取的 L1 数据费与 operator fee；其他链为 0。 */
+async function rollupCharge(client: Client, tx: Unsigned): Promise<bigint> {
   const code = await client.getCode({ address: OP_GAS_PRICE_ORACLE })
   if (code === undefined || code === '0x') return 0n
   const oracle = { address: OP_GAS_PRICE_ORACLE, abi: opOracleAbi } as const
@@ -154,7 +154,21 @@ export async function rollupFee(
       throw err
     }),
   ])
-  return ((l1Fee + operatorFee) * 3n) / 2n
+  return l1Fee + operatorFee
+}
+
+/** 为一笔新交易预留的 rollup 费用：实际收费之外再留 50% 余量，等待上链期间还可能涨价。 */
+export async function rollupFee(client: Client, tx: Unsigned): Promise<bigint> {
+  return ((await rollupCharge(client, tx)) * 3n) / 2n
+}
+
+/**
+ * 已签名的交易要能上链，发送者现在必须拥有的余额。rollup 费用按实际收费计，不含余量：
+ * 原生币归集签的是「余额 − 含余量的手续费」，若连余量也要求，费用稍涨就会把付得起的交易误判为付不起。
+ */
+export async function requiredBalance(client: Client, raw: Hex): Promise<bigint> {
+  const { nonce = 0, to, value = 0n, data = '0x', gas = 0n, maxFeePerGas = 0n, maxPriorityFeePerGas = 0n } = parseTransaction(raw)
+  return value + gas * maxFeePerGas + (await rollupCharge(client, { nonce, to: to!, value, data, gas, maxFeePerGas, maxPriorityFeePerGas }))
 }
 
 /**

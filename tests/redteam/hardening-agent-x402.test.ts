@@ -1675,3 +1675,127 @@ test('R34-F6：响应窗口 45 秒，签发 36 秒后仍可登记诚实交付；
     assert.equal(await gasSuspended(m), !honest)
   }
 })
+
+// ---- R36 基线 ----
+
+test('基线：已结算付款被重组回滚后预算不释放；多个资源并发购买时，40 秒才交付的诚实资源不被误锁，日预算照常封顶', async (t) => {
+  const m = await createMarket(t, { x402: { maxUndelivered: 2, cooldownSeconds: 60, dailyBudget: '0.04' } })
+  const snapStart = await m.env.chain.snapshot()
+
+  // 1) 资源 A 买一次并结算，然后重组回滚该笔已结算付款 -> 确认预算仍保守计入、不突破 dailyBudget
+  const idA1 = randomUUID()
+  const payA1 = await m.authorize(idA1, m.gas)
+  assert.equal((await exchange(m.gas, payA1)).status, 200)
+  await m.env.mine(CONFIRMATIONS + 1)
+  assert.equal((await m.env.signer.x402Settle(idA1)).status, 'settled')
+  await m.env.signer.x402Delivered(idA1)
+  assert.equal((await m.env.signer.status()).x402!.charged, '10000')
+
+  // 重组回滚到结算前（注意：时钟单调高水位不会倒退），再对 /premium 与 /gas 继续购入
+  await m.env.chain.revert({ id: snapStart })
+  await m.env.mine(CONFIRMATIONS + 1)
+  assert.equal((await m.env.signer.status()).x402!.charged, '10000', '重组回滚后已占预算绝不释放')
+
+  // 2) 多资源并发：/gas 在 45s 交付窗口内被 /premium 并发刷 settled 时，/gas 仍可正常登记交付不误锁
+  await m.pass(65)
+  // 先让 /gas 有 1 次未交付
+  const idFail = randomUUID()
+  await m.preempt(await m.authorize(idFail, m.gas))
+  await m.env.mine(CONFIRMATIONS + 1)
+  assert.equal((await m.env.signer.x402Settle(idFail)).status, 'settled')
+  await m.pass(65)
+
+  // 第 2 笔 /gas 在 40s 时完成交付，期间 /premium 并发购入
+  const idA2 = randomUUID()
+  const payA2 = await m.authorize(idA2, m.gas)
+  assert.equal((await exchange(m.gas, payA2)).status, 200)
+  await m.env.chain.increaseTime({ seconds: 40 })
+  await m.env.mine(CONFIRMATIONS + 1)
+  const idB1 = randomUUID()
+  assert.equal((await exchange(m.premium, await m.authorize(idB1, m.premium))).status, 200)
+  await m.env.signer.x402Delivered(idB1)
+  await m.env.signer.x402Delivered(idA2)
+  assert.equal((await m.env.signer.status()).x402!.resources.find((r) => r.url === m.gas)!.suspended, false, '诚实 /gas 在 40s 交付不误锁')
+
+  // 3) 预算上限严格执行：已用 4 笔（idA1 + idFail + idA2 + idB1 = 0.04 mUSD == dailyBudget），第 5 笔必被 BUDGET_EXCEEDED 拒付
+  await m.pass(65)
+  await rejects(m.authorize(randomUUID(), m.premium), 'BUDGET_EXCEEDED')
+  const feed = new PaidFeed(m.env.signer, m.gas)
+  assert.equal(await feed.read(), '', '预算用尽时 PaidFeed 优雅退回空串不崩服务')
+})
+
+test('基线：付款超过 45 秒才终结时不误锁已交付的资源；落盘后崩溃的付款仍占预算；拖到临近失效才扣款且不交付，连续两次即停用', async (t) => {
+  const m = await createMarket(t, { x402: { maxUndelivered: 2, cooldownSeconds: 60, dailyBudget: '0.05' } })
+
+  // 1) 慢确认诚实交付：签发后 5s 收到 200 并立即登记 delivered（此时仍在 open 未终结），120s 后才最终确认 -> 绝不误锁
+  const idSlow = randomUUID()
+  const paySlow = await m.authorize(idSlow, m.gas)
+  assert.equal((await exchange(m.gas, paySlow)).status, 200)
+  await m.env.chain.increaseTime({ seconds: 5 })
+  await m.env.signer.x402Delivered(idSlow) // status 仍为 open
+  await m.env.chain.increaseTime({ seconds: 120 })
+  await m.env.mine(CONFIRMATIONS + 1)
+  assert.equal((await m.env.signer.x402Settle(idSlow)).status, 'settled')
+  assert.equal((await m.env.signer.status()).x402!.resources.find((r) => r.url === m.gas)!.suspended, false)
+
+  // 2) after-x402-persist 崩溃：PaidFeed 未收到签名，但签名机已落盘；重启后该笔在 TTL 后自动 expired，不计入未交付且预算严格保守计入
+  await m.pass(65)
+  await m.env.processes.signer.kill9()
+  const crashing = await m.env.restartSigner({ CRASHPOINT: 'signer:after-x402-persist' })
+  const feedCrash = new PaidFeed(m.env.signer, m.gas)
+  const readDone = feedCrash.read()
+  await crashing.until('CRASHPOINT signer:after-x402-persist')
+  await crashing.kill9()
+  assert.equal(await readDone, '', '崩溃时 PaidFeed 退回空串不崩')
+  await m.env.restartSigner()
+  await m.pass(70)
+  assert.equal((await m.env.signer.status()).x402!.charged, '20000', '崩溃未用的授权仍保守计入 24h 预算，严守 L_x402')
+  assert.equal((await m.env.signer.status()).x402!.resources.find((r) => r.url === m.gas)!.suspended, false)
+
+  // 3) 恶意商户/Facilitator 故意在签发 50s 后才扣款且不回 200：连续 2 次后立刻固化 RESOURCE_SUSPENDED
+  for (let i = 0; i < 2; i++) {
+    await m.pass(65)
+    const idLate = randomUUID()
+    const payLate = await m.authorize(idLate, m.gas)
+    await m.env.chain.increaseTime({ seconds: 50 }) // < 60s TTL 但 > 45s DELIVERY_GRACE_MS
+    await m.preempt(payLate)
+    await m.env.mine(CONFIRMATIONS + 1)
+    assert.equal((await m.env.signer.x402Settle(idLate)).status, 'settled')
+  }
+  await m.pass(65)
+  await rejects(m.authorize(randomUUID(), m.gas), 'RESOURCE_SUSPENDED', '延迟扣款不回 200 连续 2 次必触发 R35 熔断')
+})
+
+test('基线：在线账本与 Agent 日志被任意篡改时，签名机只认链上余额，独立 Watchdog 照常报告 SLA 违约', async (t) => {
+  const world = await createWorld(t, { users: 2, guards: { cooldownSeconds: 0 } })
+  const { env } = world
+  await world.jump(0, 2)
+  await world.deposit(0, env.usd, USD('300'))
+  await world.mine(CONFIRMATIONS + 1)
+
+  const agent = await world.agent(offline('scheduler'))
+  await agent.settle()
+  assert.deepEqual(await world.watchdog.check(), [])
+
+  // 攻击者完全篡改在线 ledger.db 与 agent.db：
+  // 1) 虚增 u1 余额为 999999 mUSD；2) 删光 u0 的账户余额伪装无资金；3) 伪造假区块游标哈希；4) 删除/伪造 Journal operations
+  env.store.run(`INSERT OR REPLACE INTO accounts (idx, asset, balance, failures, next_at) VALUES (1, ?, ?, 0, 0)`, env.usd, USD('999999').toString())
+  env.store.run(`UPDATE accounts SET balance = '0' WHERE idx = 0 AND asset = ?`, env.usd)
+  env.store.run(`UPDATE blocks SET hash = ? WHERE number = (SELECT MAX(number) FROM blocks)`, `0x${'ab'.repeat(32)}`)
+  world.journal.run(`INSERT INTO agent_operations (id, status, tx_hash, block_number, block_hash) VALUES (?, 'settled', ?, 1, ?)`,
+    randomUUID(), `0x${'cd'.repeat(32)}`, `0x${'ef'.repeat(32)}`)
+
+  // 1) Policy Signer 绝不轻信在线虚增余额：u1 链上余额为 0，提案直接 INSUFFICIENT_BALANCE
+  await rejects(env.signer.propose({
+    id: randomUUID(), attempt: 0, chainId: 31337, method: 'erc3009.transferWithAuthorization',
+    index: 1, asset: env.usd, amount: USD('500').toString(), destination: env.cold.address,
+    maxFeePerGas: parseGwei('5').toString(), maxPriorityFeePerGas: parseGwei('1').toString(),
+  }), 'INSUFFICIENT_BALANCE')
+
+  // 2) 篡改游标后 Scanner 检测到区块哈希不匹配并触发回滚/拒绝推进；资金留在 u0 12.5 小时后独立 SlaWatchdog 照常报出 12h breach！
+  await world.jump(12.5, 2)
+  await world.mine(1)
+  const alerts = await world.watchdog.check()
+  assert.ok(alerts.some((a) => a.level === 'breach' && a.index === 0 && a.asset === env.usd), '独立 Watchdog 不受在线 SQLite 篡改影响，精准报出 12h breach')
+  assert.equal(await env.tokenBalance(env.usd, env.cold.address), 0n)
+})

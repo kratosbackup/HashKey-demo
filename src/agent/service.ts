@@ -337,8 +337,9 @@ export class AgentService {
         const opened = openOps.find((o) => !beforeOpenIds.has(o.id) && o.proposal?.index === a.index)
         if (!opened?.proposal) continue
         if (opened.proposal.asset !== a.asset) {
-          // 本轮占住该地址的是其他资产（含对其他资产的补气），临近 SLA 的 a.asset 实质 0 覆盖
-          partialStarved.push(a.index)
+          // 本轮占住该地址的是不临近 SLA 的资产（含对它的补气），临近 SLA 的 a.asset 实质 0 覆盖；
+          // 一个地址一次只能归集一种，几种资产同时临近时先归集哪一种都是进展
+          if (!approaching.some((b) => b.index === a.index && b.asset === opened.proposal?.asset)) partialStarved.push(a.index)
           continue
         }
         if (opened.proposal.method === 'gas.topUp') continue

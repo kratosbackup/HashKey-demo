@@ -26,6 +26,7 @@ export class Keystore {
   readonly #external: HDKey
   readonly #addressIndex = new Map<string, number>()
   #indexedUpTo = -1
+  #indexing: Promise<void> | null = null
 
   constructor(mnemonic: string, relayerKey: Hex, buyerKey?: Hex) {
     if (!validateMnemonic(mnemonic, wordlist)) throw new Error('种子文件内容无效')
@@ -57,29 +58,34 @@ export class Keystore {
     const needle = target.toLowerCase()
     const cached = this.#addressIndex.get(needle)
     if (cached !== undefined) return cached <= maxIndex
-    for (let i = this.#indexedUpTo + 1; i <= maxIndex; i++) {
-      const address = this.#depositAddressLower(i)
-      this.#addressIndex.set(address, i)
-      this.#indexedUpTo = i
-      if (address === needle) return true
-    }
+    while (this.#indexedUpTo < maxIndex) if (this.#indexNext() === needle) return true
     return false
   }
 
-  /** 异步分片查重：每处理固定批次即让出事件循环，避免首次填充大范围索引缓存时同步冻结签名机 IPC。 */
+  #indexNext(): string {
+    const index = this.#indexedUpTo + 1
+    const address = this.#depositAddressLower(index)
+    this.#addressIndex.set(address, index)
+    this.#indexedUpTo = index
+    return address
+  }
+
+  /** 异步分片查重：每处理一批即让出事件循环，避免首次填充大范围索引缓存时冻结签名机 IPC；并发的查询共用同一批，不重复派生。 */
   async hasDepositAddressAsync(target: Address, maxIndex: number): Promise<boolean> {
     const needle = target.toLowerCase()
     const cached = this.#addressIndex.get(needle)
     if (cached !== undefined) return cached <= maxIndex
-    let step = 0
-    for (let i = this.#indexedUpTo + 1; i <= maxIndex; i++) {
-      const address = this.#depositAddressLower(i)
-      this.#addressIndex.set(address, i)
-      this.#indexedUpTo = i
-      if (address === needle) return true
-      if (++step % ASYNC_INDEX_CHUNK === 0) await new Promise<void>((r) => setImmediate(r))
+    while (this.#indexedUpTo < maxIndex) {
+      await (this.#indexing ??= this.#indexChunk(maxIndex).finally(() => { this.#indexing = null }))
+      if (this.#addressIndex.has(needle)) break
     }
-    return false
+    return (this.#addressIndex.get(needle) ?? Infinity) <= maxIndex
+  }
+
+  async #indexChunk(maxIndex: number): Promise<void> {
+    const end = Math.min(this.#indexedUpTo + ASYNC_INDEX_CHUNK, maxIndex)
+    while (this.#indexedUpTo < end) this.#indexNext()
+    await new Promise<void>((r) => setImmediate(r))
   }
 
   static load(dir: string): Keystore {
