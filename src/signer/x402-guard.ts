@@ -160,11 +160,14 @@ export class X402Guard {
   }
 
   /** 调用方确认拿到了资源。只影响「收款不交付」的计数，放宽不了金额、频率与收款人；已触发 R35 熔断的资源只能离线手工 reset-x402。 */
-  delivered(id: string): void {
+  async delivered(id: string): Promise<void> {
     const x402 = this.#policy.x402
     if (!x402) throw new Rejection('X402_DISABLED', '策略未启用 x402 付款')
-    const payment = this.#store.x402Payment(id)
-    if (!payment) throw new Rejection('UNKNOWN_OPERATION', '没有该付款的签名记录')
+    const existing = this.#store.x402Payment(id)
+    if (!existing) throw new Rejection('UNKNOWN_OPERATION', '没有该付款的签名记录')
+    const now = await this.#clock.now()
+    for (const open of this.#store.x402Open()) await this.#refresh(open, now)
+    const payment = this.#store.x402Payment(id)!
     if (this.#store.x402Undelivered(payment.resource) >= x402.maxUndelivered) {
       throw new Rejection('RESOURCE_SUSPENDED', '该资源已因多次收款未交付被暂停，需离线手工 reset-x402 恢复')
     }

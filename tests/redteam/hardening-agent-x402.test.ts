@@ -1364,3 +1364,56 @@ test('R27-RT06A（MEDIUM）：AgentService 连续纯重放 open 提案（accepte
   assert.ok(fallbackCount >= 1, '连续纯重放 open 提案必须计入无效轮次并触发 fallback:scheduler')
   assert.ok(world.journal.operations('open').some((o) => world.journal.attempts(o.id)[0]?.proposal.index === 1), 'u1 必须由 fallback:scheduler 接管归集')
 })
+
+test('R28-F6（MEDIUM）：X402Guard.delivered() 先刷新链上状态再判定，且仅 status=settled 的交付可重置 R35 未交付计数', async (t) => {
+  await t.test('(a) 第 2 笔未交付付款已在链上最终确认时，先调用 x402.delivered(id1) 必须立即拒绝 RESOURCE_SUSPENDED', async (t) => {
+    const m = await createMarket(t, { x402: { maxUndelivered: 2, cooldownSeconds: 600, dailyBudget: '0.05' } })
+    const id1 = randomUUID()
+    const p1 = await m.authorize(id1)
+    await m.preempt(p1)
+    await m.pass(600)
+    assert.equal((await m.env.signer.x402Settle(id1)).status, 'settled')
+
+    const id2 = randomUUID()
+    const p2 = await m.authorize(id2)
+    await m.preempt(p2)
+    await m.pass(600)
+    // 不先调 x402Settle(id2)，直接调用 x402Delivered(id1)：必须先 #refresh 发现 id2 已结算并立刻触发 RESOURCE_SUSPENDED
+    await assert.rejects(
+      m.env.signer.x402Delivered(id1),
+      (e: unknown) => e instanceof Rejection && e.code === 'RESOURCE_SUSPENDED',
+    )
+    await assert.rejects(
+      m.authorize(randomUUID()),
+      (e: unknown) => e instanceof Rejection && e.code === 'RESOURCE_SUSPENDED',
+    )
+  })
+
+  await t.test('(b) 链上已过期的未付款记录不可被 x402.delivered() 标记，亦不可重置 R35 未交付计数', async (t) => {
+    const m = await createMarket(t, { x402: { maxUndelivered: 2, cooldownSeconds: 600, authorizationTtlSeconds: 60, dailyBudget: '0.05' } })
+    const id1 = randomUUID()
+    const p1 = await m.authorize(id1)
+    await m.preempt(p1)
+    await m.pass(600)
+    assert.equal((await m.env.signer.x402Settle(id1)).status, 'settled')
+
+    const id2 = randomUUID()
+    await m.authorize(id2)
+    await m.pass(600)
+    // 不先调 x402Settle(id2)，直接调用 x402Delivered(id2)：必须先 #refresh 识别已过期并拒绝 UNKNOWN_OPERATION
+    await assert.rejects(
+      m.env.signer.x402Delivered(id2),
+      (e: unknown) => e instanceof Rejection && e.code === 'UNKNOWN_OPERATION',
+    )
+
+    const id3 = randomUUID()
+    const p3 = await m.authorize(id3)
+    await m.preempt(p3)
+    await m.pass(600)
+    assert.equal((await m.env.signer.x402Settle(id3)).status, 'settled')
+    await assert.rejects(
+      m.authorize(randomUUID()),
+      (e: unknown) => e instanceof Rejection && e.code === 'RESOURCE_SUSPENDED',
+    )
+  })
+})

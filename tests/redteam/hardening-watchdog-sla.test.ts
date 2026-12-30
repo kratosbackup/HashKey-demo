@@ -270,7 +270,7 @@ test('R17-HIGH-2：SlaWatchdog 非 archive 离场裁剪精确/fail-closed 报出
   await wd3b.check()
 
   failGetBlockNum = null
-  await world.jump(25.5, 2)
+  await world.jump(26, 2)
   await world.mine(2)
   const discAlerts2 = await wd3b.check()
   assert.equal(discAlerts2.length, 1, '瞬态 getBlock 恢复后必须完整回溯原始入账时刻并报出 12h 违约')

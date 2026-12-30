@@ -2136,3 +2136,119 @@ test('R27-RT06B（MEDIUM）：baseFee == maxFeePerGasGwei（50 gwei）且旧签 
   const rescued = await env.signer.propose({ ...p0, attempt: 1, maxFeePerGas: parseGwei('52').toString(), maxPriorityFeePerGas: parseGwei('2').toString() })
   assert.ok(rescued.raw, 'baseFee=50 gwei 时紧急替换 52/2 gwei 必须受理，消除无解死区')
 })
+
+test('R28-F3（HIGH）：Sweeper 与 Dispatcher 识别 selfCancel，冷地址轮换后仍正常广播疏通 relayer nonce 0', async (t) => {
+  await t.test('(a) Sweeper：selfCancel 后冷地址轮换不再拒播，健康代币正常归集', async (t) => {
+    const env = await setup(t, { policy: (base) => referencePolicy(base, { guards: { clock: 'chain', cooldownSeconds: 0, maxProposalsPerHour: 100 } }) })
+    await env.send(env.relayer, parseEther('5'))
+    const u0 = env.user('r28-f3a-0')
+    const u1 = env.user('r28-f3a-1')
+    const ext = privateKeyToAccount(generatePrivateKey())
+    await env.send(ext.address, parseEther('1'))
+    await env.call(env.usd, 'mint', [u0.address, USD('200')])
+    await env.call(env.plain, 'mint', [u1.address, PLAIN('200')])
+    await env.mine(CONFIRMATIONS)
+
+    await env.chain.setAutomine(false)
+    const online = await env.online({ stuckAfterMs: 100 })
+    await online.tick()
+    const op0 = env.store.operations('open').find((o) => o.method === 'erc3009.transferWithAuthorization')!
+    const att0 = env.store.attempts(op0.id)[0]!
+    await env.chain.dropTransaction({ hash: att0.hash! }).catch(() => {})
+    const frontRunRaw = await ext.signTransaction({
+      type: 'eip1559', chainId: 31337, nonce: await env.chain.getTransactionCount({ address: ext.address }),
+      to: env.usd, data: parseTransaction(att0.raw!).data!, gas: 160_000n, maxFeePerGas: parseGwei('10'), maxPriorityFeePerGas: parseGwei('2'),
+    })
+    await env.chain.sendRawTransaction({ serializedTransaction: frontRunRaw })
+    await env.mine(1)
+
+    await sleep(150)
+    await online.tick()
+    const att1 = env.store.attempts(op0.id).at(-1)!
+    assert.equal(parseTransaction(att1.raw!).to?.toLowerCase(), env.relayer.toLowerCase())
+    await env.chain.dropTransaction({ hash: att1.hash! }).catch(() => {})
+    await env.signer.authorizeDestination(await env.authorization(privateKeyToAccount(generatePrivateKey())))
+
+    for (let i = 0; i < 10; i++) {
+      await online.tick()
+      await env.mine(1)
+    }
+    assert.ok((await env.chain.getTransactionCount({ address: env.relayer })) >= 1, 'Sweeper 必须在冷轮换后广播 selfCancel 推进 relayer nonce')
+    assert.equal(env.store.operations().find((o) => o.id === op0.id)?.status, 'settled')
+    assert.equal(await env.tokenBalance(env.plain, u1.address), 0n, '健康 PLAIN 归集不得被卡死')
+  })
+
+  await t.test('(b) Dispatcher：selfCancel 后冷地址轮换不再拒播，relayer nonce 0 顺利推进', async (t) => {
+    const env = await setup(t, { policy: (base) => referencePolicy(base, { guards: { clock: 'chain', cooldownSeconds: 0, maxProposalsPerHour: 100 } }) })
+    await env.send(env.relayer, parseEther('5'))
+    const u0 = env.user('r28-f3b-0')
+    const ext = privateKeyToAccount(generatePrivateKey())
+    await env.send(ext.address, parseEther('1'))
+    await env.call(env.usd, 'mint', [u0.address, USD('200')])
+    await env.mine(CONFIRMATIONS)
+
+    const journal = new Journal(join(env.paths.dir, 'agent.db'))
+    t.after(() => journal.close())
+    const disp = new Dispatcher(new Sources([env.rpcUrl]), journal, env.signer, env.store, 100)
+    await env.chain.setAutomine(false)
+    const opId = randomUUID()
+    assert.equal((await disp.submit([{
+      id: opId, attempt: 0, chainId: 31337, method: 'erc3009.transferWithAuthorization', index: u0.index, asset: env.usd,
+      amount: USD('200').toString(), destination: env.cold.address, maxFeePerGas: parseGwei('5').toString(), maxPriorityFeePerGas: parseGwei('1').toString(),
+    }])).accepted, 1)
+
+    const att0 = journal.attempts(opId)[0]!
+    const att0Hash = (await env.signer.propose(att0.proposal)).hash
+    await env.chain.dropTransaction({ hash: att0Hash }).catch(() => {})
+    const frontRunRaw = await ext.signTransaction({
+      type: 'eip1559', chainId: 31337, nonce: await env.chain.getTransactionCount({ address: ext.address }),
+      to: env.usd, data: parseTransaction(att0.raw!).data!, gas: 160_000n, maxFeePerGas: parseGwei('10'), maxPriorityFeePerGas: parseGwei('2'),
+    })
+    await env.chain.sendRawTransaction({ serializedTransaction: frontRunRaw })
+    await env.mine(1)
+
+    await sleep(150)
+    await disp.track(await env.signer.status(), Number(await env.chain.getBlockNumber()))
+    const att1 = journal.attempts(opId).at(-1)!
+    assert.equal(parseTransaction(att1.raw!).to?.toLowerCase(), env.relayer.toLowerCase())
+    const att1Hash = (await env.signer.propose(att1.proposal)).hash
+    await env.chain.dropTransaction({ hash: att1Hash }).catch(() => {})
+    await env.signer.authorizeDestination(await env.authorization(privateKeyToAccount(generatePrivateKey())))
+
+    for (let i = 0; i < 10; i++) {
+      await disp.track(await env.signer.status(), Number(await env.chain.getBlockNumber()))
+      await env.mine(1)
+    }
+    assert.ok((await env.chain.getTransactionCount({ address: env.relayer })) >= 1, 'Dispatcher 必须在冷轮换后广播 selfCancel 推进 relayer nonce')
+    assert.equal(journal.operations().find((o) => o.id === opId)?.status, 'settled')
+  })
+})
+
+test('R28-F7（MEDIUM）：baseFee == maxFeePerGasGwei (50 gwei) 时 Dispatcher.bump() 输出 baseFee+tip 并获签名机受理', async (t) => {
+  const env = await setup(t, { policy: (base) => referencePolicy(base, { guards: { clock: 'chain', cooldownSeconds: 0, maxProposalsPerHour: 100 } }) })
+  await env.send(env.relayer, parseEther('5'))
+  const u0 = env.user('r28-f7')
+  await env.call(env.usd, 'mint', [u0.address, USD('200')])
+  await env.mine(CONFIRMATIONS)
+
+  await env.chain.setAutomine(false)
+  await env.chain.setNextBlockBaseFeePerGas({ baseFeePerGas: parseGwei('10') })
+  await env.mine(1)
+  const p0: Proposal = {
+    id: randomUUID(), attempt: 0, chainId: 31337, method: 'erc3009.transferWithAuthorization', index: u0.index, asset: env.usd,
+    amount: USD('200').toString(), destination: env.cold.address, maxFeePerGas: parseGwei('13.5').toString(), maxPriorityFeePerGas: parseGwei('1').toString(),
+  }
+  await env.signer.propose(p0)
+
+  await env.chain.setNextBlockBaseFeePerGas({ baseFeePerGas: parseGwei('50') })
+  await env.mine(1)
+  const status = await env.signer.status()
+  const marketTip = await env.chain.estimateMaxPriorityFeePerGas()
+  const effectiveNow = { maxFeePerGas: parseGwei('77'), maxPriorityFeePerGas: marketTip > 0n ? marketTip : parseGwei('2') }
+
+  const bumped = bump(p0, status, parseGwei('50'), effectiveNow)
+  assert.ok(bumped, 'bump() 必须给出替换提案')
+  assert.ok(BigInt(bumped.maxFeePerGas) > parseGwei('50'), 'baseFee == 50 gwei 时 maxFeePerGas 必须超过 50 gwei 留足有效小费')
+  const signed = await env.signer.propose(bumped)
+  assert.ok(signed.raw, '签名机必须受理 bump() 在 baseFee == 50 gwei 下的紧急替换提案')
+})

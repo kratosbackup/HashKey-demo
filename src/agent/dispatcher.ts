@@ -341,7 +341,8 @@ export class Dispatcher {
   async #push(attempts: JournalAttempt[], status: SignerStatus): Promise<void> {
     const last = attempts.at(-1)!
     const { proposal, raw } = last
-    const moved = proposal.method !== 'gas.topUp' && proposal.destination !== status.destination!.address
+    const selfCancel = isSelfCancelRaw(raw, status.relayer)
+    const moved = !selfCancel && proposal.method !== 'gas.topUp' && proposal.destination !== status.destination!.address
     const hasOpenTopUp = proposal.method === 'erc20.transfer' && this.#journal.operations('open').some((o) => {
       const p = this.#journal.attempts(o.id)[0]?.proposal
       return p?.index === proposal.index && p?.method === 'gas.topUp'
@@ -475,18 +476,33 @@ export function bump(p: Proposal, status: SignerStatus, baseFee: bigint, now?: F
   if (baseFee > feeCap) return null
   const minTip = raise(p.maxPriorityFeePerGas)
   const floor = raise(p.maxFeePerGas)
-  // R24-01 / F-03 紧急替换安全梯：当旧签已贴顶导致 +10% 超出常规 feeCap/tipCap 时，按最小合规步进上浮并交由签名机 R11/R14/R15 最终封顶
-  const effectiveFeeCap = max(feeCap, floor)
   const effectiveTipCap = max(tipCap, minTip)
-  if (minTip > effectiveFeeCap) return null
   const clampedNowTip = now ? min(now.maxPriorityFeePerGas, effectiveTipCap) : 0n
-  const tip = min(max(clampedNowTip, minTip), min(effectiveTipCap, effectiveFeeCap))
+  const targetTip = min(max(clampedNowTip, minTip), effectiveTipCap)
+  const atOrAboveFeeCap = baseFee >= feeCap
+  // R24-01 / F-03 / RT27-06B / F7 紧急替换安全梯：旧签贴顶或 baseFee 抵近/触及 feeCap 时，按最小合规步进上浮并留足有效小费
+  const effectiveFeeCap = atOrAboveFeeCap
+    ? max(max(feeCap, floor), baseFee + targetTip)
+    : max(feeCap, floor)
+  if (minTip > effectiveFeeCap) return null
+  const tip = min(targetTip, min(effectiveTipCap, effectiveFeeCap))
   const wanted = (baseFee * 5n) / 4n + tip
-  const maxFeePerGas = min(max(max(wanted, floor), baseFee), effectiveFeeCap)
+  const minBaseWithTip = atOrAboveFeeCap ? baseFee + tip : baseFee
+  const maxFeePerGas = min(max(max(wanted, floor), minBaseWithTip), effectiveFeeCap)
   const finalTip = min(tip, maxFeePerGas)
   if (finalTip < minTip) return null
   return {
     ...p, attempt: p.attempt + 1,
     maxFeePerGas: maxFeePerGas.toString(), maxPriorityFeePerGas: finalTip.toString(),
+  }
+}
+
+function isSelfCancelRaw(raw: `0x${string}` | null | undefined, relayer: string): boolean {
+  if (!raw) return false
+  try {
+    const tx = parseTransaction(raw)
+    return Boolean(tx.to && tx.to.toLowerCase() === relayer.toLowerCase() && (tx.value ?? 0n) === 0n && (!tx.data || tx.data === '0x'))
+  } catch {
+    return false
   }
 }

@@ -163,7 +163,7 @@ async function handle(engine: SignerEngine, line: string, limiter: SlidingLimite
       case 'x402.settle':
         return { ok: true, result: await engine.x402.settle(request.id) }
       case 'x402.delivered':
-        engine.x402.delivered(request.id)
+        await engine.x402.delivered(request.id)
         return { ok: true, result: null }
     }
   } catch (err) {

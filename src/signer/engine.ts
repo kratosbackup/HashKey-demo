@@ -1168,10 +1168,25 @@ export class SignerEngine {
     const from = this.#keys.depositAddress(op.index)
     const { blockNumber, blockHash } = receipt
     if (blockNumber <= 0n) return false
-    const [historicalWas, fromNow, block] = await Promise.all([
-      this.#client.readContract({
+    let historicalWas: bigint | null = null
+    let historicalErr: unknown = null
+    try {
+      historicalWas = await this.#client.readContract({
         address: token, abi: erc20Abi, functionName: 'balanceOf', args: [from], blockNumber: blockNumber - 1n,
-      }).catch(() => null),
+      })
+    } catch (err) {
+      historicalErr = err
+    }
+    if (historicalWas === null && (await isContractFault(this.#client, token, historicalErr, blockNumber - 1n))) {
+      this.#fault(token, 'shortfall', op.index, op.id, await this.#clock.now())
+      alert(`token-unreadable:${token}`, 'ERC-20 历史块发送方余额核查遭遇代币合约故障，已立即熔断代币', {
+        id: op.id, asset: token, index: op.index, hash: receipt.transactionHash,
+        blockNumber: (blockNumber - 1n).toString(), error: errorMessage(historicalErr),
+      })
+      return true
+    }
+
+    const [fromNow, block] = await Promise.all([
       this.#client.readContract({
         address: token, abi: erc20Abi, functionName: 'balanceOf', args: [from], blockNumber,
       }),
@@ -1208,20 +1223,60 @@ export class SignerEngine {
         }
       }
     } else {
-      // fail-closed：非 archive 节点不可读 blockNumber - 1 时回退至签发基准 op.sourceBalance；无有效基准则抛错阻断结算
-      if (op.sourceBalance < sig.amount) {
-        throw new Error(`无法读取历史区块 ${blockNumber - 1n} 的发送方余额且缺少有效签发基准，阻断 ERC-20 发送方扣费核验`)
-      }
-      fromWas = op.sourceBalance
+      // F4：非 archive 裁剪回退前必须核验 op.startBlockHash 与当前主链一致，严禁采信被浅重组孤立的旧 op.sourceBalance
       const targetBlock = Number(blockNumber)
-      if (targetBlock < op.startBlock) {
-        throw new Error(`无法读取历史区块 ${blockNumber - 1n} 的发送方余额且签发基准区块 ${op.startBlock} 晚于交易区块 ${targetBlock}，阻断 ERC-20 发送方扣费核验`)
+      const canonical = await this.#client.getBlock({ blockNumber: BigInt(op.startBlock) })
+      let baseBlock: number
+      if (!op.startBlockHash || canonical.hash.toLowerCase() !== op.startBlockHash.toLowerCase()) {
+        const anchor = Math.max(0, Math.min(op.startBlock, targetBlock - 1) - this.#policy.finality.confirmations)
+        let anchorBal: bigint | null = null
+        let anchorErr: unknown = null
+        try {
+          anchorBal = await this.#client.readContract({
+            address: token, abi: erc20Abi, functionName: 'balanceOf', args: [from], blockNumber: BigInt(anchor),
+          })
+        } catch (err) {
+          anchorErr = err
+        }
+        if (anchorBal === null) {
+          let code: Hex | undefined
+          let codeChecked = false
+          try {
+            code = await this.#client.getCode({ address: token, blockNumber: BigInt(anchor) })
+            codeChecked = true
+          } catch {
+            // 非 archive 裁剪或 RPC 错误：绝不误判为合约未部署
+          }
+          if (codeChecked && (!code || code === '0x')) {
+            anchorBal = 0n
+          } else if (await isContractFault(this.#client, token, anchorErr, BigInt(anchor))) {
+            this.#fault(token, 'shortfall', op.index, op.id, await this.#clock.now())
+            alert(`token-unreadable:${token}`, 'ERC-20 重组安全祖先块发送方余额核查遭遇代币合约故障，已立即熔断代币', {
+              id: op.id, asset: token, index: op.index, hash: receipt.transactionHash,
+              blockNumber: String(anchor), error: errorMessage(anchorErr),
+            })
+            return true
+          } else {
+            throw new Error(`ERC-20 签发基准区块 ${op.startBlock} 已重组且无法读取历史或安全祖先区块 ${anchor} 余额，阻断发送方扣费核验`)
+          }
+        }
+        baseBlock = anchor
+        fromWas = anchorBal
+      } else {
+        if (op.sourceBalance < sig.amount) {
+          throw new Error(`无法读取历史区块 ${blockNumber - 1n} 的发送方余额且缺少有效签发基准，阻断 ERC-20 发送方扣费核验`)
+        }
+        if (targetBlock < op.startBlock) {
+          throw new Error(`无法读取历史区块 ${blockNumber - 1n} 的发送方余额且签发基准区块 ${op.startBlock} 晚于交易区块 ${targetBlock}，阻断 ERC-20 发送方扣费核验`)
+        }
+        baseBlock = op.startBlock
+        fromWas = op.sourceBalance
       }
-      // op.sourceBalance 已反映 op.startBlock 块末余额：仅当 targetBlock > op.startBlock 时累加 [startBlock + 1, targetBlock] 入账，避免 targetBlock === op.startBlock 时重复计入
-      const inLogs = targetBlock > op.startBlock
+      // baseBlock 块末余额已反映至 baseBlock：仅当 targetBlock > baseBlock 时累加 [baseBlock + 1, targetBlock] 入账与流出
+      const inLogs = targetBlock > baseBlock
         ? await this.#client.getContractEvents({
           address: token, abi: erc20Abi, eventName: 'Transfer', args: { to: from },
-          fromBlock: BigInt(op.startBlock + 1), toBlock: blockNumber, strict: true,
+          fromBlock: BigInt(baseBlock + 1), toBlock: blockNumber, strict: true,
         })
         : []
       for (const l of inLogs) {
@@ -1233,7 +1288,7 @@ export class SignerEngine {
           const txKey = otherSig.hash.toLowerCase()
           if (countedTxs.has(txKey)) continue
           const r = await this.#receipt(otherSig.hash)
-          if (r?.status === 'success' && Number(r.blockNumber) > op.startBlock && Number(r.blockNumber) <= targetBlock) {
+          if (r?.status === 'success' && Number(r.blockNumber) > baseBlock && Number(r.blockNumber) <= targetBlock) {
             if (await this.#arrived(other, otherSig, r)) {
               explainedOut += otherSig.amount
               countedOps.add(other.id)
@@ -1557,6 +1612,7 @@ export class SignerEngine {
 
   async #matchArrival(op: Operation, candidates: Signature[], receipt: TransactionReceipt): Promise<Extract<Settlement, { status: 'settled' }> | null> {
     for (const sig of candidates) {
+      if (op.method !== 'gas.topUp' && sig.amount === 0n && sameAddress(sig.destination, this.#keys.relayer.address)) continue
       if (!(await this.#arrived(op, sig, receipt))) continue
       if (op.method !== 'gas.topUp') {
         const current = await this.destination()
@@ -1640,6 +1696,13 @@ export class SignerEngine {
     const countedDirectTxs = new Set<Hash>(
       this.#store.operationByHash(receipt.transactionHash)?.operation.id === op.id ? [receipt.transactionHash] : [],
     )
+    const countedOutBySender = new Map<string, bigint>()
+    const addCountedOut = (sender: Address, amount: bigint) => {
+      if (amount <= 0n) return
+      const key = sender.toLowerCase()
+      countedOutBySender.set(key, (countedOutBySender.get(key) ?? 0n) + amount)
+    }
+    addCountedOut(from, sig.amount)
     for (const tx of block.transactions) {
       if (!countedDirectTxs.has(tx.hash)) {
         const own = this.#store.operationByHash(tx.hash)
@@ -1652,11 +1715,13 @@ export class SignerEngine {
               if (sameAddress(own.signature.destination, target)) {
                 // F-04：同块内己方签出且成功的发往 target 交易必须无条件计入 expected，绝不依赖其是否发出 Transfer 日志
                 expected += own.signature.amount
+                addCountedOut(ownFrom, own.signature.amount)
                 countedDirectTxs.add(tx.hash)
                 countedOps.add(own.operation.id)
                 if (ownAuth) countedAuths.add(ownAuth)
               } else if (hasTransfer(r.logs, ownFrom, own.signature.destination, own.signature.amount)) {
                 // F-01：仅当精准交付至另一已授权冷地址（如冷轮换前旧地址）且日志吻合时，标记已计避免后续 authLogs fallback 误算 expected
+                addCountedOut(ownFrom, own.signature.amount)
                 countedDirectTxs.add(tx.hash)
                 countedOps.add(own.operation.id)
                 if (ownAuth) countedAuths.add(ownAuth)
@@ -1665,13 +1730,29 @@ export class SignerEngine {
           }
         }
       }
-      if (sameAddress(tx.from, target)) {
-        const r = tx.hash === receipt.transactionHash ? receipt : await this.#receipt(tx.hash)
-        if (r?.status === 'success') {
-          for (const l of parseEventLogs({ abi: erc20Abi, eventName: 'Transfer', logs: r.logs })) {
-            if (sameAddress(l.address, token) && sameAddress(l.args.from, target) && !sameAddress(l.args.to, target)) {
-              outflow += l.args.value
+      // F1：冷地址出账只认直接调用 token.transfer(to, amount) 且 to != target 的 calldata 硬上界 min(logSum, calldataAmount)，
+      // 严禁盲信恶意代币合约在常规归并交易或外部合约调用中伪造 Transfer 日誌抬高 outflow 掩盖盗币。
+      if (sameAddress(tx.from, target) && tx.to && sameAddress(tx.to, token)) {
+        let calldataAmount = 0n
+        try {
+          const decoded = decodeFunctionData({ abi: erc20Abi, data: tx.input })
+          if (decoded.functionName === 'transfer') {
+            const [to, value] = decoded.args as [Address, bigint]
+            if (!sameAddress(to, target) && value > 0n) calldataAmount = value
+          }
+        } catch {
+          calldataAmount = 0n
+        }
+        if (calldataAmount > 0n) {
+          const r = tx.hash === receipt.transactionHash ? receipt : await this.#receipt(tx.hash)
+          if (r?.status === 'success') {
+            let logSum = 0n
+            for (const l of parseEventLogs({ abi: erc20Abi, eventName: 'Transfer', logs: r.logs })) {
+              if (sameAddress(l.address, token) && sameAddress(l.args.from, target) && !sameAddress(l.args.to, target)) {
+                logSum += l.args.value
+              }
             }
+            outflow += minBigInt(logSum, calldataAmount)
           }
         }
       }
@@ -1719,6 +1800,7 @@ export class SignerEngine {
       }
       if (exact) {
         if (exact.toTarget) expected += exact.amount
+        addCountedOut(al.args.authorizer, exact.amount)
         countedAuths.add(key)
         countedOps.add(exact.op.id)
         continue
@@ -1746,36 +1828,55 @@ export class SignerEngine {
       }
       if (fallback) {
         expected += fallback.amount
+        addCountedOut(al.args.authorizer, fallback.amount)
         countedAuths.add(key)
         countedOps.add(fallback.op.id)
       }
     }
-    // R27-BYPASS-1：封死外部 EOA 提交兄弟 EIP-3009 授权却省略 AuthorizationUsed 事件掩盖短缺；
-    // 核查同代币其余未计入的 LIVE EIP-3009 操作在该块内是否发生无日志 authorizationState 跳变（false -> true）或未计入余额扣减。
+    // R27-BYPASS-1 + F2 / R28-01：封死外部 EOA 提交兄弟 EIP-3009 授权却省略 AuthorizationUsed 事件掩盖短缺；
+    // 按完整单块守恒（含同块已计出账 countedOut 与非自转入账 incoming）核查其余未计入的 LIVE EIP-3009 操作，
+    // 既避免重组/并发场景下对诚实代币重复计扣，又阻断借同块充值掩盖静默扣减。
     if (op.method === 'erc3009.transferWithAuthorization') {
       const uncountedLive = this.#store.liveOperations().filter(
         (other) => other.asset === token && other.method === 'erc3009.transferWithAuthorization' && other.authNonce && !countedOps.has(other.id),
       )
+      const incomingBySender = new Map<string, bigint>()
       for (const other of uncountedLive) {
         const otherFrom = this.#keys.depositAddress(other.index)
         const otherKey = authKey(otherFrom, other.authNonce!)
         if (countedAuths.has(otherKey)) continue
-        const [usedBefore, usedAt, balBefore, balAt] = await Promise.all([
+        const senderKey = otherFrom.toLowerCase()
+        const [usedBefore, usedAt, balBefore, balAt, incoming] = await Promise.all([
           this.#authorizationUsed(token, otherFrom, other.authNonce!, before),
           this.#authorizationUsed(token, otherFrom, other.authNonce!, blockNumber),
           this.#client.readContract({ address: token, abi: erc20Abi, functionName: 'balanceOf', args: [otherFrom], blockNumber: before }),
           this.#client.readContract({ address: token, abi: erc20Abi, functionName: 'balanceOf', args: [otherFrom], blockNumber }),
+          incomingBySender.has(senderKey)
+            ? Promise.resolve(incomingBySender.get(senderKey)!)
+            : this.#client.getContractEvents({
+              address: token, abi: erc20Abi, eventName: 'Transfer', args: { to: otherFrom }, blockHash, strict: true,
+            }).then((logs) => {
+              let total = 0n
+              for (const l of logs) {
+                if (!sameAddress(l.args.from, otherFrom)) total += l.args.value
+              }
+              incomingBySender.set(senderKey, total)
+              return total
+            }),
         ])
         if (!usedBefore && usedAt) {
           // 同块内授权状态从未用变为已用却缺少 AuthorizationUsed 事件，属恶意隐藏日志：立即判定未足额到账触发 shortfall 熔断
           return false
         }
-        if (balBefore > balAt) {
-          const debit = balBefore - balAt
+        const countedOut = countedOutBySender.get(senderKey) ?? 0n
+        const expectedMinBal = balBefore + incoming - countedOut
+        const unexplainedDebit = expectedMinBal > balAt ? expectedMinBal - balAt : 0n
+        if (unexplainedDebit > 0n) {
           const maxSignedToTarget = this.#store.signatures(other.id)
             .filter((s) => sameAddress(s.destination, target) && s.amount > 0n)
             .reduce((m, s) => (s.amount > m ? s.amount : m), 0n)
-          expected += maxBigInt(maxSignedToTarget > 0n ? maxSignedToTarget : other.amount, debit)
+          expected += maxBigInt(maxSignedToTarget > 0n ? maxSignedToTarget : other.amount, unexplainedDebit)
+          addCountedOut(otherFrom, unexplainedDebit)
           countedOps.add(other.id)
           countedAuths.add(otherKey)
         }

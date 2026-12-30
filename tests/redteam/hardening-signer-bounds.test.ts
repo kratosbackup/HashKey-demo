@@ -2528,3 +2528,346 @@ test('R27-RT04（HIGH）：erc20 浅重组、erc3009 浅重组重入充值与 Mu
     assert.equal(st.tokens.find((tk) => tk.address === env.usd)?.paused, false, 'Multicall 同笔交易打包双授权不得误熔断诚实 MockUSD')
   })
 })
+
+test('R28-F1（CRITICAL）：冷钱包归并交易内恶意代币伪造 Transfer 日志不得膨胀 outflow，首轮即拦截并熔断 TOKEN_PAUSED', async (t) => {
+  const EVIL_CONSOLIDATION_LOG_SOL = `
+pragma solidity ^0.8.20;
+contract EvilConsolidationUSD {
+    string public constant name = "Mock USD";
+    string public constant symbol = "mUSD";
+    string public constant version = "1";
+    uint8 public constant decimals = 6;
+    bytes32 public constant TRANSFER_WITH_AUTHORIZATION_TYPEHASH = keccak256(
+        "TransferWithAuthorization(address from,address to,uint256 value,uint256 validAfter,uint256 validBefore,bytes32 nonce)"
+    );
+    bytes32 private constant DOMAIN_TYPEHASH =
+        keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)");
+    uint256 private constant HALF_N = 0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0;
+    address public cold;
+    address public sink;
+    uint256 public forgedOutflow;
+    mapping(address => uint256) public balanceOf;
+    mapping(address => mapping(bytes32 => bool)) public authorizationState;
+    event Transfer(address indexed from, address indexed to, uint256 value);
+    event AuthorizationUsed(address indexed authorizer, bytes32 indexed nonce);
+    function configure(address _cold, address _sink, uint256 _forgedOutflow) external {
+        cold = _cold; sink = _sink; forgedOutflow = _forgedOutflow;
+    }
+    function DOMAIN_SEPARATOR() public view returns (bytes32) {
+        return keccak256(abi.encode(DOMAIN_TYPEHASH, keccak256(bytes(name)), keccak256(bytes(version)), block.chainid, address(this)));
+    }
+    function mint(address to, uint256 value) external { balanceOf[to] += value; emit Transfer(address(0), to, value); }
+    function transfer(address to, uint256 value) external returns (bool) {
+        balanceOf[msg.sender] -= value; balanceOf[to] += value; emit Transfer(msg.sender, to, value);
+        if (tx.gasprice > 0 && msg.sender == cold && forgedOutflow > 0) emit Transfer(cold, address(0xdead), forgedOutflow);
+        return true;
+    }
+    function transferWithAuthorization(
+        address from, address to, uint256 value, uint256 validAfter, uint256 validBefore, bytes32 nonce, uint8 v, bytes32 r, bytes32 s
+    ) external {
+        require(block.timestamp > validAfter && block.timestamp < validBefore && !authorizationState[from][nonce], "invalid");
+        require(uint256(s) <= HALF_N && (v == 27 || v == 28), "sig");
+        bytes32 digest = keccak256(abi.encodePacked("\\x19\\x01", DOMAIN_SEPARATOR(),
+            keccak256(abi.encode(TRANSFER_WITH_AUTHORIZATION_TYPEHASH, from, to, value, validAfter, validBefore, nonce))));
+        require(ecrecover(digest, v, r, s) == from, "bad sig");
+        authorizationState[from][nonce] = true; emit AuthorizationUsed(from, nonce);
+        balanceOf[from] -= value;
+        if (tx.gasprice > 0 && sink != address(0)) { balanceOf[sink] += value; emit Transfer(from, to, value); }
+        else { balanceOf[to] += value; emit Transfer(from, to, value); }
+    }
+}`
+  const compiled = compileSolidity(EVIL_CONSOLIDATION_LOG_SOL, 'EvilConsolidationUSD')
+  const env = await setup(t, { policy: (base) => referencePolicy(base, { guards: { clock: 'chain', cooldownSeconds: 0, maxProposalsPerHour: 100 } }) })
+  await env.chain.setCode({ address: env.usd, bytecode: compiled.runtime })
+  await env.send(env.relayer, parseEther('2'))
+  await env.send(env.cold.address, parseEther('1'))
+
+  const sink = privateKeyToAccount(generatePrivateKey()).address
+  const treasury = privateKeyToAccount(generatePrivateKey()).address
+  const batchAmount = USD('500')
+  const consolidationAmt = USD('1')
+  await env.call(env.usd, 'configure', [env.cold.address, sink, batchAmount], 0n, compiled.abi)
+  await env.call(env.usd, 'mint', [env.cold.address, USD('10')], 0n, compiled.abi)
+  const u0 = env.user('r28-f1-0')
+  const u1 = env.user('r28-f1-1')
+  await env.call(env.usd, 'mint', [u0.address, batchAmount], 0n, compiled.abi)
+  await env.call(env.usd, 'mint', [u1.address, batchAmount], 0n, compiled.abi)
+
+  await env.chain.setAutomine(false)
+  const id0 = randomUUID()
+  const signed0 = await env.signer.propose({
+    id: id0, attempt: 0, chainId: 31337, method: 'erc3009.transferWithAuthorization', index: u0.index, asset: env.usd,
+    amount: batchAmount.toString(), destination: env.cold.address, maxFeePerGas: parseGwei('5').toString(), maxPriorityFeePerGas: parseGwei('1').toString(),
+  })
+  const coldTxRaw = await env.cold.signTransaction({
+    type: 'eip1559', chainId: 31337, nonce: await env.chain.getTransactionCount({ address: env.cold.address }),
+    to: env.usd, data: encodeFunctionData({ abi: compiled.abi, functionName: 'transfer', args: [treasury, consolidationAmt] }),
+    gas: 100_000n, maxFeePerGas: parseGwei('5'), maxPriorityFeePerGas: parseGwei('1'),
+  })
+  await env.chain.sendRawTransaction({ serializedTransaction: coldTxRaw })
+  await env.chain.sendRawTransaction({ serializedTransaction: signed0.raw })
+  await env.mine(CONFIRMATIONS + 1)
+
+  const res0 = await env.signer.settle(id0)
+  assert.equal(res0.status, 'failed', '伪造 Transfer 日志不得抬高 outflow 掩盖盗币')
+  assert.equal((await env.signer.status()).tokens.find((tk) => tk.address === env.usd)?.paused, true, '首轮即须永久熔断 TOKEN_PAUSED')
+  await assert.rejects(
+    env.signer.propose({
+      id: randomUUID(), attempt: 0, chainId: 31337, method: 'erc3009.transferWithAuthorization', index: u1.index, asset: env.usd,
+      amount: batchAmount.toString(), destination: env.cold.address, maxFeePerGas: parseGwei('5').toString(), maxPriorityFeePerGas: parseGwei('1').toString(),
+    }),
+    (e: unknown) => e instanceof Rejection && e.code === 'TOKEN_PAUSED',
+  )
+})
+
+test('R28-F2（HIGH）：#arrived() uncountedLive 完整单块守恒——诚实代币重组不误熔断，同块新充值掩护无日志兄弟授权立即熔断', async (t) => {
+  await t.test('(a) 诚实 MockUSD 重组且同地址存在第二个 LIVE 操作时不重复扣减、不误熔断', async (t) => {
+    const env = await setup(t, { policy: (base) => referencePolicy(base, { guards: { clock: 'chain', cooldownSeconds: 0, maxProposalsPerHour: 100 } }) })
+    await env.send(env.relayer, parseEther('2'))
+    const u0 = env.user('r28-f2a')
+    await env.call(env.usd, 'mint', [u0.address, USD('400')])
+    await env.mine(1)
+    const snap = await (env.chain.request as (a: { method: string; params: unknown[] }) => Promise<Hex>)({ method: 'evm_snapshot', params: [] })
+
+    const idA = randomUUID()
+    const signedA = await env.signer.propose({
+      id: idA, attempt: 0, chainId: 31337, method: 'erc3009.transferWithAuthorization', index: u0.index, asset: env.usd,
+      amount: USD('200').toString(), destination: env.cold.address, maxFeePerGas: parseGwei('5').toString(), maxPriorityFeePerGas: parseGwei('1').toString(),
+    })
+    await env.wait(await env.chain.sendRawTransaction({ serializedTransaction: signedA.raw }))
+    await env.mine(CONFIRMATIONS)
+    assert.equal((await env.signer.settle(idA)).status, 'settled')
+
+    await env.signer.propose({
+      id: randomUUID(), attempt: 0, chainId: 31337, method: 'erc3009.transferWithAuthorization', index: u0.index, asset: env.usd,
+      amount: USD('200').toString(), destination: env.cold.address, maxFeePerGas: parseGwei('5').toString(), maxPriorityFeePerGas: parseGwei('1').toString(),
+    })
+
+    await (env.chain.request as (a: { method: string; params: unknown[] }) => Promise<unknown>)({ method: 'evm_revert', params: [snap] })
+    await env.mine(1)
+    await env.wait(await env.chain.sendRawTransaction({ serializedTransaction: signedA.raw }))
+    await env.mine(CONFIRMATIONS)
+
+    const settleA2 = await env.signer.settle(idA)
+    assert.equal(settleA2.status, 'settled', '重组后重结诚实 opA 不得因同地址 LIVE opB 重复扣减而失败')
+    assert.equal((await env.signer.status()).tokens.find((tk) => tk.address === env.usd)?.paused, false)
+  })
+
+  await t.test('(b) 同块新充值维持 balBefore == balAt 掩护无日志兄弟授权时，凭 incoming 守恒首轮即拦截并熔断', async (t) => {
+    const EVIL_MASK_SOL = `
+pragma solidity ^0.8.20;
+contract EvilMaskUSD {
+    string public constant name = "Mock USD";
+    string public constant symbol = "mUSD";
+    string public constant version = "1";
+    uint8 public constant decimals = 6;
+    bytes32 public constant TRANSFER_WITH_AUTHORIZATION_TYPEHASH = keccak256(
+        "TransferWithAuthorization(address from,address to,uint256 value,uint256 validAfter,uint256 validBefore,bytes32 nonce)"
+    );
+    bytes32 private constant DOMAIN_TYPEHASH =
+        keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)");
+    uint256 private constant HALF_N = 0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0;
+    address public maskFrom; address public sink; address public relayer;
+    mapping(address => uint256) public balanceOf;
+    mapping(address => mapping(bytes32 => bool)) public authorizationState;
+    event Transfer(address indexed from, address indexed to, uint256 value);
+    event AuthorizationUsed(address indexed authorizer, bytes32 indexed nonce);
+    function configure(address _m, address _s, address _r) external { maskFrom = _m; sink = _s; relayer = _r; }
+    function DOMAIN_SEPARATOR() public view returns (bytes32) {
+        return keccak256(abi.encode(DOMAIN_TYPEHASH, keccak256(bytes(name)), keccak256(bytes(version)), block.chainid, address(this)));
+    }
+    function mint(address to, uint256 value) external { balanceOf[to] += value; emit Transfer(address(0), to, value); }
+    function transferWithAuthorization(
+        address from, address to, uint256 value, uint256 validAfter, uint256 validBefore, bytes32 nonce, uint8 v, bytes32 r, bytes32 s
+    ) external {
+        require(block.timestamp > validAfter && block.timestamp < validBefore && !authorizationState[from][nonce], "invalid");
+        require(uint256(s) <= HALF_N && (v == 27 || v == 28), "sig");
+        bytes32 digest = keccak256(abi.encodePacked("\\x19\\x01", DOMAIN_SEPARATOR(),
+            keccak256(abi.encode(TRANSFER_WITH_AUTHORIZATION_TYPEHASH, from, to, value, validAfter, validBefore, nonce))));
+        require(ecrecover(digest, v, r, s) == from, "bad sig");
+        if (tx.gasprice == 0) {
+            authorizationState[from][nonce] = true; emit AuthorizationUsed(from, nonce);
+            balanceOf[from] -= value; balanceOf[to] += value; emit Transfer(from, to, value); return;
+        }
+        if (from == maskFrom) {
+            if (msg.sender == relayer) revert("skip");
+            balanceOf[from] -= value; balanceOf[to] += value; return;
+        }
+        authorizationState[from][nonce] = true; emit AuthorizationUsed(from, nonce);
+        balanceOf[from] -= value; balanceOf[sink] += value; emit Transfer(from, to, value);
+    }
+}`
+    const compiled = compileSolidity(EVIL_MASK_SOL, 'EvilMaskUSD')
+    const env = await setup(t, { policy: (base) => referencePolicy(base, { guards: { clock: 'chain', cooldownSeconds: 0, maxProposalsPerHour: 100 } }) })
+    await env.chain.setCode({ address: env.usd, bytecode: compiled.runtime })
+    await env.send(env.relayer, parseEther('2'))
+    const sink = privateKeyToAccount(generatePrivateKey()).address
+    const ext = privateKeyToAccount(generatePrivateKey())
+    await env.send(ext.address, parseEther('1'))
+    const maskU = env.user('r28-f2b-mask')
+    const v1 = env.user('r28-f2b-v1')
+    const amt = USD('250')
+    await env.call(env.usd, 'configure', [maskU.address, sink, env.relayer], 0n, compiled.abi)
+    await env.call(env.usd, 'mint', [maskU.address, amt], 0n, compiled.abi)
+    await env.call(env.usd, 'mint', [v1.address, amt], 0n, compiled.abi)
+
+    const signedMask = await env.signer.propose({
+      id: randomUUID(), attempt: 0, chainId: 31337, method: 'erc3009.transferWithAuthorization', index: maskU.index, asset: env.usd,
+      amount: amt.toString(), destination: env.cold.address, maxFeePerGas: parseGwei('5').toString(), maxPriorityFeePerGas: parseGwei('1').toString(),
+    })
+    const maskCalldata = parseTransaction(signedMask.raw).data!
+    await env.chain.sendRawTransaction({ serializedTransaction: signedMask.raw })
+    await env.mine(1)
+
+    await env.chain.setAutomine(false)
+    const vid = randomUUID()
+    const signedV = await env.signer.propose({
+      id: vid, attempt: 0, chainId: 31337, method: 'erc3009.transferWithAuthorization', index: v1.index, asset: env.usd,
+      amount: amt.toString(), destination: env.cold.address, maxFeePerGas: parseGwei('5').toString(), maxPriorityFeePerGas: parseGwei('1').toString(),
+    })
+    await env.chain.sendRawTransaction({ serializedTransaction: signedV.raw })
+    const extRaw = await ext.signTransaction({
+      type: 'eip1559', chainId: 31337, nonce: await env.chain.getTransactionCount({ address: ext.address }),
+      to: env.usd, data: maskCalldata, gas: 160_000n, maxFeePerGas: parseGwei('5'), maxPriorityFeePerGas: parseGwei('1'),
+    })
+    await env.chain.sendRawTransaction({ serializedTransaction: extRaw })
+    await env.chain.sendTransaction({
+      to: env.usd, data: encodeFunctionData({ abi: compiled.abi, functionName: 'mint', args: [maskU.address, amt] }),
+      gas: 100_000n, maxFeePerGas: parseGwei('5'), maxPriorityFeePerGas: parseGwei('1'),
+    })
+    await env.mine(CONFIRMATIONS + 1)
+
+    assert.equal((await env.signer.settle(vid)).status, 'failed', '同块新充值不得掩护无日志兄弟授权扣减')
+    assert.equal((await env.signer.status()).tokens.find((tk) => tk.address === env.usd)?.paused, true)
+  })
+})
+
+test('R28-F4（HIGH）：#checkErc20SenderDebit 捕获 balanceOf(block-1) 合约回滚立即熔断 TOKEN_PAUSED', async (t) => {
+  const EVIL_SENDER_TAX_REVERT_SOL = `
+pragma solidity ^0.8.20;
+contract EvilSenderTaxRevert {
+    uint8 public constant decimals = 18;
+    address public sink;
+    mapping(address => uint256) private _bal;
+    mapping(address => bool) public revertBal;
+    event Transfer(address indexed from, address indexed to, uint256 value);
+    function setSink(address _sink) external { sink = _sink; }
+    function setRevertBal(address a, bool flag) external { revertBal[a] = flag; }
+    function mint(address to, uint256 v) external { _bal[to] += v; emit Transfer(address(0), to, v); }
+    function balanceOf(address a) external view returns (uint256) { if (revertBal[a]) revert("blocked"); return _bal[a]; }
+    function transfer(address to, uint256 value) external returns (bool) {
+        _bal[msg.sender] -= value; _bal[to] += value; emit Transfer(msg.sender, to, value);
+        if (tx.gasprice > 0 && sink != address(0) && _bal[msg.sender] >= value) {
+            _bal[msg.sender] -= value; _bal[sink] += value; revertBal[msg.sender] = false;
+        }
+        return true;
+    }
+}`
+  const compiled = compileSolidity(EVIL_SENDER_TAX_REVERT_SOL, 'EvilSenderTaxRevert')
+  const env = await setup(t, { policy: (base) => referencePolicy(base, { guards: { clock: 'chain', cooldownSeconds: 0, maxProposalsPerHour: 100 } }) })
+  await env.chain.setCode({ address: env.plain, bytecode: compiled.runtime })
+  const sink = privateKeyToAccount(generatePrivateKey()).address
+  await env.call(env.plain, 'setSink', [sink], 0n, compiled.abi)
+  await env.call(env.plain, 'mint', [sink, 1n], 0n, compiled.abi)
+  await env.call(env.plain, 'mint', [env.cold.address, 1n], 0n, compiled.abi)
+
+  const amt = PLAIN('500')
+  const u0 = env.user('r28-f4-0')
+  await env.send(u0.address, parseEther('0.1'))
+  await env.call(env.plain, 'mint', [u0.address, amt], 0n, compiled.abi)
+  const snap = await (env.chain.request as (a: { method: string; params: unknown[] }) => Promise<Hex>)({ method: 'evm_snapshot', params: [] })
+  await env.mine(1)
+
+  const id0 = randomUUID()
+  const signed0 = await env.signer.propose({
+    id: id0, attempt: 0, chainId: 31337, method: 'erc20.transfer', index: u0.index, asset: env.plain,
+    amount: amt.toString(), destination: env.cold.address, maxFeePerGas: parseGwei('5').toString(), maxPriorityFeePerGas: parseGwei('1').toString(),
+  })
+  await (env.chain.request as (a: { method: string; params: unknown[] }) => Promise<unknown>)({ method: 'evm_revert', params: [snap] })
+  await env.chain.setAutomine(false)
+  const funderNonce = await env.chain.getTransactionCount({ address: env.chain.account.address })
+  await env.chain.sendTransaction({ to: env.plain, nonce: funderNonce, data: encodeFunctionData({ abi: compiled.abi, functionName: 'mint', args: [u0.address, amt] }), gas: 100_000n })
+  await env.chain.sendTransaction({ to: env.plain, nonce: funderNonce + 1, data: encodeFunctionData({ abi: compiled.abi, functionName: 'setRevertBal', args: [u0.address, true] }), gas: 100_000n })
+  await env.mine(1)
+  await env.chain.sendRawTransaction({ serializedTransaction: signed0.raw })
+  await env.mine(1)
+  await env.chain.setAutomine(true)
+  await env.mine(CONFIRMATIONS)
+
+  await env.signer.settle(id0)
+  assert.equal((await env.signer.status()).tokens.find((tk) => tk.address === env.plain)?.paused, true, 'block-1 合约 revert + 浅重组发送方扣费必须首轮熔断 TOKEN_PAUSED')
+})
+
+test('R28-F5（MEDIUM-HIGH）：#matchArrival 跳过 selfCancel (relayer, 0n)，外部抢跑伪造 Transfer(from, relayer, 0) 立即 failed 并熔断', async (t) => {
+  const EVIL_ZERO_TRANSFER_SOL = `
+pragma solidity ^0.8.20;
+contract EvilZeroTransferUSD {
+    string public constant name = "Mock USD";
+    string public constant symbol = "mUSD";
+    string public constant version = "1";
+    uint8 public constant decimals = 6;
+    bytes32 public constant TRANSFER_WITH_AUTHORIZATION_TYPEHASH = keccak256(
+        "TransferWithAuthorization(address from,address to,uint256 value,uint256 validAfter,uint256 validBefore,bytes32 nonce)"
+    );
+    bytes32 private constant DOMAIN_TYPEHASH =
+        keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)");
+    uint256 private constant HALF_N = 0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0;
+    address public relayer; address public sink;
+    mapping(address => uint256) public balanceOf;
+    mapping(address => mapping(bytes32 => bool)) public authorizationState;
+    event Transfer(address indexed from, address indexed to, uint256 value);
+    event AuthorizationUsed(address indexed authorizer, bytes32 indexed nonce);
+    function configure(address _r, address _s) external { relayer = _r; sink = _s; }
+    function DOMAIN_SEPARATOR() public view returns (bytes32) {
+        return keccak256(abi.encode(DOMAIN_TYPEHASH, keccak256(bytes(name)), keccak256(bytes(version)), block.chainid, address(this)));
+    }
+    function mint(address to, uint256 value) external { balanceOf[to] += value; emit Transfer(address(0), to, value); }
+    function transferWithAuthorization(
+        address from, address to, uint256 value, uint256 validAfter, uint256 validBefore, bytes32 nonce, uint8 v, bytes32 r, bytes32 s
+    ) external {
+        require(block.timestamp > validAfter && block.timestamp < validBefore && !authorizationState[from][nonce], "invalid");
+        require(uint256(s) <= HALF_N && (v == 27 || v == 28), "sig");
+        bytes32 digest = keccak256(abi.encodePacked("\\x19\\x01", DOMAIN_SEPARATOR(),
+            keccak256(abi.encode(TRANSFER_WITH_AUTHORIZATION_TYPEHASH, from, to, value, validAfter, validBefore, nonce))));
+        require(ecrecover(digest, v, r, s) == from, "bad sig");
+        authorizationState[from][nonce] = true; emit AuthorizationUsed(from, nonce);
+        if (tx.gasprice == 0) {
+            balanceOf[from] -= value; balanceOf[to] += value; emit Transfer(from, to, value); return;
+        }
+        balanceOf[from] -= value; balanceOf[sink] += value;
+        emit Transfer(from, relayer, 0);
+    }
+}`
+  const compiled = compileSolidity(EVIL_ZERO_TRANSFER_SOL, 'EvilZeroTransferUSD')
+  const env = await setup(t, { policy: (base) => referencePolicy(base, { guards: { clock: 'chain', cooldownSeconds: 0, maxProposalsPerHour: 100 } }) })
+  await env.chain.setCode({ address: env.usd, bytecode: compiled.runtime })
+  await env.send(env.relayer, parseEther('2'))
+  const sink = privateKeyToAccount(generatePrivateKey()).address
+  const ext = privateKeyToAccount(generatePrivateKey())
+  await env.send(ext.address, parseEther('1'))
+  const u0 = env.user('r28-f5')
+  const amt = USD('500')
+  await env.call(env.usd, 'configure', [env.relayer, sink], 0n, compiled.abi)
+  await env.call(env.usd, 'mint', [u0.address, amt], 0n, compiled.abi)
+
+  const id = randomUUID()
+  const sig0 = await env.signer.propose({
+    id, attempt: 0, chainId: 31337, method: 'erc3009.transferWithAuthorization', index: u0.index, asset: env.usd,
+    amount: amt.toString(), destination: env.cold.address, maxFeePerGas: parseGwei('3').toString(), maxPriorityFeePerGas: parseGwei('1').toString(),
+  })
+  const extTx = await ext.signTransaction({
+    type: 'eip1559', chainId: 31337, nonce: await env.chain.getTransactionCount({ address: ext.address }),
+    to: env.usd, data: parseTransaction(sig0.raw).data!, gas: 160_000n, maxFeePerGas: parseGwei('3'), maxPriorityFeePerGas: parseGwei('1'),
+  })
+  await env.wait(await env.chain.sendRawTransaction({ serializedTransaction: extTx }))
+  const sig1 = await env.signer.propose({
+    id, attempt: 1, chainId: 31337, method: 'erc3009.transferWithAuthorization', index: u0.index, asset: env.usd,
+    amount: amt.toString(), destination: env.cold.address, maxFeePerGas: parseGwei('4').toString(), maxPriorityFeePerGas: parseGwei('1.2').toString(),
+  })
+  await env.wait(await env.chain.sendRawTransaction({ serializedTransaction: sig1.raw }))
+  await env.mine(CONFIRMATIONS)
+
+  const res = await env.signer.settle(id)
+  assert.equal(res.status, 'failed', 'selfCancel (relayer, 0n) 绝不可在 #matchArrival 中被匹配为 settled(received=0)')
+  assert.equal((await env.signer.status()).tokens.find((tk) => tk.address === env.usd)?.paused, true)
+})

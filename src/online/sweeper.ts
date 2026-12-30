@@ -168,7 +168,7 @@ export class Sweeper {
       this.#store.saveSignature(op.id, attempt.attempt, signed.hash, signed.raw)
       crashpoint('online:after-store-signature')
       log.info('已取得签名', { id: op.id, attempt: attempt.attempt, method: op.method, index: op.index, asset: op.asset, amount: signed.amount, tx: signed.hash })
-      await this.#broadcast(op, status.destination!.address)
+      await this.#broadcast(op, status.destination!.address, status.relayer)
       crashpoint('online:after-broadcast')
     } catch (err) {
       if (!(err instanceof Rejection) || err.code === 'INTERNAL') throw err
@@ -291,14 +291,15 @@ export class Sweeper {
     }
 
     const currentDestination = status.destination!.address
-    const moved = op.method !== 'gas.topUp' && last.proposal.destination.toLowerCase() !== currentDestination.toLowerCase()
+    const selfCancel = isSelfCancelRaw(last.raw, status.relayer)
+    const moved = !selfCancel && op.method !== 'gas.topUp' && last.proposal.destination.toLowerCase() !== currentDestination.toLowerCase()
     // 同地址已有补救性 gas.topUp 在途时先等待其确认，避免重复撞 NEEDS_GAS 浪费提案配额
     if (op.method === 'erc20.transfer' && this.#store.operations('open').some((o) => o.index === op.index && o.method === 'gas.topUp')) {
-      if (!moved) await this.#broadcast(op, currentDestination)
+      if (!moved) await this.#broadcast(op, currentDestination, status.relayer)
       return
     }
     if (this.#isBackedOff(op.id)) {
-      if (!moved) await this.#broadcast(op, currentDestination)
+      if (!moved) await this.#broadcast(op, currentDestination, status.relayer)
       return
     }
     if (moved || Date.now() - last.createdAt >= this.#config.stuckAfterMs) {
@@ -318,7 +319,7 @@ export class Sweeper {
           return
         }
         if (op.method === 'erc20.transfer' && this.#store.operations('open').some((o) => o.index === op.index && o.method === 'gas.topUp')) {
-          if (!moved) await this.#broadcast(op, currentDestination)
+          if (!moved) await this.#broadcast(op, currentDestination, status.relayer)
           return
         }
         if (moved) {
@@ -330,7 +331,7 @@ export class Sweeper {
         if (moved) return
       }
     }
-    await this.#broadcast(op, currentDestination)
+    await this.#broadcast(op, currentDestination, status.relayer)
   }
 
   /** 结论被重组推翻的操作：按新主链重新核实；又变回未决时重新打开，走正常的重播与加价流程。 */
@@ -356,7 +357,8 @@ export class Sweeper {
         (active.method === 'native.transfer' || active.method === 'erc20.transfer') &&
         parseTransaction(last.raw).nonce! < parseTransaction(activeSigned.raw).nonce!,
       )
-      const moved = Boolean(op.method !== 'gas.topUp' && last && last.proposal.destination.toLowerCase() !== currentDestination.toLowerCase())
+      const selfCancel = isSelfCancelRaw(last?.raw, status.relayer)
+      const moved = Boolean(!selfCancel && op.method !== 'gas.topUp' && last && last.proposal.destination.toLowerCase() !== currentDestination.toLowerCase())
       if (moved && reopened) {
         // 目标冷地址已变更且已 reopen：交给下一轮 #track 改签新冷地址，绝不重播旧签名
         return
@@ -406,7 +408,7 @@ export class Sweeper {
         }
       }
       // relayer 发出的操作，或深重组回滚后 nonce 严格早于同地址活跃操作的旧自付交易，仍要重播以避免 nonce 空洞卡死后续操作
-      await this.#broadcast(op, currentDestination)
+      await this.#broadcast(op, currentDestination, status.relayer)
     } else if (result.status === 'settled' && result.blockNumber <= (this.#store.cursor()?.number ?? -1)) {
       this.#store.settle(op, result.hash, result.blockNumber, BigInt(result.received))
     } else if (result.status === 'failed') {
@@ -464,11 +466,12 @@ export class Sweeper {
     }
   }
 
-  /** 广播最新一份签名。禁止广播指向已过期冷地址的非补 gas 签名；失败不影响状态，下一轮会重播。 */
-  async #broadcast(op: Operation, currentDestination: Address): Promise<void> {
+  /** 广播最新一份签名。禁止广播指向已过期冷地址的非补 gas 签名（21k relayer 自取消交易除外）；失败不影响状态，下一轮会重播。 */
+  async #broadcast(op: Operation, currentDestination: Address, relayer?: Address): Promise<void> {
     const signed = this.#store.attempts(op.id).findLast((a) => a.raw !== null)
     if (!signed) return
-    if (op.method !== 'gas.topUp' && signed.proposal.destination.toLowerCase() !== currentDestination.toLowerCase()) {
+    const selfCancel = relayer !== undefined && isSelfCancelRaw(signed.raw, relayer)
+    if (!selfCancel && op.method !== 'gas.topUp' && signed.proposal.destination.toLowerCase() !== currentDestination.toLowerCase()) {
       alert(`stale-destination:${op.id}`, '签名目标为已过期冷地址，禁止广播', {
         id: op.id, destination: signed.proposal.destination, currentDestination,
       })
@@ -521,20 +524,32 @@ function nextFees(last: Proposal, status: SignerStatus, now?: Fees, baseFee?: bi
   }
   const minFee = minBump(last.maxFeePerGas)
   const minTip = minBump(last.maxPriorityFeePerGas)
-  // R24-01 / F-03 紧急替换安全梯：当旧签已贴顶导致 +10% 超出常规 feeCap/tipCap 时，按最小合规步进上浮并交由签名机 R11/R14/R15 最终封顶
-  const effectiveFeeCap = max(maxFeeCap, minFee)
   const effectiveTipCap = max(maxTipCap, minTip)
-  if (minTip > effectiveFeeCap) return null
   const bumped = raise(last)
-  const clampedNowFee = now ? min(now.maxFeePerGas, effectiveFeeCap) : 0n
   const clampedNowTip = now ? min(now.maxPriorityFeePerGas, effectiveTipCap) : 0n
-  const maxFeePerGas = min(max(max(clampedNowFee, baseFee ?? 0n), BigInt(bumped.maxFeePerGas)), effectiveFeeCap)
-  const maxPriorityFeePerGas = min(
-    max(clampedNowTip, BigInt(bumped.maxPriorityFeePerGas)),
-    min(effectiveTipCap, maxFeePerGas),
-  )
+  const targetTip = min(max(clampedNowTip, BigInt(bumped.maxPriorityFeePerGas)), effectiveTipCap)
+  const atOrAboveFeeCap = baseFee !== undefined && baseFee >= maxFeeCap
+  // R24-01 / F-03 / RT27-06B / F7 紧急替换安全梯：旧签贴顶或 baseFee 抵近/触及 feeCap 时，按最小合规步进上浮并留足有效小费
+  const effectiveFeeCap = atOrAboveFeeCap
+    ? max(max(maxFeeCap, minFee), baseFee + targetTip)
+    : max(maxFeeCap, minFee)
+  if (minTip > effectiveFeeCap) return null
+  const clampedNowFee = now ? min(now.maxFeePerGas, effectiveFeeCap) : 0n
+  const minBaseWithTip = atOrAboveFeeCap ? baseFee + targetTip : (baseFee ?? 0n)
+  const maxFeePerGas = min(max(max(clampedNowFee, minBaseWithTip), BigInt(bumped.maxFeePerGas)), effectiveFeeCap)
+  const maxPriorityFeePerGas = min(targetTip, maxFeePerGas)
   if (maxFeePerGas < minFee || maxPriorityFeePerGas < minTip) return null
   return { maxFeePerGas, maxPriorityFeePerGas }
+}
+
+function isSelfCancelRaw(raw: `0x${string}` | null | undefined, relayer: Address): boolean {
+  if (!raw) return false
+  try {
+    const tx = parseTransaction(raw)
+    return Boolean(tx.to && tx.to.toLowerCase() === relayer.toLowerCase() && (tx.value ?? 0n) === 0n && (!tx.data || tx.data === '0x'))
+  } catch {
+    return false
+  }
 }
 
 function max(a: bigint, b: bigint): bigint {

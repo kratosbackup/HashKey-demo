@@ -285,11 +285,11 @@ export class SignerStore extends Database {
     return this.all(`SELECT * FROM x402_payments WHERE status = 'open' OR signed_at >= ? OR concluded_at >= ?`, since, since).map(toX402)
   }
 
-  /** 最近一次交付之后，已收款却没有交付的次数。 */
+  /** 最近一次已结算交付之后，已收款却没有交付的次数（未付款的 expired 记录不得重置计数）。 */
   x402Undelivered(resource: string): number {
     return Number(this.get(
       `SELECT COUNT(*) AS n FROM x402_payments WHERE resource = ? AND status = 'settled' AND delivered = 0
-       AND seq > COALESCE((SELECT MAX(seq) FROM x402_payments WHERE resource = ? AND delivered = 1), 0)`, resource, resource,
+       AND seq > COALESCE((SELECT MAX(seq) FROM x402_payments WHERE resource = ? AND status = 'settled' AND delivered = 1), 0)`, resource, resource,
     )!.n)
   }
 
