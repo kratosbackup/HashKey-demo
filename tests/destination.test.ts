@@ -228,7 +228,7 @@ test('充值→签出→重组挂起→冷地址轮换→新充值：不重播�
   await env.mine(2)
   await service.tick()
   await service.tick()
-  assert.equal(env.store.operations('reorged').length, 1, '前提：旧归集因充值消失而挂起')
+  assert.equal(env.store.operations('suspended').length, 1, '前提：旧归集因充值消失而挂起')
 
   const next = account()
   await env.signer.authorizeDestination(await env.authorization(next))

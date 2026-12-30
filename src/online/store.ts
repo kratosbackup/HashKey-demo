@@ -43,8 +43,8 @@ CREATE TABLE IF NOT EXISTS operations (
   method TEXT NOT NULL,
   idx INTEGER NOT NULL REFERENCES addresses(idx),
   asset TEXT NOT NULL,
-  -- reorged：结论所依据的区块或资金被重组带走，等待按新主链重新核实
-  status TEXT NOT NULL CHECK (status IN ('open', 'settled', 'failed', 'reorged')),
+  -- reorged：结论所依据的区块被重组带走，等待按新主链重新核实；suspended：充值消失或授权暂不可上链，已挂起等待恢复或过期
+  status TEXT NOT NULL CHECK (status IN ('open', 'settled', 'failed', 'suspended', 'reorged')),
   tx_hash TEXT,
   block_number INTEGER,
   received TEXT,
@@ -115,7 +115,7 @@ export interface Operation {
   method: Method
   index: number
   asset: Asset
-  status: 'open' | 'settled' | 'failed' | 'reorged'
+  status: 'open' | 'settled' | 'failed' | 'suspended' | 'reorged'
   hash: Hash | null
   blockNumber: number | null
   received: bigint | null
@@ -467,7 +467,7 @@ export class LedgerStore extends Database {
   }
 
   suspend(id: string): void {
-    this.run(`UPDATE operations SET status = 'reorged' WHERE id = ?`, id)
+    this.run(`UPDATE operations SET status = 'suspended' WHERE id = ?`, id)
   }
 
   /** 该地址没有冲突的未结束操作时重新打开（允许同资产 erc20.transfer 与补救性 gas.topUp 并存）；返回是否成功重新打开。 */

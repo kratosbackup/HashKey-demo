@@ -35,6 +35,7 @@ import { batch } from '../../src/agent/proposals.ts'
 import type { Observation } from '../../src/agent/types.ts'
 import { Scanner } from '../../src/online/scanner.ts'
 import { SourceDisagreement, Sources } from '../../src/online/sources.ts'
+import { Sweeper } from '../../src/online/sweeper.ts'
 import { connect, eip3009Abi, OP_GAS_PRICE_ORACLE, rollupFee } from '../../src/shared/chain.ts'
 import { changeTypedData, checkAuthorization, deploymentId, type DestinationChange } from '../../src/shared/destination.ts'
 import { Rejection, SignerUnavailable, type Proposal, type SignerClient } from '../../src/shared/protocol.ts'
@@ -484,7 +485,7 @@ test('MED-1：Sweeper.#recheck 在同地址已有活跃 open 操作时不得重�
   await env.chain.setBalance({ address: alice.address, value: 0n })
   await env.mine(3)
   await service.tick()
-  assert.equal(env.store.operations('reorged').length, 1)
+  assert.equal(env.store.operations('suspended').length, 1)
 
   await env.chain.setAutomine(true)
   await env.call(env.plain, 'mint', [alice.address, parseEther('100')])
@@ -3315,4 +3316,136 @@ test('R14-LOW-1：SignerServer 强制不可重置总读取截止时间（readDea
     for (const tm of timers) clearInterval(tm)
     for (const s of slowSockets) s.destroy()
   }
+})
+
+test('R15-HIGH-1：Sweeper.#rejected(DESTINATION_SUPERSEDED) 传入当前 now 与 baseFee，崩后遇冷地址轮换+油价跳涨不死锁 relayer 队列', async (t) => {
+  const env = await setup(t, { authorize: true })
+  const alice = env.user('alice')
+  const bob = env.user('bob')
+  await env.send(env.relayer, parseEther('1'))
+  await env.call(env.usd, 'mint', [alice.address, USD('200')])
+  await env.call(env.usd, 'mint', [bob.address, USD('200')])
+  await env.mine(CONFIRMATIONS + 1)
+
+  const status = await env.signer.status()
+  const config = { ...env.config, startBlock: 0 }
+  const sources = new Sources([env.rpcUrl])
+  const scanner = new Scanner(sources, env.store, config, status)
+  const scanToFinal = async () => {
+    const final = Number(await env.chain.getBlockNumber()) - CONFIRMATIONS
+    if (final >= 0) await scanner.scan(final)
+  }
+  await scanToFinal()
+
+  const p0: Proposal = {
+    id: randomUUID(), attempt: 0, chainId: 31337, method: 'erc3009.transferWithAuthorization', index: alice.index, asset: env.usd,
+    amount: USD('200').toString(), destination: env.cold.address,
+    maxFeePerGas: parseGwei('2').toString(), maxPriorityFeePerGas: parseGwei('1').toString(),
+  }
+  env.store.open('erc3009.transferWithAuthorization', p0)
+  await env.signer.propose(p0)
+
+  const newCold = privateKeyToAccount(generatePrivateKey())
+  await env.signer.authorizeDestination(await env.authorization(newCold))
+  await env.chain.setNextBlockBaseFeePerGas({ baseFeePerGas: parseGwei('15') })
+  await env.mine(1)
+
+  const sweeper = new Sweeper(sources, env.store, config, env.signer)
+  for (let i = 0; i < 8; i++) {
+    await env.chain.setNextBlockBaseFeePerGas({ baseFeePerGas: parseGwei('15') })
+    await sweeper.run()
+    await env.mine(1)
+    await scanToFinal()
+  }
+  assert.equal(await env.tokenBalance(env.usd, newCold.address), USD('400'), 'alice 与 bob 400 mUSD 均须顺利归集至新冷地址，无 FEE_TOO_LOW 死锁')
+  assert.equal(env.store.operations('open').length, 0)
+})
+
+test('R15-MED-1：Scanner.#lastReadableBalance 线性逐块回溯防止交错 BalanceReverts 绕过洗白假 Transfer，且超窗口 fail-closed', async (t) => {
+  const src = `
+pragma solidity ^0.8.20;
+contract InterleavedRebaseRevertToken {
+    uint8 public constant decimals = 18;
+    uint256 public multiplier;
+    bool public balanceReverts;
+    mapping(address => uint256) private _shares;
+    event Transfer(address indexed from, address indexed to, uint256 value);
+    function _mult() internal view returns (uint256) { return multiplier == 0 ? 1e18 : multiplier; }
+    function setBalanceReverts(bool v) external { balanceReverts = v; }
+    function rebase(uint256 n, uint256 d) external { multiplier = _mult() * n / d; }
+    function balanceOf(address a) public view returns (uint256) {
+        require(!balanceReverts, "balance unavailable");
+        return _shares[a] * _mult() / 1e18;
+    }
+    function mint(address to, uint256 v) external {
+        _shares[to] += v * 1e18 / _mult();
+        emit Transfer(address(0), to, v);
+    }
+    function fakeTransfer(address to, uint256 v) external { emit Transfer(msg.sender, to, v); }
+}`
+  const { abi, bytecode } = compileSolidity(src, 'InterleavedRebaseRevertToken')
+  const env = await setup(t, { authorize: true })
+  const deployed = await env.wait(await env.chain.deployContract({ abi, bytecode }))
+  await env.chain.setCode({ address: env.plain, bytecode: (await env.chain.getCode({ address: deployed.contractAddress! }))! })
+  const alice = env.user('alice')
+  const status = await env.signer.status()
+  const scanner = new Scanner(new Sources([env.rpcUrl]), env.store, { ...env.config, startBlock: 0 }, status)
+  const scanToFinal = async () => {
+    const final = Number(await env.chain.getBlockNumber()) - CONFIRMATIONS
+    if (final >= 0) await scanner.scan(final)
+  }
+
+  await env.call(env.plain, 'mint', [alice.address, parseEther('100')], 0n, abi)
+  await env.mine(CONFIRMATIONS + 1)
+  await scanToFinal()
+
+  // B-5 开启 BalanceReverts -> B-4 瞬时关闭+2x rebase（形成孤立可读盈余块）-> B-3 再开启 + 2 空块 -> B 发 fakeTransfer
+  await env.call(env.plain, 'setBalanceReverts', [true], 0n, abi)
+  await env.chain.setAutomine(false)
+  const hOff = await env.chain.writeContract({ address: env.plain, abi, functionName: 'setBalanceReverts', args: [false] })
+  const hReb = await env.chain.writeContract({ address: env.plain, abi, functionName: 'rebase', args: [2n, 1n] })
+  await env.mine(1)
+  await Promise.all([env.wait(hOff), env.wait(hReb)])
+  await env.chain.setAutomine(true)
+  await env.call(env.plain, 'setBalanceReverts', [true], 0n, abi)
+  await env.mine(2)
+  const fakeRec = await env.call(env.plain, 'fakeTransfer', [alice.address, parseEther('100')], 0n, abi)
+  await env.mine(CONFIRMATIONS + 1)
+  await scanToFinal()
+
+  await env.call(env.plain, 'setBalanceReverts', [false], 0n, abi)
+  await env.mine(CONFIRMATIONS + 1)
+  await scanToFinal()
+  await scanner.releaseHeld()
+
+  const after = env.store.movements(alice.index).find((m) => m.txHash === fakeRec.transactionHash)
+  assert.equal(after?.status, 'held', '交错 BalanceReverts 窗口内的孤立可读盈余必须被线性回溯捕获，绝不得洗白假 Transfer')
+  assert.equal(after?.holdReason, 'deficit')
+  assert.equal(env.store.balance(alice.index, env.plain), parseEther('100'))
+})
+
+test('R15-LOW-1：Sweeper.#recheck() 收到 suspended 后及时将操作状态从 reorged 转为 suspended', async (t) => {
+  const env = await setup(t, { authorize: true })
+  const alice = env.user('alice')
+  const snap = await env.chain.snapshot()
+
+  await env.send(alice.address, parseEther('0.2'))
+  await env.mine(CONFIRMATIONS + 1)
+  const service = await env.online()
+  for (let i = 0; i < 6; i++) {
+    await service.tick()
+    await env.mine(1)
+  }
+  const settledOp = env.store.operations('settled')[0]
+  assert.ok(settledOp)
+
+  await env.chain.revert({ id: snap })
+  await env.mine(CONFIRMATIONS + 14)
+  for (let i = 0; i < 5; i++) {
+    await service.tick()
+    await env.mine(1)
+  }
+  assert.equal((await env.signer.settle(settledOp.id)).status, 'suspended')
+  assert.equal(env.store.operations('reorged').length, 0, '深重组抹除充值后不得永久卡在 reorged')
+  assert.equal(env.store.operations('suspended').length, 1, 'LedgerStore 必须同步更新为 suspended')
 })

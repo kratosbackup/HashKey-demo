@@ -10,6 +10,8 @@ const BATCH_SIZE = 20
 /** 追块时每轮最多扫这么多批，避免归集被长时间饿死。 */
 const MAX_BATCHES = 25
 const RPC_CONCURRENCY = 8
+/** 历史余额不可读时逐块线向回溯查找最近可读基线的最大区块窗口；超出则 fail-closed 拒绝自动放行。 */
+const MAX_REVERT_LOOKBACK = 256
 
 export interface CallFrame {
   type: string
@@ -252,16 +254,20 @@ export class Scanner {
           }
         }
         const lastReadable = prevActual !== null
-          ? { block: blockNumber - 1, balance: prevActual }
+          ? ({ kind: 'found', block: blockNumber - 1, balance: prevActual } as const)
           : await this.#lastReadableBalance(index, asset, address, blockNumber - 1)
-        if (lastReadable !== null) {
-          const confirmedAtLast = this.#store.finalBalanceUpTo(index, asset, lastReadable.block)
-          const unavailableAtLast = this.#store.heldBalanceUpTo(index, asset, lastReadable.block, 'unavailable')
-          const surplusAtLast = lastReadable.balance > confirmedAtLast + unavailableAtLast
-            ? lastReadable.balance - confirmedAtLast - unavailableAtLast
-            : 0n
-          if (surplusAtLast > priorSurplus) priorSurplus = surplusAtLast
+        if (lastReadable.kind === 'exhausted') {
+          alert(`held-unverifiable:${accountKey(index, asset)}`, '历史区块连续不可读，无法核实前期盈余，暂不自动放行待人工核查', {
+            index, asset, blockNumber, lookback: MAX_REVERT_LOOKBACK,
+          })
+          continue
         }
+        const confirmedAtLast = this.#store.finalBalanceUpTo(index, asset, lastReadable.block)
+        const unavailableAtLast = this.#store.heldBalanceUpTo(index, asset, lastReadable.block, 'unavailable')
+        const surplusAtLast = lastReadable.balance > confirmedAtLast + unavailableAtLast
+          ? lastReadable.balance - confirmedAtLast - unavailableAtLast
+          : 0n
+        if (surplusAtLast > priorSurplus) priorSurplus = surplusAtLast
         if (actual >= confirmedNow + priorSurplus + blockDelta) {
           this.#store.releaseBlock(index, asset, blockNumber, 'unavailable')
           log.info('余额查询恢复，暂挂充值核实通过并入账', { index, asset, blockNumber })
@@ -275,43 +281,29 @@ export class Scanner {
     }
   }
 
-  /** 从 fromBlock 往回以指数步长 + 二分定位最近一个可读的历史余额区块（边界至 startBlock）。 */
+  /**
+   * 从 fromBlock 往回逐块线性分批扫描（每批并行查 RPC_CONCURRENCY 个相邻区块），找到最高的可读历史余额区块。
+   * 不假设合约可读性单调（防止交错 BalanceReverts 窗口绕过指数跳跃）；超过 MAX_REVERT_LOOKBACK 仍全部不可读时返回 exhausted 以 fail-closed 拒绝放行。
+   */
   async #lastReadableBalance(
     index: number,
     asset: Asset,
     address: Address,
     fromBlock: number,
-  ): Promise<{ block: number; balance: bigint } | null> {
+  ): Promise<{ kind: 'found'; block: number; balance: bigint } | { kind: 'exhausted' }> {
     const minBlock = Math.max(0, this.#config.startBlock ?? 0)
-    if (fromBlock < minBlock) return null
-    let hi = fromBlock
-    let lo = fromBlock
-    let loBalance: bigint | null = null
-    let step = 1
-    while (lo > minBlock) {
-      const probe = Math.max(minBlock, fromBlock - step)
-      const bal = await this.#balanceBefore(index, asset, address, probe)
-      if (bal !== null) {
-        lo = probe
-        loBalance = bal
-        break
-      }
-      hi = probe
-      if (probe === minBlock) return null
-      step *= 2
-    }
-    if (loBalance === null) return null
-    while (lo + 1 < hi) {
-      const mid = Math.floor((lo + hi) / 2)
-      const bal = await this.#balanceBefore(index, asset, address, mid)
-      if (bal !== null) {
-        lo = mid
-        loBalance = bal
-      } else {
-        hi = mid
+    if (fromBlock < minBlock) return { kind: 'found', block: minBlock, balance: 0n }
+    const floorBlock = Math.max(minBlock, fromBlock - MAX_REVERT_LOOKBACK + 1)
+    for (let batchTop = fromBlock; batchTop >= floorBlock; batchTop -= RPC_CONCURRENCY) {
+      const batchLow = Math.max(floorBlock, batchTop - RPC_CONCURRENCY + 1)
+      const blocks: number[] = []
+      for (let b = batchTop; b >= batchLow; b--) blocks.push(b)
+      const results = await Promise.all(blocks.map((b) => this.#balanceBefore(index, asset, address, b)))
+      for (let i = 0; i < blocks.length; i++) {
+        if (results[i] !== null) return { kind: 'found', block: blocks[i]!, balance: results[i]! }
       }
     }
-    return { block: lo, balance: loBalance }
+    return { kind: 'exhausted' }
   }
 
   /**

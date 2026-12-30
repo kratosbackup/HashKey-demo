@@ -53,6 +53,11 @@ export class Sweeper {
         }
       }
     }
+    for (const op of this.#store.operations('suspended')) {
+      if (!(await this.#isolated(op, () => this.#recheck(op, status)))) {
+        blockedIndices.add(op.index)
+      }
+    }
     if (blockedRelayer || blockedIndices.size > 0) {
       alert('recheck-failed', '部分重组操作核实未完成，已隔离受影响地址/通道以防 nonce 冲突', {
         blockedRelayer, blockedIndices: [...blockedIndices],
@@ -173,7 +178,8 @@ export class Sweeper {
         alert(`moved:${op.id}`, '冷地址已变更且当前无有效冷地址，等待处理', { id: op.id })
         return
       }
-      const fees = nextFees(proposal, latest)
+      const [baseFee, now] = await Promise.all([this.#sources.latestBaseFee(), this.#sources.currentFees()])
+      const fees = nextFees(proposal, latest, now, baseFee)
       if (!fees) {
         alert(`moved:${op.id}`, '冷地址已变更但加价会超过策略上限，等待处理', { id: op.id })
         return
@@ -366,6 +372,11 @@ export class Sweeper {
       this.#store.settle(op, result.hash, result.blockNumber, BigInt(result.received))
     } else if (result.status === 'failed') {
       this.#store.fail(op.id, `重组后：${result.reason}`, result.blockNumber)
+    } else if (result.status === 'suspended') {
+      if (op.status !== 'suspended') {
+        this.#store.suspend(op.id)
+        log.warn('重组后充值消失，归集无法上链，已挂起', { id: op.id, index: op.index, asset: op.asset })
+      }
     }
   }
 
