@@ -964,7 +964,7 @@ test('R16-HIGH-4：AgentService.#runTakeover() 在确认期 busy 与冷却期保
   assert.equal(alerts.some((a) => a.level === 'breach'), false, '启用 fallback:scheduler 时绝不得发生 12h SLA 违约')
 })
 
-test('R17-MED-1：不可信提案的 Journal.reject(recordBackoff: false) 严禁覆写或清零确定性路径写入的 retry_after 退避', async (t) => {
+test('R17-MED-1：不可信提案的 Journal.reject 严禁覆写或清零确定性路径写入的 retry_after 退避', async (t) => {
   const env = await setup(t, { authorize: true })
   const j = new Journal(join(env.paths.dir, 'r17-med1.db'))
   t.after(() => j.close())
@@ -974,13 +974,14 @@ test('R17-MED-1：不可信提案的 Journal.reject(recordBackoff: false) 严禁
     maxFeePerGas: parseGwei('5').toString(), maxPriorityFeePerGas: parseGwei('1').toString(),
   }
   j.record(pDet)
-  j.reject(pDet, 'SIMULATION_FAILED', { nowSec: 1000, recordBackoff: true, balance: USD('200').toString() })
+  j.reject(pDet, 'SIMULATION_FAILED', 1000)
+  j.backOff(pDet, 'SIMULATION_FAILED', 1000, USD('200'))
   const before = j.rejection(0, env.usd)
   assert.deepEqual(before, { code: 'SIMULATION_FAILED', count: 1, retryAfter: 1060, balance: USD('200').toString() })
 
   const pRogue: Proposal = { ...pDet, id: randomUUID(), amount: '1' }
   j.record(pRogue)
-  j.reject(pRogue, 'BELOW_MINIMUM', { nowSec: 1005, recordBackoff: false })
+  j.reject(pRogue, 'BELOW_MINIMUM', 1005)
   assert.deepEqual(j.rejection(0, env.usd), before, '不可信提案不得清零确定性退避状态')
 })
 

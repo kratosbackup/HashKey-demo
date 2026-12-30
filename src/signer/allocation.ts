@@ -5,14 +5,14 @@ import { lower } from './token.ts'
 /** 一份签名可能的去向；log 是它必须独占的那条 Transfer 日志，null 表示日志对不上任何签名。 */
 export interface Claim extends Transfer { log: string | null }
 
-/** 一份已执行的交付。authorized 表示走的是 EIP-3009 授权，数额要从 claims 里推断；否则数额就是签名写明的那个。 */
+/** 一份已执行的交付。authorized 表示它有签名，付款地址的真实减少（owed）可以由它来解释，数额不止一种时从 claims 里推断；没有签名的扣款什么也解释不了。 */
 export interface Party { authorized: boolean; claims: Claim[] }
 
 /** 链上看得到的事实，地址一律小写。 */
 export interface Facts {
   /** 每种日志各出现几次，一条只能被认领一次。 */
   logs: ReadonlyMap<string, number>
-  /** 各付款地址真实减少、必须由它的授权来解释的数额。 */
+  /** 各付款地址真实减少、必须由它签过名的交付来解释的数额。 */
   owed: ReadonlyMap<string, bigint>
   /** 收款地址的实收里还能分给这些交付的数额。 */
   room: (to: string) => bigint

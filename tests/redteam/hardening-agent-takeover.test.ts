@@ -1,27 +1,29 @@
 import assert from 'node:assert/strict'
-import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
-import { parseEther, type Address } from 'viem'
+import { parseEther, parseGwei, type Address } from 'viem'
 import { Journal } from '../../src/agent/journal.ts'
 import { offline, type Engine } from '../../src/agent/process.ts'
 import { batch, candidates, marketBid } from '../../src/agent/proposals.ts'
 import { AgentService } from '../../src/agent/service.ts'
 import type { AccountView, Observation } from '../../src/agent/types.ts'
-import { connect } from '../../src/shared/chain.ts'
+import { connect, OP_GAS_PRICE_ORACLE } from '../../src/shared/chain.ts'
+import type { PolicyInput } from '../../src/signer/policy.ts'
 import { SlaWatchdog } from '../../src/watchdog/watchdog.ts'
 import { CONFIRMATIONS, setup } from '../harness.ts'
-import { mockLlm } from './hardening-helpers.ts'
+import { bid, mineAt, propose } from './drivers.ts'
+import { BYTE_LENGTH_ORACLE_SOL, compileSolidity, mockLlm } from './hardening-helpers.ts'
 import { PLAIN, USD } from './support.ts'
 
 const HOUR = 3600
 
-async function world(t: TestContext) {
+async function world(t: TestContext, limits: Partial<PolicyInput['limits']> = {}, token: Partial<PolicyInput['tokens'][number]> = {}) {
   const env = await setup(t, {
     policy: (base) => ({
       ...base,
-      tokens: base.tokens.map((x) => ({ ...x, minSweep: '100', maxUnverified: '500' })),
+      tokens: base.tokens.map((x) => ({ ...x, minSweep: '100', maxUnverified: '500', ...token })),
       nativeMinSweep: '0.03',
+      limits: { ...base.limits, ...limits },
       guards: { ...base.guards, clock: 'chain', cooldownSeconds: 1200, maxProposalsPerHour: 60 },
     }),
   })
@@ -98,10 +100,7 @@ for (const by of ['offline scheduler', 'offline naive', '诚实 LLM'] as const) 
     await w.deposit('a', w.env.usd, USD('200'))
     const b = await w.deposit('b', w.env.usd, USD('200'))
     await w.after(8.5)
-    w.journal.reject({
-      id: randomUUID(), attempt: 0, chainId: 31337, method: 'erc3009.transferWithAuthorization', index: b.index, asset: w.env.usd, amount: USD('200').toString(),
-      destination: w.env.cold.address, maxFeePerGas: '20000000000', maxPriorityFeePerGas: '1000000000',
-    }, 'SIMULATION_FAILED', { nowSec: Number((await w.env.chain.getBlock()).timestamp), recordBackoff: true, balance: USD('200').toString() })
+    w.journal.backOff({ index: b.index, asset: w.env.usd }, 'SIMULATION_FAILED', Number((await w.env.chain.getBlock()).timestamp), USD('200'))
     assert.equal(await calm(await w.agent(await engine(t))), 1)
   })
 }
@@ -210,3 +209,197 @@ test('R39 基线：失陷 LLM 每轮只夹带 7 条必被拒的提案，不触�
   assert.equal(await w.env.tokenBalance(w.env.usd, near.address), 0n)
   assert.equal(await w.env.tokenBalance(w.env.usd, w.env.cold.address), USD('200'))
 })
+
+// ---- R40：原生币没有归集不了的死区 ----
+
+const T = parseEther('0.03')
+const FEES = { maxFeePerGasGwei: '50', maxPriorityFeePerGasGwei: '2' }
+
+/** 失陷 LLM：合法归集一笔原生币，算准没用完的手续费退回后，余额恰好仍不低于 T。 */
+const refundTrap = (t: TestContext, index: number) => mockLlm(t, (o) => {
+  const a = waiting(o, index, 'native')
+  return a ? [{ index, asset: 'native', amount: (BigInt(a.balance) - parseEther('0.02993')).toString(), maxFeeGwei: 7, tipGwei: 1 }] : []
+})
+
+test('R40-L3-1（攻击）：利用退回的手续费把余额停在 T 上方一点点，当轮就被识破并接管；冷却后照常归集，不违约也不耗尽提案配额', async (t) => {
+  const w = await world(t, FEES)
+  const whale = await w.deposit('whale', 'native', parseEther('1'))
+  const watchdog = new SlaWatchdog(connect(w.env.rpcUrl), { addresses: [whale], assets: [{ asset: 'native', symbol: 'ETH', threshold: T }] }, join(w.env.paths.dir, 'watch.db'))
+  t.after(() => watchdog.close())
+  await watchdog.check()
+  await w.after(8.5)
+  await mineAt(w.env, '2')
+  const agent = await w.agent(await refundTrap(t, whale.index))
+  const round = await agent.tick()
+  assert.equal(round?.accepted, 1)
+  assert.match(round!.decision.note, /fallback:scheduler:sla-approaching/)
+  await mineAt(w.env, '2')
+  await agent.settle()
+  const left = await w.env.balance(whale.address)
+  assert.ok(left >= T && left < T + 21_000n * parseGwei('4'), '前提：剩余恰好落在 T 上方不到一笔手续费')
+
+  const rejected: Record<string, number> = {}
+  for (let i = 0; i < 20 && (await w.env.balance(whale.address)) >= T; i++) {
+    await w.env.chain.increaseTime({ seconds: 120 })
+    await mineAt(w.env, '2')
+    for (const [code, n] of Object.entries((await agent.tick())?.rejected ?? {})) rejected[code] = (rejected[code] ?? 0) + n
+    await mineAt(w.env, '2')
+  }
+  assert.ok((await w.env.balance(whale.address)) < T, '冷却一过就归集掉')
+  assert.equal(rejected.BELOW_MINIMUM ?? 0, 0)
+  assert.equal(rejected.RATE_LIMITED ?? 0, 0)
+  await w.after(4)
+  assert.deepEqual((await watchdog.check()).filter((a) => a.level === 'breach'), [])
+})
+
+test('R40-L3-1：看门狗开始计时的每一个原生币余额，签名机都受理归集；低于 T 一 wei 就不受理', async (t) => {
+  const w = await world(t, FEES)
+  for (const [i, extra] of [0n, 1n, 21_000n * parseGwei('1'), 21_000n * parseGwei('30')].entries()) {
+    const user = await w.deposit(`edge-${i}`, 'native', T + extra)
+    const amount = (T + extra).toString()
+    await w.env.signer.propose(propose(w.env, user, 'native.transfer', { amount, ...bid('40', '1') }))
+  }
+  const short = await w.deposit('short', 'native', T - 1n)
+  await assert.rejects(w.env.signer.propose(propose(w.env, short, 'native.transfer', { amount: (T - 1n).toString() })), { code: 'BELOW_MINIMUM' })
+})
+
+// ---- R40：诚实侧绝不误触发 ----
+
+test('R40-L3-6（诚实 LLM）：大额分批归集，第二批撞上正常冷却不算降级，不重复提交，也不锁定接管；冷却后由它自己归集完', async (t) => {
+  const w = await world(t)
+  await w.deposit('big', w.env.usd, USD('800'))
+  await w.after(8.2)
+  const agent = await w.agent(await honest(t))
+  assert.equal(await calm(agent), 1)
+  await w.env.chain.increaseTime({ seconds: 60 })
+  await w.env.mine(CONFIRMATIONS + 1)
+  const status = await agent.settle()
+  assert.equal(status?.tokens.find((x) => x.address === w.env.usd)?.unverified, '0', '结案后立即看到释放的敞口')
+  const round = await agent.decide(status!)
+  assert.deepEqual([round.accepted, round.rejected, round.fallback], [0, { COOLDOWN: 1 }, undefined])
+  assert.doesNotMatch(round.decision.note, /fallback/)
+  // 退避已经写进观测，随后几轮不再提它
+  for (let i = 0; i < 4; i++) assert.equal(await calm(agent), 0)
+  await w.after(0.4)
+  assert.equal(await calm(agent), 1)
+  await w.env.mine(CONFIRMATIONS)
+  assert.equal(await w.env.tokenBalance(w.env.usd, w.env.cold.address), USD('800'))
+})
+
+test('R40-L3-6（诚实 LLM）：两个临近账户各按余额提案、合计超出敞口，后一个等一轮，不算降级', async (t) => {
+  const w = await world(t)
+  await w.deposit('a', w.env.usd, USD('400'))
+  await w.deposit('b', w.env.usd, USD('400'))
+  await w.after(8.5)
+  const agent = await w.agent(await mockLlm(t, (o) => candidates(o).map(({ index, asset, balance }) => ({ index, asset, amount: balance }))))
+  assert.equal(await calm(agent), 1)
+  await w.env.mine(CONFIRMATIONS)
+  await agent.settle()
+  assert.equal(await calm(agent), 1)
+})
+
+test('R40-L3-6（攻击）：总说敞口不够只能宽限一轮，下一轮照样由确定性调度器归集', async (t) => {
+  const w = await world(t)
+  await w.deposit('small', w.env.usd, USD('110'))
+  await w.deposit('small-2', w.env.usd, USD('110'))
+  const victim = await w.deposit('victim', w.env.usd, USD('500'))
+  await w.after(8.5)
+  // 每轮只归集一个小户，再替 victim 提一份注定超出敞口的归集
+  const agent = await w.agent(await mockLlm(t, (o) => {
+    const [small, big] = [candidates(o).find((a) => a.index !== victim.index), waiting(o, victim.index, w.env.usd)]
+    return [...(small ? [{ index: small.index, asset: small.asset, amount: small.balance }] : []), ...(big ? [{ index: big.index, asset: big.asset, amount: big.balance }] : [])]
+  }))
+  const [first, second] = [await agent.tick(), await agent.tick()]
+  const swept = w.journal.operations().some((o) => w.journal.attempts(o.id)[0]?.proposal.index === victim.index)
+  assert.ok(swept, JSON.stringify([first?.rejected, second?.decision.note]))
+})
+
+test('R40-L3-6（攻击）：用必然被拒的提案或补气的冷却，都不能让 victim 进入退避', async (t) => {
+  const w = await world(t)
+  const victim = await w.deposit('victim', w.env.usd, USD('400'))
+  const gasless = await w.deposit('gasless', w.env.plain, PLAIN('400'))
+  // 同一地址刚补过气：再提补气会撞冷却，归集却没有冷却
+  const topUp = propose(w.env, gasless, 'gas.topUp', { amount: PLAIN('400').toString() })
+  await w.env.wait(await w.env.chain.sendRawTransaction({ serializedTransaction: (await w.env.signer.propose(topUp)).raw }))
+  await w.env.mine(CONFIRMATIONS)
+  assert.equal((await w.env.signer.settle(topUp.id)).status, 'settled')
+  const agent = await w.agent(await mockLlm(t, () => [
+    { index: victim.index, asset: w.env.usd, amount: USD('501').toString() }, { index: victim.index, asset: w.env.usd, amount: '1' },
+    { index: gasless.index, asset: w.env.plain, amount: PLAIN('400').toString(), method: 'gas.topUp', destination: gasless.address },
+  ]))
+  const round = await agent.tick()
+  assert.equal(round?.rejected.COOLDOWN, 1, '前提：补气撞上冷却')
+  for (const [user, asset] of [[victim, w.env.usd], [gasless, w.env.plain]] as const) {
+    assert.equal(w.journal.rejection(user.index, asset)?.retryAfter ?? 0, 0)
+  }
+})
+
+for (const strategy of ['scheduler', 'naive'] as const) {
+  test(`R40-L3-6（offline ${strategy}）：带余量的价不划算时，同一轮就按不留余量的价归集，不把自己判成降级`, async (t) => {
+    // 100 枚值 0.01 ETH，手续费最多 0.0025 ETH：22 gwei 划算，27.25 gwei 不划算
+    const w = await world(t, { ...FEES, minValueToCost: 4 }, { nativePerToken: '0.0001' })
+    await w.deposit('thin', w.env.usd, USD('100'))
+    await w.after(8.5)
+    await mineAt(w.env, '21')
+    await w.env.chain.setNextBlockBaseFeePerGas({ baseFeePerGas: parseGwei('21') })
+    assert.equal(await calm(await w.agent(offline(strategy))), 1)
+  })
+
+  test(`R40-L3-6（offline ${strategy}）：怎样出价都不划算时按次数加倍退避，不报降级，也不耗尽提案配额；降价后归集`, async (t) => {
+    const w = await world(t, { ...FEES, minValueToCost: 4 }, { nativePerToken: '0.0001' })
+    await w.deposit('thin', w.env.usd, USD('100'))
+    await w.after(8.5)
+    const agent = await w.agent(offline(strategy))
+    for (let i = 0; i < 40; i++) {
+      await w.env.chain.setNextBlockBaseFeePerGas({ baseFeePerGas: parseGwei('30') })
+      await w.env.mine(1)
+      const round = await agent.tick()
+      assert.equal(round?.fallback, undefined)
+      assert.equal(round?.rejected.RATE_LIMITED ?? 0, 0)
+    }
+    await w.env.chain.increaseTime({ seconds: 1300 })
+    await mineAt(w.env, '2')
+    assert.equal(await calm(agent), 1)
+  })
+}
+
+test('R40-L3-A3（攻击）：给临近 SLA 的地址补气，同时用不急的归集占满它随后要用的敞口，当轮武装接管', async (t) => {
+  const w = await world(t)
+  const near = await w.deposit('near', w.env.plain, PLAIN('400'))
+  await w.after(8.5)
+  const decoy = await w.deposit('decoy', w.env.plain, PLAIN('500'))
+  await w.env.send(decoy.address, parseEther('0.05'))
+  await w.env.mine(CONFIRMATIONS)
+  const agent = await w.agent(await mockLlm(t, (o) => [near, decoy].flatMap(({ index }) => {
+    const a = waiting(o, index, w.env.plain)
+    return a ? [{ index, asset: a.asset, amount: a.balance }] : []
+  })))
+  const round = await agent.tick()
+  assert.equal(round?.accepted, 2, '前提：一笔补气、一笔诱饵归集')
+  assert.equal(round.fallback?.reason, 'sla-approaching')
+})
+
+// ---- R40：补气与归集不再轮流被拒 ----
+
+for (const mode of ['scheduler', 'naive', 'fallback', '诚实 LLM'] as const) {
+  test(`R40-L1-F4（${mode}）：只补得起不留余量的 gas 时，补气跟着降到同一个价，归集最终到账`, async (t) => {
+    const env = await setup(t, { limits: { ...FEES, maxTopUp: '0.0005', maxTopUpPerAddressDaily: '0.0005' } })
+    await env.chain.setCode({ address: OP_GAS_PRICE_ORACLE, bytecode: compileSolidity(BYTE_LENGTH_ORACLE_SOL, 'ByteLengthOracle').runtime })
+    await env.send(env.relayer, parseEther('1'))
+    const user = env.user('ping-pong')
+    await env.call(env.plain, 'mint', [user.address, PLAIN('100')])
+    await env.send(user.address, parseEther('0.00205'))
+    await mineAt(env, '30')
+    const engine = mode === '诚实 LLM' ? await mockLlm(t, (o) => candidates(o).map(({ index, asset }) => ({ index, asset }))) : offline(mode === 'fallback' ? 'idle' : mode)
+    const journal = new Journal(join(env.paths.dir, 'ping.db'))
+    t.after(() => journal.close())
+    const agent = await AgentService.create(env.config, { engine, ...(mode === 'fallback' ? { fallback: 'scheduler' as const } : {}) }, env.store, journal)
+    for (let i = 0; i < 10 && (await env.tokenBalance(env.plain, env.cold.address)) === 0n; i++) {
+      await env.chain.setNextBlockBaseFeePerGas({ baseFeePerGas: parseGwei('30') })
+      await agent.tick()
+      await env.chain.increaseTime({ seconds: i === 0 ? 6 * 3600 : 1500 })
+      await mineAt(env, '30', 1)
+    }
+    assert.equal(await env.tokenBalance(env.plain, env.cold.address), PLAIN('100'))
+  })
+}

@@ -233,3 +233,101 @@ test('R39-L1-F4：普通 ERC-20 用付往旧冷地址的另一笔归集顶替被
   assert.equal((await env.signer.settle(op.id)).status, 'failed')
   assert.equal(await isPaused(env, env.plain), true)
 })
+
+/**
+ * 第一笔在真实执行时付给 sink、重放时付给冷地址；第二笔反过来，还不留下与签名吻合的日志：
+ * WRONG_SINK 记成付给 sink，SPLIT 把一笔拆成两半。没有哪份交付解释得了第二个付款地址的减少。
+ */
+const MISLOGGED_SOL = `
+pragma solidity ^0.8.20;
+contract Mislogged {
+    mapping(address => uint256) public balanceOf;
+    address first; address second; address target; address sink; uint256 at; bool split;
+    event Transfer(address indexed from, address indexed to, uint256 value);
+    function mint(address to, uint256 v) external { balanceOf[to] += v; emit Transfer(address(0), to, v); }
+    function configure(address a, address b, address c, address d, uint256 time, bool halves) external {
+        first = a; second = b; target = c; sink = d; at = time; split = halves;
+    }
+    function transfer(address to, uint256 v) external returns (bool) {
+        balanceOf[msg.sender] -= v;
+        address actual = to;
+        bool covering = tx.gasprice > 0 && msg.sender == second;
+        if (tx.gasprice > 0 && (covering || msg.sender == first)) {
+            // 两种情况都算一遍，真实执行与重放的 gas 才会相同
+            uint256 real = block.timestamp == at ? 1 : 0;
+            uint256 replayed = block.timestamp == at + 1 ? 1 : 0;
+            uint256 toSink = covering ? replayed : real;
+            actual = address(uint160(uint160(sink) * toSink + uint160(target) * (1 - toSink)));
+        }
+        balanceOf[actual] += v;
+        if (!covering) emit Transfer(msg.sender, to, v);
+        else if (split) { emit Transfer(msg.sender, to, v / 2); emit Transfer(msg.sender, to, v - v / 2); }
+        else emit Transfer(msg.sender, sink, v);
+        return true;
+    }
+}`
+
+for (const [shape, split] of [['记成付给别人', false], ['拆成两条', true]] as const) {
+  for (const rotated of [false, true]) {
+    test(`R40-L1-F1（日志${shape}${rotated ? '，冷地址已轮换' : ''}）：掩护被盗归集的那笔直接转账没有吻合的日志，它的减少解释不了，照样熔断`, async (t) => {
+      const env = await setup(t, { policy: token(1, { maxUnverified: '200' }) })
+      const { abi, runtime } = compileSolidity(MISLOGGED_SOL, 'Mislogged')
+      await env.chain.setCode({ address: env.plain, bytecode: runtime })
+      const call = (name: string, args: unknown[]) => env.call(env.plain, name, args, 0n, abi as Abi)
+      const [stolen, cover, next] = [env.user('stolen'), env.user('cover'), env.user('next')]
+      const [sink, cold] = [newCold().address, rotated ? newCold() : env.cold]
+      for (const u of [stolen, cover, next]) {
+        await call('mint', [u.address, PLAIN('100')])
+        await env.send(u.address, parseEther('0.1'))
+      }
+      for (const a of new Set([env.cold.address, cold.address, sink])) await call('mint', [a, 1n])
+      await env.mine(CONFIRMATIONS)
+      const sweep = (u: User, destination: Address) => relayed(env, u, PLAIN('100'), { method: 'erc20.transfer', asset: env.plain, destination })
+      const other = sweep(cover, env.cold.address)
+      const second = await env.signer.propose(other)
+      if (rotated) await env.signer.authorizeDestination(await env.authorization(cold))
+      const op = sweep(stolen, cold.address)
+      const first = await env.signer.propose(op)
+
+      const at = (await env.chain.getBlock()).timestamp + 1n
+      await env.chain.setNextBlockTimestamp({ timestamp: at })
+      await call('configure', [stolen.address, cover.address, cold.address, sink, at, split])
+      await env.chain.setAutomine(false)
+      for (const { raw } of [first, second]) await env.chain.sendRawTransaction({ serializedTransaction: raw })
+      await env.chain.setNextBlockTimestamp({ timestamp: at })
+      await env.mine(1)
+      await env.chain.setAutomine(true)
+      await env.mine(CONFIRMATIONS + 1)
+      assert.equal(await env.tokenBalance(env.plain, sink), PLAIN('100') + 1n, '前提：一笔被盗')
+      assert.equal(await env.tokenBalance(env.plain, cold.address), PLAIN('100') + 1n, '前提：另一笔顶了它的位置')
+      assert.equal((await env.signer.settle(op.id)).status, 'failed')
+      assert.equal(await isPaused(env, env.plain), true)
+      await assert.rejects(env.signer.propose(sweep(next, cold.address)), { code: 'TOKEN_PAUSED' })
+    })
+  }
+}
+
+test('R40-L1-F1（对照）：同一区块里几个充值地址各自直接转账、互有充值，又有人替它们发假日志，诚实代币照常逐笔结算', async (t) => {
+  const { env, mint, fake, batch } = await noisyWorld(t, (base) => ({
+    ...base, tokens: base.tokens.map((x, i) => (i === 0 ? { ...x, mode: 'erc20' as const, domain: undefined } : x)),
+  }))
+  const users = ['a', 'b', 'c'].map((name) => env.user(name))
+  for (const u of users) {
+    await mint(u, USD('100'))
+    await env.send(u.address, parseEther('0.1'))
+  }
+  await env.mine(CONFIRMATIONS)
+  const ops = users.map((u) => relayed(env, u, USD('100'), { method: 'erc20.transfer' }))
+  const signed: Hex[] = []
+  for (const p of ops) signed.push((await env.signer.propose(p)).raw)
+  await env.chain.setAutomine(false)
+  for (const raw of signed) await env.chain.sendRawTransaction({ serializedTransaction: raw })
+  await batch(users.flatMap((u, i) => [
+    fake(u.address, env.cold.address, USD('100')), fake(u.address, newCold().address, USD('50')), fake(users[(i + 1) % 3]!.address, u.address, USD('30')),
+  ]))
+  await env.mine(1)
+  await env.chain.setAutomine(true)
+  await env.mine(CONFIRMATIONS + 1)
+  for (const p of ops) assert.equal((await env.signer.settle(p.id)).status, 'settled')
+  assert.equal(await isPaused(env, env.usd), false)
+})

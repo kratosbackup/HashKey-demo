@@ -90,6 +90,20 @@ export function computeReplacementFees(policy: FeePolicy, { baseFee, marketTip }
   }
 }
 
+/**
+ * 签名机判断「换谁来出价都办不成」时用的最低合法出价。与 computeReplacementFees 只差一处：base fee 高于 feeCap 时提案方该等价格回落，
+ * 签名机却照样受理紧急替换（computeEmergencyCeiling），所以这里必须给得出价；给不出，抬价被拒就会被当成办不成而改签自取消。
+ */
+export function lowestReplacementFees(policy: FeePolicy, market: Market, last: Fees): Fees {
+  const { baseFee } = market
+  const usual = computeReplacementFees(policy, market, last, 0n)
+  if (usual) return usual
+  // 紧急替换必须付足 base fee 加市场小费，见 checkFees
+  const { capped } = marketTips(market, policy)
+  const tip = max(minBump(last.maxPriorityFeePerGas), capped)
+  return { maxFeePerGas: max(max(minBump(last.maxFeePerGas), baseFee + capped), tip), maxPriorityFeePerGas: tip }
+}
+
 /** 同一 nonce 的下一版提案。除补 gas 外一律付往当前冷地址，与上一版是不是自取消无关。 */
 export function buildReplacement(last: Proposal, status: SignerStatus, market: Market, headroomPct: bigint): Proposal | null {
   if (last.attempt >= MAX_ATTEMPT) return null

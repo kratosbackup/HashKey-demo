@@ -53,10 +53,10 @@ for (const by of ['Sweeper', 'Agent 确定性调度', '诚实 LLM'] as const) {
   })
 }
 
-test('R39 零余量（原生币）：带余量的手续费让剩余低于最小归集额时，退到不留余量的价照样归集', async (t) => {
-  const env = await setup(t, { limits: limits({}) })
+test('R39 零余量（原生币）：带余量的手续费让归集不划算时，退到不留余量的价照样归集', async (t) => {
+  const env = await setup(t, { limits: limits({ minValueToCost: 12 }) })
   const user = env.user('thin-native')
-  // 31 gwei × 21000 = 0.00065 ETH，46 gwei 则要 0.00097 ETH
+  // 31 gwei × 21000 = 0.00065 ETH，归集价值是它的 15 倍；46 gwei 则要 0.00097 ETH，只有 10 倍
   await env.send(user.address, parseEther('0.0108'))
   await mineAt(env, '30')
   const service = await env.online()
@@ -220,6 +220,81 @@ test('R39-L1-F3：抬价同样不能把足额的补救补气降成只够自取�
   assert.equal(parseTransaction(paid.raw).to!.toLowerCase(), env.cold.address.toLowerCase())
 })
 
+/** base fee 已高于上限、旧签名上不了链时的三笔归集；maxFee 为合法紧急出价的最低与最高价。 */
+async function spiked(t: TestContext) {
+  const env = await setup(t, {
+    limits: limits({ maxCostPerTx: '0.006', minValueToCost: 4 }),
+    // 55 gwei 时三者都划算，57.5 gwei 时都差一点
+    policy: (base) => ({ ...base, tokens: base.tokens.map((x) => ({ ...x, minSweep: '100', nativePerToken: x.symbol === 'mUSD' ? '0.00022' : '0.000145' })) }),
+  })
+  await env.send(env.relayer, parseEther('1'))
+  const [usd, plain, coin] = [env.user('spike-usd'), env.user('spike-plain'), env.user('spike-native')]
+  await env.call(env.usd, 'mint', [usd.address, USD('100')])
+  await env.call(env.plain, 'mint', [plain.address, PLAIN('100')])
+  await env.send(plain.address, parseEther('0.1'))
+  await env.send(coin.address, parseEther('0.03'))
+  await mineAt(env, '46')
+  const opening = bid('50', '1.8')
+  const ops = [
+    propose(env, usd, 'erc3009.transferWithAuthorization', { amount: USD('100').toString(), ...opening }),
+    propose(env, plain, 'erc20.transfer', { amount: PLAIN('100').toString(), ...opening }),
+    propose(env, coin, 'native.transfer', { amount: parseEther('0.03').toString(), ...opening }),
+  ]
+  for (const p of ops) await env.signer.propose(p)
+  // 原生币被重组带走大半：57.5 gwei 时恰好什么都转不出，自取消却还付得起
+  await env.chain.setBalance({ address: coin.address, value: 21_000n * parseGwei('57.5') })
+  await mineAt(env, '51', 1)
+  return { env, ops }
+}
+
+test('R40-L1-F2：base fee 高于上限时，失陷 Agent 按紧急区间顶格出价，签名机只拒绝，不亲手作废三种归集；最低合法价照常替换', async (t) => {
+  const { env, ops } = await spiked(t)
+  for (const p of ops) {
+    await rejects(env.signer.propose({ ...p, attempt: 1, ...bid('57.5', '2') }), 'UNECONOMIC')
+    assert.equal(await isSelfCancelRaw((await env.signer.propose({ ...p, attempt: 1, ...bid('55', '2') })).raw), false, p.method)
+  }
+})
+
+test('R40-L1-F2：base fee 高于上限又逢冷地址轮换，地址上的手续费只够最低紧急价时，抬价同样换不来自取消', async (t) => {
+  const env = await setup(t, { limits: limits({}) })
+  const user = env.user('spike-moved')
+  await env.call(env.plain, 'mint', [user.address, PLAIN('200')])
+  await env.send(user.address, parseEther('0.01'))
+  await mineAt(env, '46')
+  const p = propose(env, user, 'erc20.transfer', bid('50', '1.8'))
+  const { gas } = parseTransaction((await env.signer.propose(p)).raw)
+  const cold = newCold()
+  await env.signer.authorizeDestination(await env.authorization(cold))
+  await env.chain.setBalance({ address: user.address, value: gas! * parseGwei('56') })
+  await mineAt(env, '51', 1)
+  const next = { ...p, attempt: 1, destination: cold.address }
+  await rejects(env.signer.propose({ ...next, ...bid('57.5', '2') }), 'NEEDS_GAS')
+  await env.wait(await env.chain.sendRawTransaction({ serializedTransaction: (await env.signer.propose({ ...next, ...bid('55', '2') })).raw }))
+  assert.equal(await env.tokenBalance(env.plain, cold.address), PLAIN('200'))
+})
+
+for (const driver of DRIVERS) {
+  test(`R40-L1-F3（${driver}）：崩溃前签给旧冷地址的归集，轮换后带余量的换签超出单笔上限，同一轮就退到不留余量的价付往新地址`, async (t) => {
+    const env = await setup(t, { limits: limits({ maxCostPerTx: '0.0023' }) })
+    const user = env.user('superseded')
+    await env.call(env.plain, 'mint', [user.address, PLAIN('200')])
+    await env.send(user.address, parseEther('0.01'))
+    await mineAt(env, '10')
+    const d = await drive(t, env, driver, { stuckAfterMs: 3_600_000 })
+    const p = propose(env, user, 'erc20.transfer', bid('16'))
+    if (driver === 'Sweeper') env.store.open('erc20.transfer', p)
+    else d.unsigned(p)
+    await env.signer.propose(p)
+    const cold = newCold()
+    await env.signer.authorizeDestination(await env.authorization(cold))
+    await mineAt(env, '32', 1)
+    await env.chain.setNextBlockBaseFeePerGas({ baseFeePerGas: parseGwei('32') })
+    await d.step()
+    await mineAt(env, '32', 1)
+    assert.equal(await env.tokenBalance(env.plain, cold.address), PLAIN('200'))
+  })
+}
+
 // ---- 广播前复核 ----
 
 for (const driver of DRIVERS) {
@@ -319,4 +394,39 @@ test('R39-L3-F5（Dispatcher 对称）：新结论所在区块还没扫到时，
   await track(Number(blockNumber))
   assert.equal(journal.operation(p.id)!.status, 'settled')
   assert.equal(journal.operation(p.id)!.blockNumber, Number(blockNumber))
+})
+
+test('R40-L3-8：短分叉后归集已在新主链失败、账本却还没扫到那个区块，Sweeper 不拿过期余额重复发起；扫到后才结案并退避', async (t) => {
+  const env = await setup(t)
+  await env.send(env.relayer, parseEther('5'))
+  const user = env.user('fork-fail')
+  await env.mine(2)
+  const before = await env.chain.snapshot()
+  await env.send(user.address, parseEther('0.05'))
+  await env.mine(CONFIRMATIONS)
+  const service = await env.online()
+  await service.tick()
+  await env.mine(CONFIRMATIONS + 4)
+  await service.tick()
+  const [op] = env.store.operations('settled')
+
+  await env.chain.revert({ id: before })
+  await env.send(user.address, parseEther('0.05'))
+  await env.mine(1)
+  await env.chain.impersonateAccount({ address: user.address })
+  // 新分叉上另一笔交易先用掉了 nonce，也花掉了一点手续费
+  await env.wait(await env.chain.sendTransaction({ account: user.address, to: user.address, value: 0n, gas: 21_000n, maxFeePerGas: parseGwei('5'), maxPriorityFeePerGas: parseGwei('1') }))
+  await env.mine(CONFIRMATIONS)
+  const slowHead = `0x${((await env.chain.getBlockNumber()) - 1n).toString(16)}` as const
+  const slow = await rpcProxy(t, env, async (method, params) => {
+    if (method === 'eth_blockNumber') return { result: slowHead }
+    if (method === 'eth_getBlockByNumber' && params[0] === 'latest') return { result: await env.chain.request({ method, params: [slowHead, Boolean(params[1])] } as never) }
+  })
+  const dual = await env.online({ rpcUrls: [env.rpcUrl, slow] })
+  await dual.tick()
+  assert.deepEqual(env.store.operations().map((o) => o.id), [op!.id], '没有多出一笔操作')
+  await env.mine(CONFIRMATIONS)
+  await service.tick()
+  assert.equal(env.store.operations()[0]!.status, 'failed')
+  assert.deepEqual(env.store.sweepable(Date.now()), [], '失败后先退避')
 })

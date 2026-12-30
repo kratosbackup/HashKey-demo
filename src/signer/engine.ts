@@ -28,7 +28,7 @@ import {
 } from '../shared/chain.ts'
 import { crashpoint } from '../shared/crashpoint.ts'
 import { checkAuthorization, deploymentId, type Authorization } from '../shared/destination.ts'
-import { checkFees, computeInitialFees, computeReplacementFees, maxStep, minBump, type FeePolicy, type Market, type Previous } from '../shared/fees.ts'
+import { checkFees, computeInitialFees, lowestReplacementFees, maxStep, minBump, type FeePolicy, type Market, type Previous } from '../shared/fees.ts'
 import { alert, errorMessage, log } from '../shared/log.ts'
 import {
   conflicts,
@@ -387,7 +387,7 @@ export class SignerEngine {
    * 与价格无关的拒绝换个价仍会被拒，所以不必区分拒绝码。两个驱动被拒后都会退到这个价再试（见 shared/recovery.ts）。
    */
   async #cheaperWorks(a: Admitted, urgency: Urgency, code: RejectionCode): Promise<boolean> {
-    const lowest = a.last ? computeReplacementFees(this.#feePolicy, a.market, a.last, 0n) : computeInitialFees(this.#feePolicy, a.market, 0n)
+    const lowest = a.last ? lowestReplacementFees(this.#feePolicy, a.market, a.last) : computeInitialFees(this.#feePolicy, a.market, 0n)
     let refused = code
     if (lowest && lowest.maxFeePerGas < a.fees.maxFeePerGas) {
       const trial = { ...a, fees: lowest }
@@ -630,9 +630,9 @@ export class SignerEngine {
     if (method === 'native.transfer') {
       // 首签时余额必须足额；替换时可能已被浅重组带走一部分，只转还在的
       sent = minBigInt(amount, basis.sourceBalance) - cost
-      // 紧急替换只要付得起手续费就放行：坚持最小额会让旧签名永远占住 nonce，或流向已轮换的冷地址；什么都转不出才轮到自取消
-      if (salvage && sent <= 0n) throw new Rejection('UNECONOMIC', '余额扣除手续费后什么都转不出')
-      if (!salvage && sent < this.#policy.nativeMinSweep) throw new Rejection('BELOW_MINIMUM', '扣除手续费后低于最小归集额')
+      // R12 只看扣费前的数额，与看门狗计时的门槛是同一个：若要求扣费后仍不低于 T，刚过 T 的余额就一直计时却永远归集不了。
+      // 归集划不划算由 R13 把关；什么都转不出才轮到自取消
+      if (sent <= 0n) throw new Rejection('UNECONOMIC', '余额扣除手续费后什么都转不出')
       call.value = sent
     }
     // R13。补给会留在地址上供归集消耗，按全部花掉计算；清理与紧急救援的目的是释放 nonce 或改付新冷地址，不论是否划算
@@ -721,7 +721,7 @@ export class SignerEngine {
     })
     if (finalBalance === null) throw unfinalized()
     const { incoming, credited, signedOut } = await this.#flows.between(token.address, owner, startFinalBlock, Number(snap.number))
-    const settled = balance - incoming >= amount ? balance - incoming : balance - (await credited())
+    const settled = balance - incoming >= amount ? balance - incoming : balance - (await this.#read(this.#client, credited, token.address))
     // 结算时能拿来解释扣款的只有本系统签出的转出，所以这里必须先扣掉，也只扣这些
     if (settled < amount || settled > finalBalance - (await this.#read(this.#client, signedOut, token.address))) throw unfinalized()
     // 以上按高度读取，与钉死在快照上的余额未必同属一条链
@@ -836,9 +836,9 @@ export class SignerEngine {
     let ample: bigint | null
     if (!replaced) lowest = ample = await costOf(fees)
     else {
-      const bid = computeReplacementFees(this.#feePolicy, market, replaced, 0n)
-      lowest = bid && await costOf(bid)
-      const ceiling = maxBigInt(maxStep(replaced.maxFeePerGas), maxBigInt(fees.maxFeePerGas, bid?.maxFeePerGas ?? 0n))
+      const bid = lowestReplacementFees(this.#feePolicy, market, replaced)
+      lowest = await costOf(bid)
+      const ceiling = maxBigInt(maxStep(replaced.maxFeePerGas), maxBigInt(fees.maxFeePerGas, bid.maxFeePerGas))
       ample = lowest === null ? null : await costOf({ ...fees, maxFeePerGas: ceiling })
       // 再加价就超过单笔上限，而旧签名仍可上链时，只补旧签名自己需要的
       if (lowest === null && replaced.maxFeePerGas >= baseFee

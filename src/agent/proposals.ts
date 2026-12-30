@@ -19,9 +19,13 @@ export function tokenOf(o: Observation, asset: string): TokenView {
 /** 正常出价为 base fee 上涨预留的百分比。 */
 const HEADROOM_PCT = 25n
 
-/** 上次因价格被签名机拒绝；GAS_NOT_NEEDED 表示已有的原生币够付最低价，再按更高的价出就又会说不够。 */
-const PRICE_REJECTIONS: ReadonlySet<string | null> = new Set([
-  'COST_TOO_HIGH', 'TOPUP_TOO_LARGE', 'UNECONOMIC', 'BUDGET_EXCEEDED', 'RELAYER_UNDERFUNDED', 'BELOW_MINIMUM', 'GAS_NOT_NEEDED',
+/**
+ * 上次因价格被签名机拒绝，与 shared/recovery.ts 的 PRICE_CODES 一致，由测试锁定。另加 GAS_NOT_NEEDED：已有的原生币够付最低价，
+ * 再按更高的价出就又会说不够。NEEDS_GAS 同理：补气若仍按带余量的价出，可能因此补不成，两种提案就会轮流被拒、永远办不成。
+ */
+export const PRICE_REJECTIONS: ReadonlySet<string | null> = new Set([
+  'COST_TOO_HIGH', 'TOPUP_TOO_LARGE', 'UNECONOMIC', 'BUDGET_EXCEEDED', 'RELAYER_UNDERFUNDED', 'NEEDS_GAS', 'INSUFFICIENT_BALANCE',
+  'BELOW_MINIMUM', 'GAS_NOT_NEEDED',
 ])
 
 /**

@@ -5,7 +5,7 @@ import { LOCAL_CHAIN_ID } from '../shared/chain.ts'
 import { crashpoint } from '../shared/crashpoint.ts'
 import { buildReplacement, computeInitialFees, feePolicyOf, type Market } from '../shared/fees.ts'
 import { alert, errorMessage, log } from '../shared/log.ts'
-import { isRelayed, Rejection, type Asset, type Method, type Proposal, type SignerClient, type SignerStatus } from '../shared/protocol.ts'
+import { isRelayed, Rejection, type Asset, type Method, type Proposal, type Settlement, type SignerClient, type SignerStatus } from '../shared/protocol.ts'
 import { nonceSpent, openingBid, recoverSuspended, remedyFor, unaffordable, withoutHeadroom, type Signed } from '../shared/recovery.ts'
 import { STALE, staleReason } from '../shared/self-cancel.ts'
 import type { Config } from './config.ts'
@@ -40,15 +40,8 @@ export class Sweeper {
 
   /** plan 为 false 时只推进已有操作，不发起新的归集：扫块失败后，账本余额可能属于已被重组掉的分叉。 */
   async run(plan = true): Promise<void> {
-    const status = await this.#signer.status()
-    if (!status.destination) {
-      alert('no-destination', '签名机尚未设置冷地址，归集暂停')
-      return
-    }
-    if (!this.#store.observeDestinationNonce(status.destination.nonce)) {
-      alert('destination-rollback', '签名机的冷地址授权 nonce 倒退，疑似数据库被回滚，归集暂停', { nonce: status.destination.nonce })
-      return
-    }
+    const status = await this.#status()
+    if (!status) return
     // 先推进补气操作再推进归集操作：补气在当前轮结算后，同地址在途 erc20.transfer 可在同一轮立即加价替换
     const open = this.#store.operations('open').sort((a, b) => Number(b.method === 'gas.topUp') - Number(a.method === 'gas.topUp'))
     for (const op of open) {
@@ -77,7 +70,24 @@ export class Sweeper {
         blockedRelayer, blockedIndices: [...blockedIndices],
       })
     }
-    if (plan) await this.#plan(status, { blockedRelayer, blockedIndices: new Set([...blockedIndices, ...awaitingScan]) })
+    if (!plan) return
+    // 刚结清的操作已经释放敞口，照本轮开头的状态算会以为还占着
+    const now = await this.#status()
+    if (now) await this.#plan(now, { blockedRelayer, blockedIndices: new Set([...blockedIndices, ...awaitingScan]) })
+  }
+
+  /** 签名机的最新状态；没有可用的冷地址时告警并返回 null。 */
+  async #status(): Promise<SignerStatus | null> {
+    const status = await this.#signer.status()
+    if (!status.destination) {
+      alert('no-destination', '签名机尚未设置冷地址，归集暂停')
+      return null
+    }
+    if (!this.#store.observeDestinationNonce(status.destination.nonce)) {
+      alert('destination-rollback', '签名机的冷地址授权 nonce 倒退，疑似数据库被回滚，归集暂停', { nonce: status.destination.nonce })
+      return null
+    }
+    return status
   }
 
   /** 单个操作出错不影响其他操作；返回本操作是否执行成功。 */
@@ -195,25 +205,15 @@ export class Sweeper {
       return null
     } catch (err) {
       if (!(err instanceof Rejection) || err.code === 'INTERNAL') throw err
-      await this.#rejected(op, attempt, err)
+      this.#rejected(op, attempt, err)
       return err
     }
   }
 
   /** 这一版提案被拒后怎样处置它本身：可能已经签出的保留，其余撤下。 */
-  async #rejected(op: Operation, attempt: Attempt, err: Rejection): Promise<void> {
-    const { proposal } = attempt
-    if (err.code === 'DESTINATION_SUPERSEDED') {
-      const latest = await this.#signer.status()
-      if (!latest.destination) {
-        alert(`moved:${op.id}`, '冷地址已变更且当前无有效冷地址，等待处理', { id: op.id })
-        return
-      }
-      const next = buildReplacement(proposal, latest, await this.#market(), HEADROOM_PCT)
-      if (next) this.#store.addAttempt(next)
-      else alert(`moved:${op.id}`, '冷地址已变更但加价会超过策略上限，等待处理', { id: op.id })
-      return
-    }
+  #rejected(op: Operation, attempt: Attempt, err: Rejection): void {
+    // 这一版早已签给旧冷地址，由 #supersede 换签
+    if (err.code === 'DESTINATION_SUPERSEDED') return
     if (err.code === 'BUSY') {
       log.warn('签名机暂时无法处理，保留未决操作与当前 attempt 稍后重试', { id: op.id, attempt: attempt.attempt, reason: err.message })
       return
@@ -276,8 +276,49 @@ export class Sweeper {
   async #resume(op: Operation, attempt: Attempt, status: SignerStatus): Promise<void> {
     if (this.#awaitingTopUp(op) || this.#isBackedOff(op.id)) return
     const err = await this.#sign(op, attempt)
-    if (err && attempt.attempt > 0) await this.#unreplaced(op, attempt.proposal, err, status)
+    if (err?.code === 'DESTINATION_SUPERSEDED') await this.#supersede(op, attempt.proposal)
+    else if (err && attempt.attempt > 0) await this.#unreplaced(op, attempt.proposal, err, status)
     else if (err) this.#abandoned(op, err)
+  }
+
+  /** 崩溃前签名机已把这一版签给旧冷地址，本地却没有存下：用下一版改付当前冷地址。 */
+  async #supersede(op: Operation, last: Proposal): Promise<void> {
+    const status = await this.#signer.status()
+    if (!status.destination) return void alert(`moved:${op.id}`, '冷地址已变更且当前无有效冷地址，等待处理', { id: op.id })
+    const refused = await this.#replace(op, last, status, await this.#market())
+    if (refused) await this.#unreplaced(op, last, refused, status)
+    else if (refused === undefined) alert(`moved:${op.id}`, '冷地址已变更但加价会超过策略上限，等待处理', { id: op.id })
+  }
+
+  /** 用同一 nonce 加价替换 last，按 withoutHeadroom 出价；返回最后一次被拒的原因，成功为 null，策略不允许出价为 undefined。 */
+  async #replace(op: Operation, last: Proposal, status: SignerStatus, market: Market): Promise<Rejection | null | undefined> {
+    const refusals: (Rejection | null)[] = []
+    const code = await withoutHeadroom(HEADROOM_PCT, (pct) => buildReplacement(last, status, market, pct), async (next) => {
+      this.#store.addAttempt(next)
+      const refused = await this.#sign(op, this.#store.attempts(op.id).at(-1)!)
+      refusals.push(refused)
+      return refused?.code ?? null
+    })
+    return code === undefined ? undefined : refusals.at(-1)
+  }
+
+  /**
+   * 按签名机的结论结案。账本还没扫到结论所在的区块时原样不动并返回 false：成功与失败都一样，账上还是上链前的余额，
+   * 此时放开地址就会照过期余额重复发起。
+   */
+  #conclude(op: Operation, result: Extract<Settlement, { status: 'settled' | 'failed' }>, note = ''): boolean {
+    if (result.blockNumber > (this.#store.cursor()?.number ?? -1)) return false
+    if (result.status === 'settled') {
+      crashpoint('online:before-close')
+      this.#store.settle(op, result.hash, result.blockNumber, BigInt(result.received))
+      log.info(op.method === 'gas.topUp' ? '补 gas 完成' : '归集完成', { id: op.id, index: op.index, asset: op.asset, received: result.received, tx: result.hash })
+    } else {
+      this.#store.fail(op.id, `${note}${result.reason}`, result.blockNumber)
+      this.#store.backoff(op.index, op.asset)
+      alert(`failed:${op.id}`, '归集失败，退避后重试', { id: op.id, index: op.index, asset: op.asset, reason: result.reason })
+    }
+    this.#retryBackoff.delete(op.id)
+    return true
   }
 
   // ---- 跟踪 ----
@@ -289,23 +330,7 @@ export class Sweeper {
     if (attempts.every((a) => a.raw === null)) return this.#resume(op, last, status)
 
     const result = await this.#signer.settle(op.id)
-    if (result.status === 'settled') {
-      // 等账本也扫到该区块再关闭，否则会用过期余额重复发起
-      if (result.blockNumber > (this.#store.cursor()?.number ?? -1)) return
-      crashpoint('online:before-close')
-      this.#store.settle(op, result.hash, result.blockNumber, BigInt(result.received))
-      this.#retryBackoff.delete(op.id)
-      log.info(op.method === 'gas.topUp' ? '补 gas 完成' : '归集完成', { id: op.id, index: op.index, asset: op.asset, received: result.received, tx: result.hash })
-      return
-    }
-    if (result.status === 'failed') {
-      this.#store.fail(op.id, result.reason, result.blockNumber)
-      this.#store.backoff(op.index, op.asset)
-      this.#retryBackoff.delete(op.id)
-      alert(`failed:${op.id}`, '归集失败，退避后重试', { id: op.id, index: op.index, asset: op.asset, reason: result.reason })
-      return
-    }
-
+    if (result.status === 'settled' || result.status === 'failed') return void this.#conclude(op, result)
     if (result.status === 'suspended') {
       this.#store.suspend(op.id)
       this.#retryBackoff.delete(op.id)
@@ -337,17 +362,12 @@ export class Sweeper {
     if (ready && !this.#awaitingTopUp(op)) {
       const market = await this.#market()
       if (stale || market.baseFee > BigInt(last.proposal.maxFeePerGas) || Date.now() - last.createdAt >= this.#config.stuckAfterMs) {
-        const rejected: { by?: Rejection | null } = {}
-        const refused = await withoutHeadroom(HEADROOM_PCT, (pct) => buildReplacement(last.proposal, status, market, pct), async (next) => {
-          this.#store.addAttempt(next)
-          rejected.by = await this.#sign(op, this.#store.attempts(op.id).at(-1)!)
-          return rejected.by?.code ?? null
-        })
+        const refused = await this.#replace(op, last.proposal, status, market)
         if (this.#store.attempts(op.id).length > attempts.length) {
           this.#retryBackoff.delete(op.id)
           return
         }
-        if (rejected.by) await this.#unreplaced(op, last.proposal, rejected.by, status)
+        if (refused) await this.#unreplaced(op, last.proposal, refused, status)
         if ((stale || refused === undefined) && !this.#awaitingTopUp(op)) {
           alert(`${stale ?? 'stuck'}:${op.id}`, `${stale ? `${STALE[stale]}，停止广播旧签名` : '交易卡住，继续等待'}：${refused === undefined ? '加价会超过策略上限' : '替换交易未成功'}`, { id: op.id })
         }
@@ -373,11 +393,8 @@ export class Sweeper {
       const blocking = relayed || (last && activeSigned && parseTransaction(last.raw!).nonce! < parseTransaction(activeSigned.raw).nonce!)
       if (reopened || blocking) await this.#push(op, status)
       else log.warn('同地址已有活跃操作，跳过重播已挂起的旧签名', { id: op.id, method: op.method, index: op.index })
-    } else if (result.status === 'settled') {
-      if (result.blockNumber > (this.#store.cursor()?.number ?? -1)) return false
-      this.#store.settle(op, result.hash, result.blockNumber, BigInt(result.received))
-    } else if (result.status === 'failed') {
-      this.#store.fail(op.id, `重组后：${result.reason}`, result.blockNumber)
+    } else if (result.status === 'settled' || result.status === 'failed') {
+      return this.#conclude(op, result, '重组后：')
     } else if (result.status === 'suspended') {
       if (op.status !== 'suspended') {
         this.#store.suspend(op.id)

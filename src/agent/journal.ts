@@ -34,9 +34,16 @@ CREATE TABLE IF NOT EXISTS agent_rejections (
 ) STRICT;
 `
 
-/** 仅对由账户/链上状态导致的拒绝码设账户级退避；提案自身参数错误（如 BELOW_MINIMUM / DESTINATION_NOT_ALLOWED / METHOD_NOT_ALLOWED）绝不设退避，且仅在确定性调度路径显式启用，防止不可信 LLM 毒化退避压制 fallback。 */
+/**
+ * 下一轮原样重试也不会变的拒绝：确定性路径提出的归集遇到它们就退避，否则每轮重提，很快耗尽 R19 的全小时配额。
+ * 不在其列的，要么下一轮会换一种提案（NEEDS_GAS / GAS_NOT_NEEDED），要么是瞬态，要么是提案自身参数有错。
+ */
 const BACKOFF_CODES = new Set([
   'COOLDOWN',
+  'BELOW_MINIMUM',
+  'UNECONOMIC',
+  'COST_TOO_HIGH',
+  'INSUFFICIENT_BALANCE',
   'SIMULATION_FAILED',
   'EXPOSURE_EXCEEDED',
   'BUDGET_EXCEEDED',
@@ -46,14 +53,21 @@ const BACKOFF_CODES = new Set([
   'GAS_LIMIT_EXCEEDED',
 ])
 
+/** 与余额多少有关的拒绝：余额一变（新充值，或对账更正）就值得立即重试。 */
+const BALANCE_CODES = new Set(['INSUFFICIENT_BALANCE', 'BELOW_MINIMUM', 'UNECONOMIC'])
+/** 签名机确认该账户仍在冷却期时，隔这么久再问。 */
+const HOLD_SEC = 60
+
 export interface AccountRejection {
   code: string
   count: number
   /** 链上时间戳（秒），早于此时间时调度器跳过该 (idx, asset) 以避免耗尽 R19 配额。 */
   retryAfter: number
-  /** 被拒时该账户的余额快照（用于余额变动后立即解除 INSUFFICIENT_BALANCE / BELOW_MINIMUM 退避）。 */
+  /** 被拒时该账户的余额快照，见 BALANCE_CODES。 */
   balance: string | null
 }
+
+type Account = Pick<Proposal, 'index' | 'asset'>
 
 export type Status = 'open' | 'settled' | 'failed' | 'suspended' | 'rejected'
 
@@ -108,38 +122,60 @@ export class Journal extends Database {
     })
   }
 
-  /** 被明确拒绝的 attempt 从未产生签名，可以删除；操作若没有其他签名则整体关闭，仅在显式 recordBackoff=true（确定性调度路径）且命中账户状态拒绝码时记录退避。 */
-  reject(p: Proposal, code: string, options?: { nowSec?: number; balance?: string; recordBackoff?: boolean }): void {
+  /** 被明确拒绝的 attempt 从未产生签名，可以删除；操作若没有其他签名则整体关闭。退避由 backOff 另行记录。 */
+  reject(p: Proposal, code: string, nowSec = 0): void {
     this.transaction(() => {
       this.run('DELETE FROM agent_attempts WHERE id = ? AND attempt = ? AND raw IS NULL', p.id, p.attempt)
       this.run(
         `UPDATE agent_operations SET status = 'rejected', reason = ? WHERE id = ? AND NOT EXISTS (SELECT 1 FROM agent_attempts a WHERE a.id = agent_operations.id)`,
         code, p.id,
       )
-      if (!options?.recordBackoff) return this.noteRejection(p, code)
-      if (!BACKOFF_CODES.has(code)) return this.#setLastCode(p, code)
-      const prev = this.rejection(p.index, p.asset)
-      const count = prev && prev.code === code ? prev.count + 1 : 1
-      const delaySec = Math.min(1_200, 60 * (1 << Math.min(count - 1, 5)))
-      const retryAfter = options?.nowSec !== undefined ? options.nowSec + delaySec : 0
-      const balance = options?.balance ?? p.amount
-      this.run(
-        `INSERT INTO agent_rejections (idx, asset, code, count, retry_after, balance) VALUES (?, ?, ?, ?, ?, ?)
-         ON CONFLICT (idx, asset) DO UPDATE SET code = excluded.code, count = excluded.count, retry_after = excluded.retry_after, balance = excluded.balance`,
-        p.index, p.asset, code, count, retryAfter, balance,
-      )
+      this.noteRejection(p, code, nowSec)
     })
   }
 
-  /** 只更新供观测展示的最近拒绝码，不动任何意图；不可信提案绝不能覆写确定性路径已写入的退避。 */
-  noteRejection(p: Proposal, code: string): void {
-    if ((this.rejection(p.index, p.asset)?.retryAfter ?? 0) === 0) this.#setLastCode(p, code)
+  /** 确定性路径的提案最终被拒：值得等的按次数加倍退避，其余清掉旧退避。不可信提案绝不能走到这里，否则它能用必然被拒的提案压制 fallback。 */
+  backOff({ index, asset }: Account, code: string, nowSec: number, balance: bigint): void {
+    if (!BACKOFF_CODES.has(code)) return this.#setLastCode({ index, asset }, code)
+    const prev = this.rejection(index, asset)
+    const count = prev && prev.code === code ? prev.count + 1 : 1
+    this.#setBackoff({ index, asset }, code, count, nowSec + Math.min(1_200, 60 * (1 << Math.min(count - 1, 5))), balance)
   }
 
-  #setLastCode(p: Proposal, code: string): void {
+  /**
+   * 不可信提案的归集被签名机以 COOLDOWN 拒绝。这是签名机对该账户的陈述，换谁来提都一样，所以可以采信；
+   * 但时长固定、不随次数加倍，也不缩短确定性路径已有的退避。
+   */
+  hold({ index, asset }: Account, nowSec: number, balance: bigint): void {
+    const prev = this.rejection(index, asset)
+    if ((prev?.retryAfter ?? 0) < nowSec + HOLD_SEC) this.#setBackoff({ index, asset }, 'COOLDOWN', prev?.count ?? 0, nowSec + HOLD_SEC, balance)
+  }
+
+  /** 该账户在观测里的最近拒绝与仍然有效的退避。 */
+  standing(index: number, asset: string, balance: bigint, nowSec: number): { lastRejection: string | null; retryAfter: string | null } {
+    const r = this.rejection(index, asset)
+    const moved = r !== null && BALANCE_CODES.has(r.code) && r.balance !== null && r.balance !== balance.toString()
+    return { lastRejection: r?.code ?? null, retryAfter: r && !moved && r.retryAfter > nowSec ? new Date(r.retryAfter * 1000).toISOString() : null }
+  }
+
+  #setBackoff({ index, asset }: Account, code: string, count: number, retryAfter: number, balance: bigint): void {
+    this.run(
+      `INSERT INTO agent_rejections (idx, asset, code, count, retry_after, balance) VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT (idx, asset) DO UPDATE SET code = excluded.code, count = excluded.count, retry_after = excluded.retry_after, balance = excluded.balance`,
+      index, asset, code, count, retryAfter, balance.toString(),
+    )
+  }
+
+  /** 只更新供观测展示的最近拒绝码，不动任何意图；不可信提案绝不能覆写仍然有效的退避。 */
+  noteRejection(p: Proposal, code: string, nowSec = 0): void {
+    if ((this.rejection(p.index, p.asset)?.retryAfter ?? 0) <= nowSec) this.#setLastCode(p, code)
+  }
+
+  #setLastCode(p: Account, code: string): void {
     this.run(
       `INSERT INTO agent_rejections (idx, asset, code, count, retry_after, balance) VALUES (?, ?, ?, 0, 0, NULL)
-       ON CONFLICT (idx, asset) DO UPDATE SET code = excluded.code, count = 0, retry_after = 0, balance = NULL`,
+       ON CONFLICT (idx, asset) DO UPDATE SET
+         count = CASE WHEN code = excluded.code THEN count ELSE 0 END, code = excluded.code, retry_after = 0, balance = NULL`,
       p.index, p.asset, code,
     )
   }

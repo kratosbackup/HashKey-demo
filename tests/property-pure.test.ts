@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { getAddress, parseGwei, type Address } from 'viem'
-import { backedOff, batch, candidates, nearSla, sweepsInFlight, unsweptOf } from '../src/agent/proposals.ts'
+import { backedOff, batch, candidates, nearSla, PRICE_REJECTIONS, sweepsInFlight, unsweptOf } from '../src/agent/proposals.ts'
 import { starvedBy } from '../src/agent/service.ts'
 import type { Observation } from '../src/agent/types.ts'
-import { checkFees, computeInitialFees, computeReplacementFees, type FeePolicy } from '../src/shared/fees.ts'
+import { checkFees, computeInitialFees, computeReplacementFees, lowestReplacementFees, maxStep, minBump, type FeePolicy, type Market, type Previous } from '../src/shared/fees.ts'
 import type { Fees } from '../src/shared/chain.ts'
 import type { Proposal } from '../src/shared/protocol.ts'
-import { withoutHeadroom } from '../src/shared/recovery.ts'
+import { PRICE_CODES, withoutHeadroom } from '../src/shared/recovery.ts'
 import { conserved, countLogs, transferKey, type Claim, type Party } from '../src/signer/allocation.ts'
 import { Random, seeds } from './fuzz.ts'
 
@@ -209,3 +209,82 @@ test('守恒核对：几十份数额各异、新旧冷地址都有日志的授�
     assert.ok(Date.now() - start < 1_000)
   }
 })
+
+test('价格类拒绝码：沙箱里的调度器与两个驱动用同一张表，任何一方漏掉一种，提案就会轮流被拒、永远办不成', () => {
+  assert.deepEqual([...PRICE_REJECTIONS].sort(), [...PRICE_CODES, 'GAS_NOT_NEEDED'].sort())
+})
+
+for (const seed of seeds(3)) {
+  test(`最低合法出价：费率准入放行的每一种替换，签名机都给得出一个同样放行且不更贵的最低价，base fee 高于上限时也不例外，种子 ${seed}`, () => {
+    const random = new Random(seed)
+    let [spiked, admitted] = [0, 0]
+    for (let i = 0; i < CASES * 5; i++) {
+      const gwei = (min: number, max: number) => parseGwei((min + random.next() * (max - min)).toFixed(9))
+      const policy: FeePolicy = {
+        feeCap: gwei(5, 80), tipCap: gwei(0.1, 5),
+        baseMultiplier: random.chance(0.7) ? BigInt(random.int(1, 4)) : undefined, baseBuffer: random.chance(0.7) ? gwei(5, 25) : undefined,
+      }
+      const cap = Number(policy.feeCap) / 1e9
+      const last = { maxFeePerGas: gwei(0.2 * cap, 1.3 * cap), maxPriorityFeePerGas: gwei(0, 0.2 * cap) }
+      const market: Market = { baseFee: gwei(0.1 * cap, random.chance(0.6) ? 2 * cap : cap), marketTip: gwei(0, 6) }
+      const previous: Previous = { fees: last, selfCancel: random.chance(0.2), coldMoved: random.chance(0.3), expiredAuth: random.chance(0.1) }
+      const passes = (fees: Fees) => {
+        if (fees.maxPriorityFeePerGas > fees.maxFeePerGas) return false
+        try {
+          checkFees(policy, market, { attempt: 1, fees, last: previous, cancelNeeded: false })
+          return true
+        } catch {
+          return false
+        }
+      }
+      const lowest = lowestReplacementFees(policy, market, last)
+      const over = market.baseFee > policy.feeCap
+      const [floor, tipFloor] = [minBump(last.maxFeePerGas), minBump(last.maxPriorityFeePerGas)]
+      assert.ok(lowest.maxFeePerGas >= floor && lowest.maxPriorityFeePerGas >= tipFloor, '满足 +10% 加价')
+      const tipCap = policy.tipCap
+      const grid = [floor, maxStep(last.maxFeePerGas), policy.feeCap, market.baseFee, market.baseFee + tipCap, market.baseFee + tipFloor, lowest.maxFeePerGas, lowest.maxFeePerGas - 1n]
+        .flatMap((maxFeePerGas) => [tipFloor, maxStep(last.maxPriorityFeePerGas), tipCap, market.marketTip, lowest.maxPriorityFeePerGas]
+          .map((maxPriorityFeePerGas) => ({ maxFeePerGas, maxPriorityFeePerGas })))
+        .filter((f) => f.maxFeePerGas >= floor && f.maxPriorityFeePerGas >= tipFloor)
+      for (const fees of grid.filter(passes)) {
+        admitted++
+        if (over) {
+          spiked++
+          assert.ok(lowest.maxFeePerGas <= fees.maxFeePerGas, `存在更低的合法价 ${JSON.stringify({ policy, market, previous, fees, lowest }, (_, v) => (typeof v === 'bigint' ? String(v) : v))}`)
+        }
+        // 抬价被拒后换成最低价再试，前提是这个价本身过得了准入
+        if (lowest.maxFeePerGas < fees.maxFeePerGas) {
+          // 手续费只由 maxFeePerGas 决定；没有固定缓冲的策略里，R8b 的上限随小费抬高，这时配上同样的小费（不超过单价本身）
+          assert.ok(passes(lowest) || passes({ ...lowest, maxPriorityFeePerGas: fees.maxPriorityFeePerGas < lowest.maxFeePerGas ? fees.maxPriorityFeePerGas : lowest.maxFeePerGas }), `最低价过不了准入 ${JSON.stringify({ policy, market, previous, fees, lowest }, (_, v) => (typeof v === 'bigint' ? String(v) : v))}`)
+        }
+      }
+    }
+    assert.ok(spiked > CASES / 10 && admitted > CASES, `${spiked} / ${admitted}`)
+  })
+}
+
+for (const seed of seeds(3)) {
+  test(`拖延判定（原生币）：没用完的手续费退回后仍不低于 T 的都会被判出，全额归集从不误判，种子 ${seed}`, () => {
+    const random = new Random(seed)
+    const T = 30_000_000_000_000_000n
+    let trapped = 0
+    for (let i = 0; i < CASES; i++) {
+      const balance = T * 2n + BigInt(random.int(0, 1_000_000_000)) * 1_000_000_000n
+      const maxFeePerGas = parseGwei(String(random.int(1, 50)))
+      const o = {
+        now: new Date(0).toISOString(), sla: { maxHours: 12, warnHours: 9 }, pending: [],
+        tokens: [{ asset: 'native', threshold: T.toString(), maxUnverified: null, paused: false }],
+        accounts: [{ index: 0, asset: 'native', balance: balance.toString(), ageHours: 8.5, busy: false }],
+      } as unknown as Observation
+      const sweep = (amount: bigint) => [{ index: 0, asset: 'native', method: 'native.transfer', amount: amount.toString(), maxFeePerGas: maxFeePerGas.toString() } as unknown as Proposal]
+      assert.deepEqual(starvedBy(o, sweep(balance)), [])
+      const left = T - BigInt(random.int(1, 21_000)) * maxFeePerGas
+      // 实际只花掉一部分手续费，其余退回
+      const refund = (21_000n * maxFeePerGas * BigInt(random.int(0, 100))) / 100n
+      if (left + refund < T) continue
+      trapped++
+      assert.deepEqual(starvedBy(o, sweep(balance - left)), [0])
+    }
+    assert.ok(trapped > CASES / 10, `${trapped}`)
+  })
+}

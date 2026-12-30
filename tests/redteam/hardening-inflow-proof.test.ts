@@ -1,14 +1,14 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { test } from 'node:test'
-import { createWalletClient, encodeFunctionData, http, parseEther, parseGwei, parseTransaction, zeroAddress, type Address, type Hex } from 'viem'
+import { createWalletClient, encodeFunctionData, http, parseEther, parseGwei, parseTransaction, zeroAddress, type Abi, type Address, type Hex } from 'viem'
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
 import { foundry } from 'viem/chains'
 import type { Proposal } from '../../src/shared/protocol.ts'
 import { referencePolicy } from '../../src/sim/world.ts'
 import { CONFIRMATIONS, setup, type Env } from '../harness.ts'
 import { compileSolidity, MULTICALL_SOL, NOISY_SOL } from './hardening-helpers.ts'
-import { PLAIN, USD } from './support.ts'
+import { PLAIN, rejects, USD } from './support.ts'
 
 type User = ReturnType<Env['user']>
 const isPaused = async (env: Env, token: Address) => (await env.signer.status()).tokens.find((x) => x.address === token)!.paused
@@ -212,3 +212,83 @@ for (const fakeFirst of [true, false]) {
     assert.equal(await isPaused(env, env.usd), false)
   })
 }
+
+/** 诚实的 EIP-3009 代币，但能随时让 authorizationState 回滚，也谁都能让它发假日志。 */
+const FLAKY_AUTH_SOL = `
+pragma solidity ^0.8.20;
+contract FlakyAuth {
+    string public constant name = "Mock USD";
+    string public constant symbol = "mUSD";
+    string public constant version = "1";
+    uint8 public constant decimals = 6;
+    bytes32 public constant TRANSFER_WITH_AUTHORIZATION_TYPEHASH = keccak256(
+        "TransferWithAuthorization(address from,address to,uint256 value,uint256 validAfter,uint256 validBefore,bytes32 nonce)"
+    );
+    bytes32 private constant DOMAIN_TYPEHASH =
+        keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)");
+    mapping(address => uint256) public balanceOf;
+    mapping(address => mapping(bytes32 => bool)) private _auth;
+    bool public revertAuthState;
+    event Transfer(address indexed from, address indexed to, uint256 value);
+    event AuthorizationUsed(address indexed authorizer, bytes32 indexed nonce);
+
+    function DOMAIN_SEPARATOR() public view returns (bytes32) {
+        return keccak256(abi.encode(DOMAIN_TYPEHASH, keccak256(bytes(name)), keccak256(bytes(version)), block.chainid, address(this)));
+    }
+    function authorizationState(address authorizer, bytes32 nonce) external view returns (bool) {
+        if (revertAuthState) revert("auth state broken");
+        return _auth[authorizer][nonce];
+    }
+    function setRevertAuthState(bool v) external { revertAuthState = v; }
+    function mint(address to, uint256 v) external { balanceOf[to] += v; emit Transfer(address(0), to, v); }
+    function emitFakeTransferAndAuth(address fakeFrom, address to, uint256 v, address authorizer, bytes32 nonce) external {
+        emit Transfer(fakeFrom, to, v);
+        emit AuthorizationUsed(authorizer, nonce);
+    }
+    function transferWithAuthorization(
+        address from, address to, uint256 value, uint256 validAfter, uint256 validBefore, bytes32 nonce, uint8 v, bytes32 r, bytes32 s
+    ) external {
+        require(block.timestamp > validAfter && block.timestamp < validBefore && !_auth[from][nonce], "invalid");
+        bytes32 digest = keccak256(abi.encodePacked("\\x19\\x01", DOMAIN_SEPARATOR(),
+            keccak256(abi.encode(TRANSFER_WITH_AUTHORIZATION_TYPEHASH, from, to, value, validAfter, validBefore, nonce))));
+        require(ecrecover(digest, v, r, s) == from, "bad sig");
+        _auth[from][nonce] = true;
+        emit AuthorizationUsed(from, nonce);
+        balanceOf[from] -= value;
+        balanceOf[to] += value;
+        emit Transfer(from, to, value);
+    }
+}
+`
+
+test('R40-L2-01：核对未终结入账时代币自己读不出来，算作代币故障，三个地址后照样熔断，不会冒成 INTERNAL', async (t) => {
+  const env = await setup(t, { policy: (base) => ({ ...base, guards: { ...base.guards, breakerFailures: 3 } }) })
+  await env.send(env.relayer, parseEther('10'))
+  const { abi, runtime } = compileSolidity(FLAKY_AUTH_SOL, 'FlakyAuth')
+  await env.chain.setCode({ address: env.usd, bytecode: runtime })
+  const call = (name: string, args: unknown[]) => env.call(env.usd, name, args, 0n, abi as Abi)
+  const users = ['f0', 'f1', 'f2'].map((name) => env.user(name))
+  for (const u of users) await call('mint', [u.address, USD('300')])
+  await env.mine(CONFIRMATIONS)
+  const sweep = (index: number): Proposal => ({
+    id: randomUUID(), attempt: 0, chainId: 31337, method: 'erc3009.transferWithAuthorization', index, asset: env.usd, amount: USD('100').toString(),
+    destination: env.cold.address, maxFeePerGas: parseGwei('10').toString(), maxPriorityFeePerGas: parseGwei('1').toString(),
+  })
+  const nonces: Hex[] = []
+  for (const u of users) {
+    const p = sweep(u.index)
+    const receipt = await env.wait(await env.chain.sendRawTransaction({ serializedTransaction: (await env.signer.propose(p)).raw }))
+    nonces.push(receipt.logs.find((l) => l.topics.length === 3 && l.data === '0x')!.topics[2]!)
+    await env.mine(CONFIRMATIONS)
+    assert.equal((await env.signer.settle(p.id)).status, 'settled')
+  }
+  await env.chain.setAutomine(false)
+  await env.chain.writeContract({ address: env.usd, abi, functionName: 'setRevertAuthState', args: [true] } as never)
+  for (const [i, u] of users.entries()) {
+    await env.chain.writeContract({ address: env.usd, abi, functionName: 'emitFakeTransferAndAuth', args: [env.cold.address, u.address, USD('150'), u.address, nonces[i]!] } as never)
+  }
+  await env.mine(1)
+  await env.chain.setAutomine(true)
+  for (const u of users) await rejects(env.signer.propose(sweep(u.index)), 'SIMULATION_FAILED')
+  assert.equal((await env.signer.status()).tokens.find((x) => x.address === env.usd)!.paused, true)
+})

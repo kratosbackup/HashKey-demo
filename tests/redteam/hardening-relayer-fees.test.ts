@@ -2344,7 +2344,7 @@ test('R29-F7：base fee 49.5 gwei 且最小小费越过上限时，替换出价�
   assert.ok((await env.signer.propose(next)).raw)
 })
 
-test('RT29-04：冷地址轮换后，0.03005 ETH 的在途归集可以改付新地址；首签与非紧急替换仍严守最小额', async (t) => {
+test('RT29-04：0.03005 ETH 扣费后不足 T，首签、非紧急替换与冷地址轮换后的改付一律受理；扣费前就不足 T 的首签仍拒绝', async (t) => {
   const env = await setup(t, { policy: (base) => referencePolicy(base, { guards: strictGuards }) })
   const [rotated, routine, tiny] = [env.user('rotated'), env.user('routine'), env.user('tiny')]
   const amount = parseEther('0.03005')
@@ -2355,13 +2355,12 @@ test('RT29-04：冷地址轮换后，0.03005 ETH 的在途归集可以改付新�
     destination: env.cold.address, maxFeePerGas: parseGwei(maxFee).toString(), maxPriorityFeePerGas: parseGwei(tip).toString(), ...overrides,
   })
   await atBaseFee(env, '1')
-  await rejects(env.signer.propose(native(tiny.index, '4', '1')), 'BELOW_MINIMUM', '首签')
+  await rejects(env.signer.propose(native(tiny.index, '4', '1', { amount: (parseEther('0.03') - 1n).toString() })), 'BELOW_MINIMUM', '首签')
+  assert.ok((await env.signer.propose(native(tiny.index, '4', '1'))).raw)
   const steady = native(routine.index, '2', '1')
   await env.signer.propose(steady)
-  await rejects(
-    env.signer.propose({ ...steady, attempt: 1, maxFeePerGas: parseGwei('4').toString(), maxPriorityFeePerGas: parseGwei('1.5').toString() }),
-    'BELOW_MINIMUM', '非紧急替换',
-  )
+  const bumped = await env.signer.propose({ ...steady, attempt: 1, maxFeePerGas: parseGwei('4').toString(), maxPriorityFeePerGas: parseGwei('1.5').toString() })
+  assert.equal(parseTransaction(bumped.raw).value, amount - 21_000n * parseGwei('4'))
 
   const moving = native(rotated.index, '2', '1')
   await env.signer.propose(moving)

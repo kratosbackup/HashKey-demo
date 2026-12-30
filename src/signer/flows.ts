@@ -11,7 +11,10 @@ export type FullBlock = Awaited<ReturnType<typeof fullBlock>>
 type BlockRef = Pick<FullBlock, 'hash' | 'parentHash'>
 type LoggedTransfer = Transfer & { hash: Hash }
 
-/** 一个区块里确实执行了的一份本系统交付。claims 是与日志逐字段吻合的可能去向，多于一个时由调用方决定采信哪个。 */
+/**
+ * 一个区块里确实执行了的一份本系统交付。claims 是与日志逐字段吻合的可能去向，多于一个时由调用方决定采信哪个。
+ * authorized 表示走的是 EIP-3009 授权；false 是充值地址自己发出的 transfer，signedOutflow 已从 calldata 计入。
+ */
 export interface Executed extends Party { key: string }
 
 /** 一段区间内有 Transfer 日志可查的收支；自转不算。 */
@@ -184,11 +187,13 @@ export function deliveryKey(op: Operation, from: Address, hash: Hash): string {
 
 /**
  * owner 在一个区块里由本系统签出的转出，系统里唯一的口径：
- * 本人签名直接调用 transfer 的数额，加上 authorized 里本区块执行的授权数额。都不超过签名数额，也都要有日志。
+ * 本人签名直接调用 transfer 的数额，加上 authorized 里本区块执行的授权数额。都不超过签名数额，也都要有付给签名所写收款地址的日志。
  */
 export function signedOutflow(token: Address, owner: Address, block: FullBlock, transfers: LoggedTransfer[], authorized: Transfer[]): bigint {
-  const direct = block.transactions.filter((tx) => sameAddress(tx.from, owner)).map((tx) =>
-    clamp(signedTransfer(tx, token), total(transfers.filter((t) => t.hash === tx.hash && sameAddress(t.from, owner)))))
+  const direct = block.transactions.filter((tx) => sameAddress(tx.from, owner)).map((tx) => {
+    const signed = signedTransfer(tx, token)
+    return signed ? clamp(signed.value, total(transfers.filter((t) => t.hash === tx.hash && sameAddress(t.from, owner) && sameAddress(t.to, signed.to)))) : 0n
+  })
   return sum(direct) + total(authorized.filter((t) => sameAddress(t.from, owner)))
 }
 
@@ -214,13 +219,13 @@ export function transfersIn(token: Address, logs: Log[]): LoggedTransfer[] {
     .map((l) => ({ ...l.args, hash: l.transactionHash! }))
 }
 
-/** 发送者签名直接调用代币 transfer 的数额，其余一律为 0：转出是否合法只认签过名的 calldata，不认代币自己写的日志。 */
-function signedTransfer(tx: FullBlock['transactions'][number], token: Address): bigint {
-  if (!sameAddress(tx.to, token)) return 0n
+/** 发送者签名直接调用代币 transfer 的去向与数额，其余一律为 null：转出是否合法只认签过名的 calldata，不认代币自己写的日志。 */
+function signedTransfer(tx: FullBlock['transactions'][number], token: Address): Pick<Transfer, 'to' | 'value'> | null {
+  if (!sameAddress(tx.to, token)) return null
   try {
     const { functionName, args } = decodeFunctionData({ abi: erc20Abi, data: tx.input })
-    return functionName === 'transfer' ? args[1] : 0n
+    return functionName === 'transfer' ? { to: args[0], value: args[1] } : null
   } catch {
-    return 0n
+    return null
   }
 }

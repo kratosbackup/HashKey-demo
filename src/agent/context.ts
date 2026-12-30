@@ -86,23 +86,13 @@ export class ContextBuilder {
         const isBusy = busy.has(index)
         // 未达最小归集门槛 T 且无在途操作的粉尘账户不会被签名机受理，不纳入观测以防粉尘攻击膨胀上下文
         if (since === null && !isBusy) continue
-        const rej = this.#journal.rejection(index, token.asset)
         const nowSec = Number(block.timestamp)
-        // 对 INSUFFICIENT_BALANCE / BELOW_MINIMUM，若余额已变动（如对账更新或新充值）则立即解除退避
-        const balanceChanged = rej !== null
-          && (rej.code === 'INSUFFICIENT_BALANCE' || rej.code === 'BELOW_MINIMUM')
-          && rej.balance !== null
-          && rej.balance !== balance.toString()
-        const retryAfter = rej && !balanceChanged && rej.retryAfter > nowSec
-          ? new Date(rej.retryAfter * 1000).toISOString()
-          : null
         accounts.push({
           index, address, asset: token.asset, balance: balance.toString(),
           ageHours: since === null ? null : Math.max(0, nowSec - (await this.#timestamp(since))) / 3600,
           nativeBalance: this.#ledger.balance(index, 'native').toString(),
           busy: isBusy,
-          lastRejection: rej?.code ?? null,
-          retryAfter,
+          ...this.#journal.standing(index, token.asset, balance, nowSec),
         })
       }
     }

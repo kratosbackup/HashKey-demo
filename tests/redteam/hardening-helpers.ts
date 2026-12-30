@@ -14,9 +14,10 @@ export async function rpcProxy(t: TestContext, env: Env, before: Before): Promis
   const proxy = await listenLocal(async (req, res) => {
     const body = await readJson(req, 1_000_000) as { id: unknown; method: string; params?: unknown[] }
     const answer = await before(body.method, body.params ?? [])
-    const reply = answer
-      ? JSON.stringify({ jsonrpc: '2.0', id: body.id, ...answer })
-      : await (await fetch(env.rpcUrl, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })).text()
+    const upstream = () => fetch(env.rpcUrl, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }).then((r) => r.text())
+    // 用例收尾时 Anvil 先停：上游断开就照样断开，不留下未捕获的异常
+    const reply = answer ? JSON.stringify({ jsonrpc: '2.0', id: body.id, ...answer }) : await upstream().catch(() => null)
+    if (reply === null) return void res.destroy()
     res.writeHead(200, { 'content-type': 'application/json' }).end(reply)
   })
   t.after(proxy.close)

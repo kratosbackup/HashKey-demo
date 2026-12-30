@@ -327,7 +327,7 @@ export class Settler {
     const whole = await this.#balanced(token, block, seen, {
       logs: blockLogs, payers, executed,
       own: {
-        key: deliveryKey(op, from, receipt.transactionHash), authorized: op.authNonce !== null,
+        key: deliveryKey(op, from, receipt.transactionHash),
         claims: [{ ...own, log: blockLogKey({ ...own, hash: receipt.transactionHash }) }],
       },
     })
@@ -372,29 +372,30 @@ export class Settler {
    * 收款地址只核对付给它的交付：旧冷地址恰好在同一区块被它的主人搬空，不是代币的错。
    */
   async #balanced(token: Address, block: FullBlock, { start, end }: Observed, { logs, payers, executed, own }: {
-    logs: Log[]; payers: Address[]; executed: Executed[]; own: Executed
+    logs: Log[]; payers: Address[]; executed: Executed[]; own: Pick<Executed, 'key' | 'claims'>
   }): Promise<{ overdebited: boolean } | null> {
     const transfers = transfersIn(token, logs)
     const changeOf = this.#flows.changes(token, block)
     const from = start.owner as Address
-    // 正在核对的这一笔固定为它所声称的去向
-    const parties = [own, ...executed.filter((e) => e.key !== own.key)]
-    /** 余额变化加回本人直接签出的转出；被裁剪的历史改由签发基准核对，不可读的余额已按多扣处理。 */
-    const kept = (owner: Address): bigint | null => {
+    // 正在核对的这一笔固定为它所声称的去向。充值地址的减少一律要由这里的交付来解释，不分直接转账还是授权
+    const parties = [own, ...executed.filter((e) => e.key !== own.key)].map(({ claims }): Party => ({ authorized: true, claims }))
+    /** 余额的净变化；被裁剪的历史改由签发基准核对，不可读的余额已按多扣处理。 */
+    const changed = (owner: Address): bigint | null => {
       const [was, now] = [balanceIn(start, owner), balanceIn(end, owner)]
-      return typeof was === 'bigint' && typeof now === 'bigint' ? now - was + signedOutflow(token, owner, block, transfers, []) : null
+      return typeof was === 'bigint' && typeof now === 'bigint' ? now - was : null
     }
     const incoming = (owner: Address) => total(transfers.filter((t) => sameAddress(t.to, owner)))
 
     const owed = new Map<string, bigint>()
     for (const payer of [from, ...payers]) {
-      const left = kept(payer)
+      const left = changed(payer)
       if (left === null || left >= incoming(payer)) continue
       owed.set(lower(payer), minOf(incoming(payer), sum([...(await provenIncome(payer, transfers, changeOf)).values()])) - left)
     }
     const rooms = new Map<string, { room: bigint; proven: Map<string, bigint> }>()
     for (const cold of distinct(parties.flatMap((p) => p.claims.map((c) => c.to)))) {
-      const left = kept(cold)!
+      // 冷地址的主人自己签出的转出不是代币的错，加回来再算它的实收
+      const left = changed(cold)! + signedOutflow(token, cold, block, transfers, [])
       const claimed = incoming(cold)
       const proven = left >= claimed ? new Map<string, bigint>() : await provenIncome(cold, transfers, changeOf)
       const room = minOf(left, claimed) - sum([...proven.values()])

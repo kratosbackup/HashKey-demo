@@ -56,7 +56,7 @@ export async function remedyFor(
 }
 
 /** 与出价高低有关的拒绝：手续费、补气额或预算装不下，地址上的原生币不够付，或扣掉手续费后剩得太少。 */
-const PRICE_CODES: ReadonlySet<string> = new Set<RejectionCode>([
+export const PRICE_CODES: ReadonlySet<string> = new Set<RejectionCode>([
   'COST_TOO_HIGH', 'TOPUP_TOO_LARGE', 'UNECONOMIC', 'BUDGET_EXCEEDED', 'RELAYER_UNDERFUNDED', 'NEEDS_GAS', 'INSUFFICIENT_BALANCE',
   'BELOW_MINIMUM',
 ])
@@ -123,10 +123,9 @@ export async function recoverSuspended(
   }
 
   if (asset === 'native') {
-    // 余额够常规归集时，它会用同一个 nonce 覆盖旧签名，不必多花一笔清理；旧签名若付往已轮换的冷地址，则要抢在下一笔充值之前作废。
-    // 带金额的转账比清理多几个字节的 L1 费用：按清理的费用判断，余额恰好落在两者之间时会一直等一笔发不出去的归集
-    const minimum = BigInt(status.nativeMinSweep) + (await plainTransferCost(client, cold, mined, lowest, native))
-    return native >= minimum && !(await staleReason(proposal, raw, status, 0)) ? null : cleanup()
+    // 余额够常规归集（门槛与签名机的 R12 相同）时，它会用同一个 nonce 覆盖旧签名，不必多花一笔清理；
+    // 旧签名若付往已轮换的冷地址，则要抢在下一笔充值之前作废
+    return native >= BigInt(status.nativeMinSweep) && !(await staleReason(proposal, raw, status, 0)) ? null : cleanup()
   }
   // 前面留有空洞，或代币已不能再碰：只剩清理一途
   if (nonce > mined || paused(status, asset) || (await held(client, asset, sender)) < own.amount) return cleanup()

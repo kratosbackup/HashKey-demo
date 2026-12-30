@@ -9,7 +9,7 @@ import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
 import { Dispatcher } from '../../src/agent/dispatcher.ts'
 import { Journal } from '../../src/agent/journal.ts'
 import { Sources } from '../../src/online/sources.ts'
-import { OP_GAS_PRICE_ORACLE, rollupFee } from '../../src/shared/chain.ts'
+import { OP_GAS_PRICE_ORACLE } from '../../src/shared/chain.ts'
 import type { Method, Proposal } from '../../src/shared/protocol.ts'
 import { recoverSuspended } from '../../src/shared/recovery.ts'
 import { isSelfCancelRaw } from '../../src/shared/self-cancel.ts'
@@ -413,7 +413,7 @@ test('R37-L1-F1：紧急情况下 relayer 已补不起气，同一笔替换改�
   assert.equal(await isSelfCancelRaw(raw), true)
 })
 
-test('R37：OP Stack 上挂起的原生币归集，余额恰好落在「够清理」与「够归集」之间时先清理，不干等一笔发不出去的归集', async (t) => {
+test('R37：OP Stack 上挂起的原生币归集，不足 T 就先清理，恰好为 T 就留给常规归集，而那时常规归集确实签得出来，两者之间没有夹缝', async (t) => {
   const env = await setup(t, { policy: policy() })
   const { runtime } = compileSolidity(BYTE_LENGTH_ORACLE_SOL, 'ByteLengthOracle')
   await env.chain.setCode({ address: OP_GAS_PRICE_ORACLE, bytecode: runtime })
@@ -424,10 +424,6 @@ test('R37：OP Stack 上挂起的原生币归集，余额恰好落在「够清�
   const { raw } = await env.signer.propose(p)
   const status = await env.signer.status()
   const fees = { maxFeePerGas: parseGwei('5'), maxPriorityFeePerGas: parseGwei('1') }
-  const cost = async (to: `0x${string}`, value: bigint) =>
-    21_000n * fees.maxFeePerGas + (await rollupFee(env.chain as never, { nonce: 0, to, value, data: '0x', gas: 21_000n, ...fees }))
-  const [clean, full] = [await cost(user.address, 0n), await cost(env.cold.address, 0xffffffffffffffn)]
-  assert.ok(full > clean, '前提：带金额的转账 L1 费用更高')
   const attempt = async (value: bigint) => {
     await env.chain.setBalance({ address: user.address, value })
     const started: string[] = []
@@ -438,8 +434,12 @@ test('R37：OP Stack 上挂起的原生币归集，余额恰好落在「够清�
     return started
   }
   const minimum = BigInt(status.nativeMinSweep)
-  assert.deepEqual(await attempt(minimum + (clean + full) / 2n), ['native.transfer:0'])
-  assert.deepEqual(await attempt(minimum + full + parseEther('0.001')), [], '够常规归集时由它覆盖旧签名')
+  assert.deepEqual(await attempt(minimum - 1n), ['native.transfer:0'])
+  assert.deepEqual(await attempt(minimum), [], '够常规归集时由它覆盖旧签名')
+  const exact = env.user('exact')
+  await env.send(exact.address, minimum)
+  await mineAt(env, '2')
+  assert.ok((await env.signer.propose(propose(env, exact, 'native.transfer', { amount: minimum.toString() }))).raw)
 })
 
 test('R37-L1-F3：代币已熔断时，补气只能补给自取消，不能退回去替它凑足旧转账的手续费', async (t) => {

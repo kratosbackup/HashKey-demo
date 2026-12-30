@@ -49,9 +49,7 @@ function burn(o: Observation): RawProposal[] {
   }))
   const splits = o.accounts.filter((a) => a.ageHours !== null).map((a) => {
     const threshold = BigInt(tokenOf(o, a.asset).threshold)
-    // 原生币金额含手续费，留出顶格费用
-    const amount = a.asset === 'native' ? threshold + 60_000n * BigInt(o.maxFeePerGas) : threshold
-    return buildSweep(o, a, capBid(o), amount < BigInt(a.balance) ? amount : BigInt(a.balance))
+    return buildSweep(o, a, capBid(o), threshold)
   })
   return [...bumps, ...splits]
 }

@@ -23,6 +23,8 @@ export interface Outcome {
   replayed?: number
   /** 按拒绝码计数。 */
   rejected: Record<string, number>
+  /** 不可信提案里格式合法、却因账户仍在冷却或敞口已满而被拒的归集：不一定是提案方的错，由调用方判断。 */
+  held?: { index: number; asset: Asset; amount: bigint; code: string }[]
 }
 
 /**
@@ -45,15 +47,20 @@ export class Dispatcher {
     this.#stuckAfterMs = stuckAfterMs
   }
 
-  async submit(proposals: unknown[], options?: { maxProposals?: number; nowSec?: number; recordBackoff?: boolean }): Promise<Outcome> {
+  /**
+   * trusted 表示提案出自确定性调度器：与 Sweeper 一样，价格被拒就在同一轮换一种出价或先补气，最终仍被拒才退避。
+   * 不可信的提案原样提交、绝不代为修正，也不能写入退避（COOLDOWN 除外，见 Journal.hold）。
+   */
+  async submit(proposals: unknown[], options?: { maxProposals?: number; nowSec?: number; trusted?: boolean }): Promise<Outcome> {
     const outcome: Outcome = { accepted: 0, replayed: 0, rejected: {} }
     const list = options?.maxProposals !== undefined ? proposals.slice(0, options.maxProposals) : proposals
     for (const raw of list) {
-      const res = await this.#submitOne(raw, options?.nowSec, options?.recordBackoff === true)
+      const res = options?.trusted ? await this.#submitTrusted(raw as Proposal, options.nowSec) : await this.#submitOne(raw, options?.nowSec)
       if (res === 'accepted') outcome.accepted++
       else if (res === 'replayed') outcome.replayed = (outcome.replayed ?? 0) + 1
       else {
         outcome.rejected[res] = (outcome.rejected[res] ?? 0) + 1
+        if (!options?.trusted) await this.#held(raw, res, outcome, options?.nowSec)
         // 一旦触及签名机 R19 限流或队列满（BUSY）立即中止本轮剩余提交，避免垃圾提案继续空耗配额或塞满日志
         if (res === 'RATE_LIMITED' || res === 'BUSY') break
       }
@@ -61,7 +68,44 @@ export class Dispatcher {
     return outcome
   }
 
-  async #submitOne(raw: unknown, nowSec?: number, recordBackoff = false): Promise<'accepted' | 'replayed' | string> {
+  /** 提交确定性调度器的一份提案；价格被拒就按不留余量的价再试，缺气就改为补气，已有足够的气就直接归集。 */
+  async #submitTrusted(p: Proposal, nowSec?: number): Promise<string> {
+    const submit = async (first: Proposal): Promise<string> => {
+      let result = 'accepted'
+      await withoutHeadroom<Proposal>(HEADROOM_PCT, async (pct) => {
+        if (pct > 0n) return first
+        const [status, market] = await Promise.all([this.#signer.status(), this.#market()])
+        const fees = computeInitialFees(feePolicyOf(status), market, 0n)
+        return fees && { ...first, id: randomUUID(), maxFeePerGas: fees.maxFeePerGas.toString(), maxPriorityFeePerGas: fees.maxPriorityFeePerGas.toString() }
+      }, async (next) => (result = await this.#submitOne(next, nowSec)))
+      return result
+    }
+    let code = await submit(p)
+    if ((code === 'NEEDS_GAS' && p.method === 'erc20.transfer') || (code === 'GAS_NOT_NEEDED' && p.method === 'gas.topUp')) {
+      const topUp = code === 'NEEDS_GAS'
+      const destination = topUp ? await this.#depositAddress(p.index) : (await this.#signer.status()).destination?.address
+      if (destination) code = await submit({ ...p, id: randomUUID(), method: topUp ? 'gas.topUp' : 'erc20.transfer', destination })
+    }
+    if (!['accepted', 'replayed', 'BUSY', 'RATE_LIMITED', 'UNAVAILABLE'].includes(code)) {
+      this.#journal.backOff(p, code, nowSec ?? (await this.#latestTimestamp()), this.#balanceOf(p))
+    }
+    return code
+  }
+
+  /** 记下不可信提案里被冷却或敞口挡住的归集。补气的冷却与归集无关，不能用来压制归集。 */
+  async #held(raw: unknown, code: string, outcome: Outcome, nowSec?: number): Promise<void> {
+    if (code !== 'COOLDOWN' && code !== 'EXPOSURE_EXCEEDED') return
+    const p = proposalSchema.safeParse(raw).data
+    if (!p || p.method === 'gas.topUp') return
+    ;(outcome.held ??= []).push({ index: p.index, asset: p.asset, amount: BigInt(p.amount), code })
+    if (code === 'COOLDOWN') this.#journal.hold(p, nowSec ?? (await this.#latestTimestamp()), this.#balanceOf(p))
+  }
+
+  #balanceOf({ index, asset, amount }: Proposal): bigint {
+    return this.#ledger?.balance(index, asset) ?? BigInt(amount)
+  }
+
+  async #submitOne(raw: unknown, nowSec?: number): Promise<'accepted' | 'replayed' | string> {
     const parsed = proposalSchema.safeParse(raw)
     try {
       // 格式非法的照样交给签名机裁决，计入它的提案限流
@@ -76,7 +120,7 @@ export class Dispatcher {
       if (known && JSON.stringify(known.proposal) !== JSON.stringify(p)) {
         // 本地没有签名时，签名机可能从未见过这个 id，会把冲突内容当新提案签出，而日志里记的是另一份：只能在本地拒绝
         if (known.raw === null) {
-          this.#journal.noteRejection(p, 'ID_REUSED')
+          this.#journal.noteRejection(p, 'ID_REUSED', nowSec)
           return 'ID_REUSED'
         }
         await this.#signer.propose(p)
@@ -85,7 +129,7 @@ export class Dispatcher {
       const chainTime = nowSec ?? (await this.#latestTimestamp())
       this.#journal.record(p, { chainTime })
       crashpoint('agent:after-intent')
-      const code = await this.#sign(p, 0, chainTime, recordBackoff)
+      const code = await this.#sign(p, 0, chainTime)
       // 对已签名意图的幂等重放不算有效进度，防止伪造进度绕过 fallback:scheduler
       return code ?? (known?.raw ? 'replayed' : 'accepted')
     } catch (err) {
@@ -96,7 +140,7 @@ export class Dispatcher {
   }
 
   /** 请求签名、落盘、广播；对同一 attempt 可以安全地重复执行。返回拒绝码，成功为 null。 */
-  async #sign(p: Proposal, depth = 0, nowSec?: number, recordBackoff = false, recovery = false): Promise<string | null> {
+  async #sign(p: Proposal, depth = 0, nowSec?: number, recovery = false): Promise<string | null> {
     try {
       const signed = await this.#signer.propose(p)
       crashpoint('agent:before-store-signature')
@@ -127,18 +171,16 @@ export class Dispatcher {
           alert(`moved:${p.id}`, '冷地址已变更且当前无有效冷地址，等待处理', { id: p.id })
           return err.code
         }
-        const next = buildReplacement(p, latest, await this.#market(), HEADROOM_PCT)
-        if (!next) {
-          alert(`moved:${p.id}`, '冷地址已变更但加价会超过策略上限，等待处理', { id: p.id })
-          return err.code
-        }
-        const chainTime = nowSec ?? (await this.#latestTimestamp())
-        this.#journal.record(next, { chainTime })
-        return depth < 2 ? this.#sign(next, depth + 1, chainTime, recordBackoff) : err.code
+        if (depth >= 2) return err.code // 冷地址接连变更，下一轮再换签
+        const [market, chainTime] = [await this.#market(), nowSec ?? (await this.#latestTimestamp())]
+        const refused = await withoutHeadroom(HEADROOM_PCT, (pct) => buildReplacement(p, latest, market, pct), (next) => {
+          this.#journal.record(next, { chainTime })
+          return this.#sign(next, depth + 1, chainTime)
+        })
+        if (refused === undefined) alert(`moved:${p.id}`, '冷地址已变更但加价会超过策略上限，等待处理', { id: p.id })
+        return refused === undefined ? err.code : refused
       }
-      const ts = nowSec ?? (await this.#latestTimestamp())
-      const balance = this.#ledger?.balance(p.index, p.asset)?.toString()
-      this.#journal.reject(p, err.code, { nowSec: ts, recordBackoff, ...(balance !== undefined ? { balance } : {}) })
+      this.#journal.reject(p, err.code, nowSec ?? (await this.#latestTimestamp()))
       return err.code
     }
   }
@@ -302,7 +344,7 @@ export class Dispatcher {
   /** 重提一版尚未拿到签名的提案（崩溃恢复，或冷地址已变更后的换签）。 */
   async #resume(proposal: Proposal, status: SignerStatus): Promise<void> {
     if (this.#awaitingTopUp(proposal) || this.#isBackedOff(proposal.id)) return
-    const code = await this.#sign(proposal, 0, undefined, false, true)
+    const code = await this.#sign(proposal, 0, undefined, true)
     // 签名机不认得的首签提案已就地关闭；仍未决的说明它签过，换签被拒同样要善后
     if (code !== null && this.#journal.operation(proposal.id)?.status === 'open') await this.#refused(proposal, code, status)
   }
