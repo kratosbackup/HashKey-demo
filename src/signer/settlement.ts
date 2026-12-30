@@ -350,7 +350,7 @@ export class Settler {
     }
     const overdebited = explained(parties, { logs, owed, room: gained }, from, seen.before.sender, seen.after.sender)
     if (overdebited === undefined) return null
-    return { sig, receipt, overdebited: whole.overdebited || overdebited }
+    return { sig, receipt, overdebited: worse(whole.overdebited, overdebited) }
   }
 
   /** 可能与 op 在同一笔交易里执行的其他授权，连同共用该授权 nonce 的全部可交付签名。 */
@@ -365,7 +365,7 @@ export class Settler {
   }
 
   /**
-   * 整块守恒，只看区块两端的真实余额；说不通时为 null，overdebited 表示只有正在核对的充值地址自己被多扣。
+   * 整块守恒，只看区块两端的真实余额；说不通时为 null，overdebited 见 Delivery。
    * 本系统的每笔交付都必须留下付给收款地址的日志，所以同一笔入账无论被谁拿来冒充第二笔交付都会露馅；
    * 充值地址同理，被多扣或被别的操作顺手盗走，都会少于它应有的余额。签过授权的地址也不例外：没有执行的授权解释不了任何减少。
    * 其余入账只认有余额佐证的部分（见 Flows），否则一条假日志就能让诚实归集误熔断。
@@ -373,13 +373,13 @@ export class Settler {
    */
   async #balanced(token: Address, block: FullBlock, { start, end }: Observed, { logs, payers, executed, own }: {
     logs: Log[]; payers: Address[]; executed: Executed[]; own: Pick<Executed, 'key' | 'claims'>
-  }): Promise<{ overdebited: boolean } | null> {
+  }): Promise<Pick<Delivery, 'overdebited'> | null> {
     const transfers = transfersIn(token, logs)
     const changeOf = this.#flows.changes(token, block)
     const from = start.owner as Address
     // 正在核对的这一笔固定为它所声称的去向。充值地址的减少一律要由这里的交付来解释，不分直接转账还是授权
     const parties = [own, ...executed.filter((e) => e.key !== own.key)].map(({ claims }): Party => ({ authorized: true, claims }))
-    /** 余额的净变化；被裁剪的历史改由签发基准核对，不可读的余额已按多扣处理。 */
+    /** 余额的净变化；两端有一端读不到时为 null，只有正在核对的充值地址会这样。 */
     const changed = (owner: Address): bigint | null => {
       const [was, now] = [balanceIn(start, owner), balanceIn(end, owner)]
       return typeof was === 'bigint' && typeof now === 'bigint' ? now - was : null
@@ -407,9 +407,12 @@ export class Settler {
       room: (to: string) => rooms.get(to)!.room,
       backed: (payer: string, to: string) => rooms.get(to)!.proven.get(payer) ?? 0n,
     }
-    if (conserved(parties, facts)) return { overdebited: false }
+    const known = changed(from) !== null
+    if (known && conserved(parties, facts)) return { overdebited: false }
     owed.delete(lower(from))
-    return conserved(parties, facts) ? { overdebited: true } : null
+    if (!conserved(parties, facts)) return null
+    // 其余地址都说得通，只剩充值地址自己：读得到就是多扣；代币让它读不出来也按多扣；只是被节点裁剪，则留给签发基准核对
+    return { overdebited: known || start.sender === 'fault' || end.sender === 'fault' ? true : null }
   }
 
   // ---- 单笔交易的状态变化 ----
@@ -566,13 +569,8 @@ export class Settler {
   /** 充值地址被扣的是否超过本系统授权并核实交付的数额；超出则立即熔断。两种代币方法共用。 */
   async #verifySenderConservation(op: Operation, final: number, delivery?: Delivery): Promise<boolean> {
     if (op.asset === 'native' || op.method === 'gas.topUp') return false
-    // 没有交付就必须证明本金还在，不论哪种方法；已交付的普通 ERC-20 只会在自己的交易里被扣，当场已核对过，
-    // 除非那时的状态已被裁剪；授权则可能由任何人在任何区块执行，必须看完整区间
-    let bad = delivery?.overdebited === true
-    if (!bad && (!delivery || op.authNonce)) bad = await this.#drainedSinceSigning(op, op.asset, final, delivery)
-    else if (!bad && delivery?.overdebited === null) {
-      bad = await this.#drainedSinceSigning(op, op.asset, Number(delivery.receipt.blockNumber), delivery)
-    }
+    // 结算那一刻读得到的只是交付所在的区块；代币可以在签发之后的任何一块动手，所以两种方法都要核对整段区间
+    const bad = delivery?.overdebited === true || await this.#drainedSinceSigning(op, op.asset, final, delivery)
     if (bad) {
       await this.#shortfall(op, `sender-overdebit:${op.id}`, '充值地址余额不可读或减少超过已核实的授权转出额，疑似恶意代币，已立即熔断', {
         hash: delivery?.receipt.transactionHash,
@@ -828,6 +826,10 @@ function explained(
   if (!conserved(parties, facts)) return undefined
   return known || before === 'fault' || after === 'fault' ? true : null
 }
+
+/** 合并两次核对的结论：任何一次证实多扣就是多扣，任何一次无从判断就仍无从判断。 */
+const worse = (a: Delivery['overdebited'], b: Delivery['overdebited']): Delivery['overdebited'] =>
+  a === true || b === true ? true : a === null || b === null ? null : false
 
 function add<K extends string>(counts: Map<K, bigint>, key: K, amount: bigint): void {
   counts.set(key, (counts.get(key) ?? 0n) + amount)

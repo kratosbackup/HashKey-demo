@@ -1,4 +1,4 @@
-import type { Address, Hash } from 'viem'
+import { BaseError, LimitExceededRpcError, type Address, type Hash } from 'viem'
 import { erc20Abi, isTransportError, mapLimit, type Client } from '../shared/chain.ts'
 import { alert, errorMessage } from '../shared/log.ts'
 import type { Asset } from '../shared/protocol.ts'
@@ -10,9 +10,10 @@ CREATE TABLE IF NOT EXISTS watch (
   idx INTEGER NOT NULL, asset TEXT NOT NULL, since INTEGER NOT NULL, level INTEGER NOT NULL DEFAULT 0, pruned INTEGER NOT NULL DEFAULT 0, not_before INTEGER, PRIMARY KEY (idx, asset)
 ) STRICT;
 -- 每个账户每种资产各自核对到了哪个区块：一个账户读不出来，不能拖住其他账户的进度。
--- 它与 watch 在同一事务里写入，所以没有 watch 记录就意味着那个区块上的余额不足 T。nonce 只对原生币有意义；balance 用来校验日志推算
+-- 它与 watch 在同一事务里写入。balance 是那时亲眼读到的余额，threshold 是当时的 T：T 改过之后，watch 里的起点不再可信，要按 balance 重新判断。
+-- nonce 只对原生币有意义
 CREATE TABLE IF NOT EXISTS anchor (
-  idx INTEGER NOT NULL, asset TEXT NOT NULL, block INTEGER NOT NULL, hash TEXT NOT NULL, at INTEGER NOT NULL, nonce INTEGER, balance TEXT, PRIMARY KEY (idx, asset)
+  idx INTEGER NOT NULL, asset TEXT NOT NULL, block INTEGER NOT NULL, hash TEXT NOT NULL, at INTEGER NOT NULL, nonce INTEGER, balance TEXT, threshold TEXT, PRIMARY KEY (idx, asset)
 ) STRICT;
 `
 
@@ -25,8 +26,14 @@ export interface SlaAlert {
   at: number
 }
 
-/** 起点回溯的最大区块数。 */
+/** 起点至少回溯这么多区块；出块很快的链上它不到 H，再往回补足，见 #lookback。也是单次日志查询的最大跨度。 */
 const LOOKBACK = 50_000
+/** 节点没有应答时，查询跨度最多减到这么小。 */
+const MIN_SPAN = 8
+/** 日志查询连续成功这么多次，才再试一次刚失败过的跨度。 */
+const REGROW_AFTER = 8
+/** 一次查询里，日志多到单个区块都列不出来的区块最多容忍几个；更多就当作节点此刻查不了日志。 */
+const MAX_UNLISTED = 16
 /** 起点所在的区块若被重组，新分叉上的同一笔充值可能早几个区块，重新核对时往前多看这么多。 */
 const REORG_MARGIN = 64
 /** 往回找低点时每批核对多少个有转出的区块。 */
@@ -36,7 +43,7 @@ interface Account {
   index: number; address: Address; asset: Asset; symbol: string; threshold: bigint
   /** 本轮核对到的区块。 */
   head: number
-  /** 上次核对时亲眼读到的余额，日志推算必须与它相符；旧版本只记下了是否不低于 T。 */
+  /** 上次核对时亲眼读到的余额，日志推算必须与它相符；旧版本没有记下余额，只有计时能说明它不低于 T。 */
   known?: { block: number; matches: (balance: bigint) => boolean }
   /** 状态已被裁剪、由 Transfer 日志推算出的区块末余额；推算不了为 null。 */
   rebuilt?: (block: number) => bigint | null
@@ -50,6 +57,10 @@ interface Stay { since: number; pruned: boolean; notBefore?: number | undefined 
 type Row = Stay & { level: number }
 /** 有资金转出的区块。certain 为 false 表示它或它之前有过转出，但那时的余额读不出来，不知道剩下的够不够 T。 */
 interface Exit { block: number; certain: boolean }
+
+/** 节点没有应答，而不是答说这样查不行：-32005 既可能是限流，也可能是跨度或结果数超限，按后者减半重查。 */
+const unanswered = (err: unknown): boolean =>
+  isTransportError(err) && (err as BaseError).walk((e) => e instanceof LimitExceededRpcError) === null
 
 /** 历史暂时读不到：这一轮不下结论，也不推进该账户的进度，下一轮从原处重来。 */
 class Unreadable extends Error {}
@@ -67,8 +78,12 @@ export class SlaWatchdog {
   readonly #client: Client
   readonly #target: WatchTarget
   readonly #db: Database
-  /** 单次日志查询的区块跨度；节点各有各的上限，被拒就减半。 */
-  #span = LOOKBACK
+  /**
+   * 日志查询的跨度：start 是这一轮里上次查成的，接着用；widest 是上限，上一轮因节点没有应答而中断的，下一轮只能用更小的，
+   * 否则跨度太大引起的超时每轮都会重演，永远查不完。整个账户核对完就都放开。
+   * 按账户分开记：谁都能往一个地址的日志里灌水，不能让它拖慢其他账户。
+   */
+  readonly #spans = new Map<string, { start: number; widest: number }>()
 
   constructor(client: Client, target: WatchTarget, statePath: string) {
     this.#client = client
@@ -83,6 +98,7 @@ export class SlaWatchdog {
     const anchorCols = this.#db.all('PRAGMA table_info(anchor)').map((r) => String(r.name))
     if (!anchorCols.includes('nonce')) this.#db.run('ALTER TABLE anchor ADD COLUMN nonce INTEGER')
     if (!anchorCols.includes('balance')) this.#db.run('ALTER TABLE anchor ADD COLUMN balance TEXT')
+    if (!anchorCols.includes('threshold')) this.#db.run('ALTER TABLE anchor ADD COLUMN threshold TEXT')
   }
 
   /** 返回本次新触发的告警：每段滞留在告警线和 H 各报一次，资金离开后重新计时。 */
@@ -90,8 +106,7 @@ export class SlaWatchdog {
     const block = await this.#client.getBlock({ blockTag: 'latest' })
     const head: Head = { number: Number(block.number), at: Number(block.timestamp) }
     const alerts: SlaAlert[] = []
-    // 上一轮可能只是节点一时繁忙才减到这么小
-    this.#span = Math.min(LOOKBACK, this.#span * 2)
+    const unexpected: unknown[] = []
     const canonical = new Map<number, Promise<Hash | null>>([[head.number, Promise.resolve(block.hash)]])
     const hashAt = (number: number): Promise<Hash | null> => {
       const hash = canonical.get(number) ?? this.#blockHash(number)
@@ -116,21 +131,24 @@ export class SlaWatchdog {
         // 先发出告警再记录：中途崩溃只会重复告警，不会漏报。计时与进度一起落盘，否则重启后会把其中一段滞留整个跳过
         this.#db.transaction(() => {
           this.#store(account, row, now)
-          this.#db.run(`INSERT INTO anchor (idx, asset, block, hash, at, nonce, balance) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (idx, asset) DO UPDATE
-            SET block = excluded.block, hash = excluded.hash, at = excluded.at, nonce = excluded.nonce, balance = excluded.balance`,
-          index, asset, head.number, block.hash, head.at, nonce, balance.toString())
+          this.#db.run(`INSERT INTO anchor (idx, asset, block, hash, at, nonce, balance, threshold) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (idx, asset) DO UPDATE
+            SET block = excluded.block, hash = excluded.hash, at = excluded.at, nonce = excluded.nonce, balance = excluded.balance, threshold = excluded.threshold`,
+          index, asset, head.number, block.hash, head.at, nonce, balance.toString(), account.threshold.toString())
         })
+        this.#spans.delete(`${index}:${asset}`)
       } catch (err) {
-        if (!(err instanceof Unreadable)) throw err
+        // 意料之外的错误也只影响这个账户：其余账户照常核对完，最后再抛出
+        if (!(err instanceof Unreadable)) unexpected.push(err)
         alert(
           `watchdog-history-unreadable:${index}:${asset}`,
           'Watchdog 历史读取失败，保留原计时与进度，下轮继续完整核对，以免重置滞留时长或漏报违约',
           { index, asset, symbol, head: head.number },
         )
         // 资金此刻仍在，就按原计时照常告警：宁可误报，不能因为历史一直读不到而漏报
-        if (balance >= account.threshold) this.#overdue(account, head, alerts)
+        if (balance >= account.threshold) this.#overdue(account, head, alerts, true)
       }
     })
+    if (unexpected.length > 0) throw unexpected[0]
     return alerts
   }
 
@@ -145,20 +163,22 @@ export class SlaWatchdog {
   async #advance(account: Account, row: Row | null, { above, nonce, head, hashAt, alerts }: {
     above: boolean; nonce: number | null; head: Head; hashAt: (n: number) => Promise<Hash | null>; alerts: SlaAlert[]
   }): Promise<Row | null> {
-    const { index, asset } = account
-    const anchorRow = this.#db.get('SELECT block, hash, at, nonce, balance FROM anchor WHERE idx = ? AND asset = ?', index, asset)
+    const { index, asset, threshold } = account
+    const anchorRow = this.#db.get('SELECT block, hash, at, nonce, balance, threshold FROM anchor WHERE idx = ? AND asset = ?', index, asset)
     const anchor = anchorRow && Number(anchorRow.block) <= head.number && (await hashAt(Number(anchorRow.block))) === anchorRow.hash
       ? { number: Number(anchorRow.block), at: Number(anchorRow.at), nonce: anchorRow.nonce == null ? null : Number(anchorRow.nonce) } : null
-    const base = Math.max(0, head.number - LOOKBACK)
+    const recorded = anchorRow?.balance == null ? null : BigInt(String(anchorRow.balance))
+    const wasThreshold = anchorRow?.threshold == null ? threshold : BigInt(String(anchorRow.threshold))
+    /** 仍然作数的计时：T 改过，它就是按另一个标准算的。 */
+    const timed = wasThreshold === threshold ? row : null
     if (anchor) {
-      const [recorded, held] = [anchorRow!.balance == null ? null : BigInt(String(anchorRow!.balance)), row !== null]
-      account.known = { block: anchor.number, matches: (balance) => (recorded === null ? (balance >= account.threshold) === held : balance === recorded) }
+      account.known = { block: anchor.number, matches: (balance) => (recorded === null ? row === null || balance >= threshold : balance === recorded) }
     }
 
-    /** 从哪个区块开始核对转出、那时已在进行的一段，以及此后各段的起点最早可能在哪个区块；clear 是已知余额不足 T 的最近时刻。 */
+    /** 从哪个区块开始核对转出、那时已在进行的一段，以及此后各段的起点最早可能在哪个区块（null 为未知）；clear 是已知余额不足 T 的最近时刻。 */
     let floor: number
     let stay: Stay | null = null
-    let earliest = base
+    let earliest: number | null = null
     let clear: number | null = null
     const ended: { stay: Stay; until: number; certain?: boolean }[] = []
     /** 已报过警的那一段到上次核对为止，此后的另算；上次核对恰在它的起点上时，两段的起点数值相同，不能靠比对起点来区分。 */
@@ -182,17 +202,33 @@ export class SlaWatchdog {
       return seen
     }
     /** 上次核对的区块被重组后，带走更早那笔资金的归集可能也被孤立，那一段就早于 past。从没转出过的才排除得了。 */
-    const restored = (past: Stay): Stay => (Number(anchorRow!.nonce ?? 1) === 0 ? past : { since: past.since, pruned: true })
-    if (anchor && row) {
-      // 不到告警线就离开的资金不必再查历史
-      if (!above && !row.pruned && head.at - row.since < SLA_WARN_HOURS * 3600) return null
+    const restored = (past: Stay): Stay => (Number(anchorRow?.nonce ?? 1) === 0 ? past : { since: past.since, pruned: true })
+    if (anchor) {
+      // 上次核对时的余额才是事实，有没有计时只是当时得出的结论：T 可能改过，状态库也可能由非原子落盘的旧版本留下
+      const held = recorded !== null ? recorded >= threshold : timed ? true : await this.#heldAt(account, anchor.number)
       floor = anchor.number + 1
-      // 建档时历史读不全的，恢复可读后向更早处校正。只能从上次核对的区块往回找：此后资金可能已经离开又回来，那是另一段
-      stay = row.pruned ? await this.#earlier(account, row, base, anchor.number) : row
+      if (held === false) {
+        // 上次核对时不足 T，此后又不够一次违约
+        if (!above && head.at - anchor.at < SLA_WARN_HOURS * 3600) return null
+        ;[earliest, clear] = [floor, anchor.at]
+      } else if (held && timed) {
+        // 不到告警线就离开的资金不必再查历史
+        if (!above && !timed.pruned && head.at - timed.since < SLA_WARN_HOURS * 3600) return null
+        // 建档时历史读不全的，恢复可读后向更早处校正。只能从上次核对的区块往回找：此后资金可能已经离开又回来，那是另一段
+        stay = timed.pruned ? await this.#earlier(account, timed, anchor.number) : timed
+      } else if (held) {
+        stay = await this.#origin(account, anchor.number)
+        // 历史读不全时，按旧标准的计时仍有用：T 调低，那时起就已达标；T 调高，那之前必定不达标
+        if (stay.pruned && row) {
+          stay = wasThreshold > threshold ? { since: Math.min(row.since, stay.since), pruned: true } : { ...stay, notBefore: row.pruned ? row.notBefore : row.since }
+        }
+      }
+      // 那时的余额无从得知：既不能当成不足 T，也不能就此略过，由下面逐笔核对转出
     } else if (row) {
       // 上次核对的区块已被重组。起点处的资金仍在新主链上，或起点比它早得多（浅重组动不了），就沿用原计时；否则它可能属于被孤立的充值，重新核对
+      const base = await this.#lookback(Math.min(Number(anchorRow?.block ?? head.number), head.number))
       const start = await this.#blockAtOrAfter(base, head.number, row.since)
-      const deep = start !== null && Number(anchorRow?.block ?? Infinity) - start > REORG_MARGIN
+      const deep = start !== null && timed !== null && anchorRow !== undefined && Number(anchorRow.block) - start > REORG_MARGIN
       floor = Math.max(base, (start ?? head.number) - REORG_MARGIN)
       if (!deep) await this.#rebuild(account, floor)
       const then = start === null ? 0n : await this.#balanceAt(account, start)
@@ -204,7 +240,7 @@ export class SlaWatchdog {
           // 原先带走上一笔资金的归集可能也被孤立了：起点之前仍不低于 T，这一段就要从更早算起
           const before = start === 0 ? 0n : await this.#balanceAt(account, start - 1)
           const since = await this.#timeOf(start)
-          if (before !== null && before >= account.threshold) stay = await this.#earlier(account, row, base, start)
+          if (before !== null && before >= account.threshold) stay = await this.#earlier(account, row, start)
           else if (before !== null) stay = { since, pruned: false }
           // 之前的读不到，充值又换了区块：只能证实从这里开始
           else if (since !== row.since) stay = { since, pruned: true, notBefore: row.since }
@@ -213,22 +249,15 @@ export class SlaWatchdog {
     } else if (anchorRow && !anchor) {
       // 上次核对时资金已经离开，但那个区块被重组：带走资金的归集可能也一起被孤立，又在更晚的区块重新上链。从没转出过的不会有这种情况
       if (!above && nonce === 0) return null
-      const last = Math.max(base, Math.min(Number(anchorRow.block), head.number))
-      floor = Math.max(base, last - REORG_MARGIN)
+      const last = Math.min(Number(anchorRow.block), head.number)
+      floor = Math.max(0, last - REORG_MARGIN)
       await this.#rebuild(account, floor)
-      if ((await this.#balanceAt(account, last)) === null) floor = (await resume(last, restored({ since: Number(anchorRow.at), pruned: false }))) + 1
-    } else if (anchor && !above && head.at - anchor.at < SLA_WARN_HOURS * 3600) {
-      // 上次核对时不足 T，此后又不够一次违约
-      return null
-    } else if (anchor) {
-      floor = earliest = anchor.number + 1
-      // 记录说那时余额不足 T；读得到历史、又与记录不符的，是阈值后来调低了，或状态库由非原子落盘的旧版本留下
-      if (((await this.#balanceAt(account, anchor.number)) ?? 0n) >= account.threshold) stay = await this.#origin(account, base, anchor.number)
-      else clear = anchor.at
+      const clean = recorded === null || recorded < threshold
+      if ((await this.#balanceAt(account, last)) === null) floor = (await resume(last, restored({ since: Number(anchorRow.at), pruned: !clean }))) + 1
     } else {
       // 没有可用的进度：只看此刻仍在滞留的资金，从最近的起点算起，不追究更早的历史
       if (!above) return null
-      const found = await this.#origin(account, base, head.number)
+      const found = await this.#origin(account, head.number)
       stay = found
       floor = found.block + 1
     }
@@ -236,7 +265,7 @@ export class SlaWatchdog {
     if (anchor || stay) await this.#rebuild(account, floor)
     /** 在 hi 处仍在滞留的一段从何时开始；起点落在读不到的那段里时，至少不早于上次不足 T 的时刻。 */
     const begin = async (hi: number): Promise<Stay> => {
-      const found = earliest === base ? await this.#origin(account, base, hi) : await this.#start(account, earliest, hi)
+      const found = earliest === null ? await this.#origin(account, hi) : await this.#start(account, earliest, hi)
       return found.pruned && clear !== null ? { ...found, notBefore: clear } : found
     }
     for (const { block: exit, certain } of await this.#exits(account, floor, head.number, { before: anchor?.nonce ?? null, after: nonce })) {
@@ -245,9 +274,9 @@ export class SlaWatchdog {
         continue
       }
       const until = await this.#timeOf(exit)
-      const held = stay || exit <= earliest ? 0n : await this.#balanceAt(account, exit - 1)
-      // 转出之前的余额读不到：资金可能在上次不足 T 之后来过，最久也不过这么长
-      if (held === null && clear !== null) ended.push({ stay: { since: clear, pruned: false }, until, certain: false })
+      const held = stay || exit <= (earliest ?? 0) ? 0n : await this.#balanceAt(account, exit - 1)
+      // 转出之前的余额读不到：资金可能在上次不足 T 之后来过，最久也不过这么长；连上次不足 T 是何时都不知道，就只能按无法证实告警
+      if (held === null) ended.push({ stay: clear === null ? { since: until, pruned: true } : { since: clear, pruned: false }, until, certain: false })
       else if (held !== null && held >= account.threshold) stay = await begin(exit - 1)
       if (stay) ended.push({ stay, until })
       stay = null
@@ -257,8 +286,8 @@ export class SlaWatchdog {
     if (above) stay ??= await begin(head.number)
     else {
       // 余额已不足 T，却没有对应的转出：代币没有留下日志（如负向 rebase），或历史读不到
-      const silent = stay ?? (row && ended.length === 0 ? row : null)
-      if (silent && head.at - silent.since >= SLA_WARN_HOURS * 3600) ended.push(await this.#silentExit(account, silent, head))
+      const silent = stay ?? (ended.length === 0 && clear === null ? timed : null)
+      if (silent && head.at - silent.since >= SLA_WARN_HOURS * 3600) ended.push(await this.#silentExit(account, silent, anchor?.number ?? null, head))
       stay = null
     }
 
@@ -272,15 +301,43 @@ export class SlaWatchdog {
   }
 
   /** 已在计时的一段从 hi 往回找真正的起点；找到的只会更早，历史仍读不到时保持原样。 */
-  async #earlier(account: Account, row: Row, base: number, hi: number): Promise<Stay> {
-    const found = await this.#origin(account, base, hi)
+  async #earlier(account: Account, row: Row, hi: number): Promise<Stay> {
+    const found = await this.#origin(account, hi)
     return { ...(found.pruned ? row : {}), since: Math.min(row.since, found.since), pruned: found.pruned }
   }
 
-  /** 只按已记录的起点（无法证实的，at-risk 按最早的可能）判断是否超时，不核对历史。 */
-  #overdue(account: Account, head: Head, alerts: SlaAlert[]): void {
-    const row = this.#row(account)
-    if (row) this.#store(account, row, { ...row, level: this.#judge(account, row, head.at, row.level, alerts) })
+  /** 该区块末的余额是否不低于 T；读不到也推算不了则为 null。 */
+  async #heldAt(account: Account, block: number): Promise<boolean | null> {
+    await this.#rebuild(account, block)
+    const balance = await this.#balanceAt(account, block)
+    return balance === null ? null : balance >= account.threshold
+  }
+
+  /**
+   * 只按已记录的起点（无法证实的，at-risk 按最早的可能）判断是否超时，不核对历史。
+   * present 表示资金此刻确实在：连计时都没有的，从上次核对（从未核对过则从现在）起算一个最早的可能，历史一直读不到也终究会告警。
+   */
+  #overdue(account: Account, head: Head, alerts: SlaAlert[], present = false): void {
+    const stored = this.#row(account)
+    let row = stored
+    if (!row && present) {
+      const anchor = this.#db.get('SELECT at FROM anchor WHERE idx = ? AND asset = ?', account.index, account.asset)
+      const since = Number(anchor?.at ?? head.at)
+      row = { since, pruned: true, notBefore: since, level: 0 }
+    }
+    if (!row) return
+    // 起点只是最早的可能，不是确知已在滞留的时刻：超时也证实不了违约
+    const proven = !row.pruned || row.notBefore !== row.since
+    this.#store(account, stored, { ...row, level: this.#judge(account, row, head.at, row.level, alerts, proven) })
+  }
+
+  /** 从 hi 往回找起点要找到哪个区块为止：至少 LOOKBACK 个区块，且至少早 H 小时，这样找不到更早的低点时，滞留也确已超过 H。 */
+  async #lookback(hi: number): Promise<number> {
+    const near = hi - LOOKBACK
+    if (near <= 0) return 0
+    const enough = (await this.#timeOf(hi)) - SLA_MAX_HOURS * 3600
+    if ((await this.#timeOf(near)) <= enough) return near
+    return Math.max(0, (await this.#blockAtOrAfter(0, near, enough))! - 1)
   }
 
   /** 判断一段滞留是否超时；高于已报过的级别才告警。certain 为 false 时 until 只是上界，超时也证实不了违约，只报 at-risk。返回最新级别。 */
@@ -332,47 +389,76 @@ export class SlaWatchdog {
 
   /**
    * [lo, hi] 中真正动过余额的 Transfer。零额与自转谁都能替别人发起（标准的 transferFrom 就行），一律不算。
-   * 节点对单次查询的跨度与结果数各有上限，报的错也五花八门，所以不去辨认：查不成就减半重查，只剩一个区块仍查不成才算暂时读不到。
+   * 节点对单次查询的跨度与结果数各有上限，报的错也五花八门，所以不去辨认：查不成就减半重查，查成了再加倍回去；
+   * 刚失败过的跨度要连续查成几次才再试，否则每两次就有一次撞上限。
+   * 跨度只在本次查询里有效：日志密集的只是这个地址的某几个区块，不能让它拖慢其余区块和其他账户。
+   * unlisted 是单独一个区块仍列不全的（日志多到超过结果数上限），由调用方改看它的余额；节点没有应答则立即中断，等下一轮。
    */
-  async #transfers(asset: Address, args: { from: Address } | { to: Address }, lo: number, hi: number): Promise<{ block: number; value: bigint }[]> {
+  async #transfers({ index, asset, address }: Account, side: 'from' | 'to', lo: number, hi: number): Promise<{ found: { block: number; value: bigint }[]; unlisted: number[] }> {
     const found: { block: number; value: bigint }[] = []
+    const unlisted: number[] = []
+    const args = side === 'from' ? { from: address } : { to: address }
+    const key = `${index}:${asset}`
+    const { start, widest } = this.#spans.get(key) ?? { start: LOOKBACK, widest: LOOKBACK }
+    let span = start
+    /** 上次失败的跨度，以及那之后连续查成了几次。 */
+    let refused = Infinity
+    let streak = 0
     let from = lo
     while (from <= hi) {
-      const to = Math.min(hi, from + this.#span - 1)
+      const to = Math.min(hi, from + span - 1)
       try {
         const logs = await this.#client.getContractEvents({
-          address: asset, abi: erc20Abi, eventName: 'Transfer', args, fromBlock: BigInt(from), toBlock: BigInt(to), strict: true,
+          address: asset as Address, abi: erc20Abi, eventName: 'Transfer', args, fromBlock: BigInt(from), toBlock: BigInt(to), strict: true,
         })
         for (const { blockNumber, args: t } of logs) {
           if (t.value > 0n && t.from.toLowerCase() !== t.to.toLowerCase()) found.push({ block: Number(blockNumber), value: t.value })
         }
         from = to + 1
-      } catch {
-        if (from === to) throw new Unreadable()
-        this.#span = Math.min(this.#span, Math.floor((to - from + 1) / 2))
+        if (++streak >= REGROW_AFTER) refused = Infinity
+        if (span * 2 < refused) span = Math.min(widest, span * 2)
+      } catch (err) {
+        if (unanswered(err)) {
+          // 减到这么小仍没有应答，就与跨度无关，是节点本身不通：重新从最大的试起，免得恢复之后还要逐块查
+          const next = Math.floor(Math.min(widest, hi - lo + 1) / 2)
+          if (next < MIN_SPAN) this.#spans.delete(key)
+          else this.#spans.set(key, { start: next, widest: next })
+          throw new Unreadable()
+        }
+        if (from === to) {
+          unlisted.push(from++)
+          refused = Infinity // 列不全的就是这一块，已经跨过去了
+          if (unlisted.length > MAX_UNLISTED) throw new Unreadable()
+        } else {
+          refused = to - from + 1
+          span = Math.floor(refused / 2)
+        }
+        streak = 0
       }
     }
-    return found
+    this.#spans.set(key, { start: span, widest })
+    return { found, unlisted }
   }
 
   /**
    * lo 起的状态已被裁剪（停机太久，或在非 archive 节点上首次启动），事件日志却还在：从最早读得到的区块往回，逐笔加回转出、减去转入，
-   * 推算出每个区块末的余额。有的代币会有没有日志的增减，或谁都能让它发假日志：推算出负数，或与上次亲眼读到的余额不符，就整段作废。
+   * 推算出每个区块末的余额，lo 之前的那一块也包括在内：转出恰好在 lo 时，要看的正是它前一块。有的代币会有没有日志的增减，或谁都能让它发假日志：推算出负数，或与上次亲眼读到的余额不符，就整段作废。
    * 两者都没有时推算就是可信的，前提是代币的 Transfer 日志如实反映余额；成对的假日志能骗过它，见 THREAT_MODEL.md。
    */
   async #rebuild(account: Account, lo: number): Promise<void> {
-    const { address, asset, head: hi, known: recorded } = account
-    if (asset === 'native' || lo >= hi || (await this.#balanceAt(account, lo)) !== null) return
+    const { asset, head: hi, known: recorded } = account
+    if (asset === 'native' || lo > hi || (await this.#balanceAt(account, Math.max(0, lo - 1))) !== null) return
     // 只从节点亲口答得上来的区块推算：上一次推算的结果不能当成读得到的状态，否则换个更早的 lo 重算，后面那段反而没了
     const readable = await this.#firstReadable(lo, hi, async (n) => (await this.#read(account, n)) !== null)
     const known = await this.#read(account, readable)
     if (known === null) return
     // 依次查询：并行时一个先失败，另一个会在本轮结束后仍留在后台重试
-    const received = await this.#transfers(asset, { to: address }, lo, readable)
-    const sent = await this.#transfers(asset, { from: address }, lo, readable)
+    const received = await this.#transfers(account, 'to', lo, readable)
+    const sent = await this.#transfers(account, 'from', lo, readable)
+    if (received.unlisted.length + sent.unlisted.length > 0) return
     /** 每个区块的净流入。 */
     const net = new Map<number, bigint>()
-    for (const [logs, sign] of [[received, 1n], [sent, -1n]] as const) {
+    for (const [logs, sign] of [[received.found, 1n], [sent.found, -1n]] as const) {
       for (const { block, value } of logs) net.set(block, (net.get(block) ?? 0n) + sign * value)
     }
     const steps = [...net.keys()].sort((a, b) => b - a)
@@ -388,7 +474,7 @@ export class SlaWatchdog {
       return step === undefined ? balance : balances.get(step)!
     }
     if (recorded && recorded.block >= lo - 1 && recorded.block <= readable && !recorded.matches(at(recorded.block))) return
-    account.rebuilt = (block) => (block < lo || block > readable ? null : at(block))
+    account.rebuilt = (block) => (block < lo - 1 || block > readable ? null : at(block))
   }
 
   /** [lo, hi] 中最早读得到状态的区块；hi 必须读得到。节点总是从最早的开始裁剪，所以可以二分。 */
@@ -408,12 +494,14 @@ export class SlaWatchdog {
    * unseen 不为 null 表示它之前的状态已被裁剪，而那一段里有过（或无法排除）转出。
    */
   async #outflows(
-    { address, asset }: Account, lo: number, hi: number, { before, after }: { before: number | null; after: number | null },
+    account: Account, lo: number, hi: number, { before, after }: { before: number | null; after: number | null },
   ): Promise<{ blocks: number[]; unseen: number | null }> {
+    const { address, asset } = account
     if (lo > hi) return { blocks: [], unseen: null }
     if (asset !== 'native') {
-      const sent = await this.#transfers(asset, { from: address }, lo, hi)
-      return { blocks: [...new Set(sent.map((t) => t.block))].sort((a, b) => a - b), unseen: null }
+      // 日志列不全的区块也可能有转出：一并核对它的余额
+      const { found, unlisted } = await this.#transfers(account, 'from', lo, hi)
+      return { blocks: [...new Set([...found.map((t) => t.block), ...unlisted])].sort((a, b) => a - b), unseen: null }
     }
     // 连 hi 处的状态都已被裁剪：不是一时读不到，等多久都一样，整段都无从判断
     if (after === null) return { blocks: [], unseen: hi }
@@ -451,11 +539,12 @@ export class SlaWatchdog {
     }
   }
 
-  /** 资金离开了却没有留下转出记录：假定离开之后没有再回来，二分查找它离开的时刻。 */
-  async #silentExit(account: Account, stay: Stay, head: Head): Promise<{ stay: Stay; until: number; certain?: boolean }> {
+  /** 资金离开了却没有留下转出记录：假定离开之后没有再回来，二分查找它离开的时刻。from 是上次核对的区块，那时资金还在；没有可用的则为 null。 */
+  async #silentExit(account: Account, stay: Stay, from: number | null, head: Head): Promise<{ stay: Stay; until: number; certain?: boolean }> {
+    const base = from ?? (await this.#lookback(head.number))
     // 浅重组可能让充值比记录的起点晚几个区块，那时起点处的余额还不足 T：改从告警线与 H 处找起
     for (const hours of [0, SLA_WARN_HOURS, SLA_MAX_HOURS]) {
-      const lo = await this.#blockAtOrAfter(Math.max(0, head.number - LOOKBACK), head.number - 1, stay.since + hours * 3600)
+      const lo = await this.#blockAtOrAfter(base, head.number - 1, stay.since + hours * 3600)
       if (lo === null) break
       const last = await this.#lastAbove(account, lo, head.number - 1)
       if (last === 'pruned') return { stay, until: head.at, certain: false }
@@ -477,10 +566,11 @@ export class SlaWatchdog {
   }
 
   /**
-   * hi 处余额不低于 T 时，这一段从哪个区块开始；lo 只是回溯的下限，那时的余额未知。
+   * hi 处余额不低于 T 时，这一段从哪个区块开始。回溯的下限由 hi 往回数，不由最新区块往回数：停机太久时，两者可能完全不相交。
    * 先由转出记录找到最近一次真正不足 T 的区块：直接按指数步长往回找会跳过短暂的低点，把两段并成一段，报出虚假违约。
    */
-  async #origin(account: Account, lo: number, hi: number): Promise<Stay & { block: number }> {
+  async #origin(account: Account, hi: number): Promise<Stay & { block: number }> {
+    const lo = await this.#lookback(hi)
     await this.#rebuild(account, lo)
     const after = account.asset === 'native' ? await this.#nonceAt(account.address, hi) : null
     const { blocks } = await this.#outflows(account, lo, hi, { before: null, after })
@@ -509,6 +599,7 @@ export class SlaWatchdog {
       const balance = await this.#balanceAt(account, block)
       return balance === null ? null : balance >= account.threshold
     }
+    if (lo > hi) return { block: hi, pruned: true } // 没有可查的区间，说不清起点
     let above = hi
     let below = lo - 1
     for (let step = 1; above > lo; step *= 2) {

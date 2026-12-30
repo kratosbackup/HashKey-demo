@@ -72,6 +72,8 @@ export interface SignerStatus {
   maxFeePerGas: string
   maxPriorityFeePerGas: string
   nativeMinSweep: string
+  /** R18：同一账户两次归集至少间隔这么久；驱动据此安排批次，不必靠被拒才知道。 */
+  cooldownSeconds: number
   tokens: {
     address: Address
     symbol: string

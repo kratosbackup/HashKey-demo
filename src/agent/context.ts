@@ -92,7 +92,8 @@ export class ContextBuilder {
           ageHours: since === null ? null : Math.max(0, nowSec - (await this.#timestamp(since))) / 3600,
           nativeBalance: this.#ledger.balance(index, 'native').toString(),
           busy: isBusy,
-          ...this.#journal.standing(index, token.asset, balance, nowSec),
+          // 地址还忙着就先不提冷却：它腾空后要用的敞口仍得替它留着
+          ...this.#journal.standing(index, token.asset, balance, nowSec, isBusy ? 0 : status.cooldownSeconds),
         })
       }
     }

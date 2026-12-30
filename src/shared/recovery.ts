@@ -1,6 +1,7 @@
 import { parseTransaction, recoverTransactionAddress, type Address, type Hex, type TransactionSerialized } from 'viem'
 import { CANCEL_GAS, erc20Abi, isContractFault, plainTransferCost, requiredBalance, type Client, type Fees } from './chain.ts'
-import { computeInitialFees, feePolicyOf, type Market } from './fees.ts'
+import { PRICE_CODES } from '../agent/price-codes.ts'
+import { computeInitialFees, feePolicyOf, type Headroom, type Market } from './fees.ts'
 import { isRelayed, type Asset, type Method, type Proposal, type RejectionCode, type SignerStatus } from './protocol.ts'
 import { CANCEL_FALLBACK_CODES, isSelfCancelRaw, staleReason } from './self-cancel.ts'
 
@@ -55,27 +56,34 @@ export async function remedyFor(
   return blocked ? named(blocked.proposal) : null
 }
 
-/** 与出价高低有关的拒绝：手续费、补气额或预算装不下，地址上的原生币不够付，或扣掉手续费后剩得太少。 */
-export const PRICE_CODES: ReadonlySet<string> = new Set<RejectionCode>([
-  'COST_TOO_HIGH', 'TOPUP_TOO_LARGE', 'UNECONOMIC', 'BUDGET_EXCEEDED', 'RELAYER_UNDERFUNDED', 'NEEDS_GAS', 'INSUFFICIENT_BALANCE',
-  'BELOW_MINIMUM',
-])
+/** 签名机可能已经签过、只是这一刻答不上来：原样保留，下一轮立即重试，不算失败，也不退避。两个驱动共用。 */
+export const KEPT: ReadonlySet<string> = new Set<RejectionCode>(['BUSY', 'RATE_LIMITED', 'DESTINATION_SUPERSEDED'])
+
+/** 费率准入本身的拒绝：说明这个价不合规，而不是这笔操作办不成。 */
+const INADMISSIBLE: ReadonlySet<string> = new Set<RejectionCode>(['FEE_TOO_LOW', 'FEE_TOO_HIGH', 'FEE_ABOVE_MARKET', 'ATTEMPT_OUT_OF_ORDER'])
 
 /**
- * 先按带余量的价提交；若因付不起被拒，再按不留余量的市场价提交一次。余量只是为 base fee 上涨预留的，不能因为它办不成事。
- * 签名机判断一笔操作是否还办得成时，用的正是不留余量的价：驱动若不退到这个价，签名机认为办得成、驱动却办不出去，就会一直僵持。
- * 所以每一处出价都要经过这里，不论是新归集、补气、替换还是清理；善后（退避、补气、告警）等两次都被拒之后再做。
+ * 先按带余量的价提交；若因付不起被拒，再依次按不留余量的市场价、单价最低的合法价提交。余量只是为 base fee 上涨预留的，不能因为它办不成事。
+ * 签名机判断一笔操作是否还办得成时，用的正是后两者之一：驱动若不退到这个价，签名机认为办得成、驱动却办不出去，就会一直僵持。
+ * 所以每一处出价都要经过这里，不论是新归集、补气、替换还是清理；善后（退避、补气、告警）等各种出价都被拒之后再做。
  * submit 返回仍然存在的拒绝码，成功为 null；策略根本不允许出价时返回 undefined。
  */
 export async function withoutHeadroom<T extends { maxFeePerGas: bigint | string }>(
-  headroomPct: bigint, bid: (headroomPct: bigint) => T | null | Promise<T | null>, submit: (bid: T) => Promise<string | null>,
+  headroomPct: bigint, bid: (headroom: Headroom) => T | null | Promise<T | null>, submit: (bid: T) => Promise<string | null>,
 ): Promise<string | null | undefined> {
-  const usual = await bid(headroomPct)
-  if (!usual) return undefined
-  const code = await submit(usual)
-  if (code === null || !PRICE_CODES.has(code)) return code
-  const lowest = await bid(0n)
-  return lowest && BigInt(lowest.maxFeePerGas) < BigInt(usual.maxFeePerGas) ? submit(lowest) : code
+  let last = await bid(headroomPct)
+  if (!last) return undefined
+  let code = await submit(last)
+  for (const headroom of [0n, 'least'] as const) {
+    if (code === null || !PRICE_CODES.has(code)) return code
+    const lower = await bid(headroom)
+    if (!lower || BigInt(lower.maxFeePerGas) >= BigInt(last.maxFeePerGas)) continue
+    const refused = await submit(lower)
+    // 不付足市场小费的价不一定合规；不合规时，原来的拒绝原因仍然成立
+    if (headroom === 'least' && refused !== null && INADMISSIBLE.has(refused)) return code
+    ;[last, code] = [lower, refused]
+  }
+  return code
 }
 
 /**
@@ -83,9 +91,10 @@ export async function withoutHeadroom<T extends { maxFeePerGas: bigint | string 
  * 刚入账的 ERC-20 地址多半一点原生币都没有，降价也付不起，这时不出更低的价，省下一次提案配额。
  */
 export const openingBid = (client: Client, status: SignerStatus, market: Market, method: Method, owner: Address) =>
-  async (headroomPct: bigint): Promise<Fees | null> => {
-    const fees = computeInitialFees(feePolicyOf(status), market, headroomPct)
-    if (!fees || headroomPct > 0n || method !== 'erc20.transfer') return fees
+  async (headroom: Headroom): Promise<Fees | null> => {
+    if (headroom === 'least') return null // 首签总要付市场小费
+    const fees = computeInitialFees(feePolicyOf(status), market, headroom)
+    if (!fees || headroom > 0n || method !== 'erc20.transfer') return fees
     return (await client.getBalance({ address: owner })) < CANCEL_GAS * fees.maxFeePerGas ? null : fees
   }
 

@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto'
 import type { Address, Hash, Hex } from 'viem'
-import { eip3009Abi, erc20Abi, eventsFrom, finalHeight, type Client } from '../shared/chain.ts'
+import { eip3009Abi, erc20Abi, eventsFrom, finalHeight, pinnedTo, type Client } from '../shared/chain.ts'
 import { crashpoint } from '../shared/crashpoint.ts'
 import { alert, log } from '../shared/log.ts'
 import { Rejection, type RejectionCode, type X402Request, type X402Settlement, type X402Status } from '../shared/protocol.ts'
@@ -112,11 +112,16 @@ export class X402Guard {
       throw new Rejection('BUDGET_EXCEEDED', 'x402 滑动 24 小时预算已用完')
     }
     const buyer = this.#keys.buyer!
-    const balance = await this.#client.readContract({ address: token.address, abi: erc20Abi, functionName: 'balanceOf', args: [buyer.address] })
-    if (balance < sum(this.#store.x402Open()) + amount) throw new Rejection('INSUFFICIENT_BALANCE', 'x402 付款账户余额不足')
+    // 已上链、尚未终结的付款已经从余额里扣掉了，不能再扣一次；余额与授权状态必须取自同一个区块
+    const { timestamp, number, hash } = await this.#client.getBlock({ blockTag: 'latest' })
+    const chain = pinnedTo(this.#client, hash)
+    const [balance, ...spent] = await Promise.all([
+      chain.readContract({ address: token.address, abi: erc20Abi, functionName: 'balanceOf', args: [buyer.address] }),
+      ...this.#store.x402Open().map(async (open) => ((await this.#used(token.address, open.nonce, undefined, chain)) ? 0n : open.amount)),
+    ])
+    if (balance < spent.reduce((total, v) => total + v, 0n) + amount) throw new Rejection('INSUFFICIENT_BALANCE', 'x402 付款账户余额不足')
 
     // 3. 构造授权：每个字段都来自策略、链上状态或本机随机数
-    const { timestamp, number } = await this.#client.getBlock({ blockTag: 'latest' })
     const binding = requestBinding({ method: resource.method, url: resource.url })
     const salt: Hex = `0x${randomBytes(32).toString('hex')}`
     const nonce = bindingNonce(accepted, binding.requestHash, salt)
@@ -145,7 +150,9 @@ export class X402Guard {
 
     this.#store.addX402Payment({
       id: request.id, resource: keyOf(resource), terms, payload: JSON.stringify(payload), amount, nonce, salt,
-      validBefore: Number(authorization.validBefore), startBlock: Number(number), status: 'open', signedAt: now, settledHash: null,
+      validBefore: Number(authorization.validBefore), startBlock: Number(number), status: 'open', settledHash: null,
+      // 送达宽限从授权真正交出去时算起：前面那些链上查询可能很慢，不能算在商家头上
+      signedAt: await this.#clock.now(),
     })
     crashpoint('signer:after-x402-persist')
     // 授权是持有即可用的付款凭证，不写入日志
@@ -220,8 +227,8 @@ export class X402Guard {
     return event?.transactionHash ?? null
   }
 
-  #used(token: Address, nonce: Hex, blockNumber?: bigint): Promise<boolean> {
-    return this.#client.readContract({
+  #used(token: Address, nonce: Hex, blockNumber?: bigint, client = this.#client): Promise<boolean> {
+    return client.readContract({
       address: token, abi: eip3009Abi, functionName: 'authorizationState', args: [this.#keys.buyer!.address, nonce],
       ...(blockNumber === undefined ? {} : { blockNumber }),
     })

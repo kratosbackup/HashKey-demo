@@ -28,7 +28,7 @@ import {
 } from '../shared/chain.ts'
 import { crashpoint } from '../shared/crashpoint.ts'
 import { checkAuthorization, deploymentId, type Authorization } from '../shared/destination.ts'
-import { checkFees, computeInitialFees, lowestReplacementFees, maxStep, minBump, type FeePolicy, type Market, type Previous } from '../shared/fees.ts'
+import { checkFees, computeInitialFees, lowestReplacementFees, maxStep, minBump, type Admission, type FeePolicy, type Market, type Previous } from '../shared/fees.ts'
 import { alert, errorMessage, log } from '../shared/log.ts'
 import {
   conflicts,
@@ -113,6 +113,8 @@ interface Request {
 interface Admitted extends Request {
   snap: Snapshot
   market: Market
+  /** 上一版签名要看的费率准入条件；首次签名没有。 */
+  replacing: Omit<Admission, 'fees'> & { last: Previous } | undefined
   nonce: number
   /** 为哪笔在途的充值地址自付操作补 gas；首次提案与替换同一判据。 */
   remedialFor: Operation | undefined
@@ -230,6 +232,7 @@ export class SignerEngine {
       maxFeePerGas: p.limits.maxFeePerGasGwei.toString(),
       maxPriorityFeePerGas: p.limits.maxPriorityFeePerGasGwei.toString(),
       nativeMinSweep: p.nativeMinSweep.toString(),
+      cooldownSeconds: p.guards.cooldownSeconds,
       tokens: p.tokens.map((t) => ({
         address: t.address, symbol: t.symbol, mode: t.mode, decimals: t.decimals, minSweep: t.minSweep.toString(),
         maxUnverified: t.maxUnverified.toString(), unverified: this.#unverifiedExposure(t.address).toString(),
@@ -332,7 +335,17 @@ export class SignerEngine {
     const nonce = existing?.nonce ?? (await this.#nextNonce(chain, sender))
     const previous = existing && last ? this.#previous(existing, last, cold, snap.timestamp) : undefined
     const market: Market = { baseFee: snap.baseFee, marketTip: await this.#marketTip() }
-    const admitted: Admitted = { ...request, snap, market, nonce, remedialFor, rescue, cancelTopUp }
+    const remedialSig = remedialFor && this.#store.signatures(remedialFor.id).at(-1)
+    // 代币已熔断就不能再调用它；授权已被外部消费但 relayer nonce 还空着时，不自取消会留下无人认领的 nonce 空洞
+    const cancelNeeded = Boolean(existing && !previous?.selfCancel
+      && ((tokenPaused && !cancelTopUp) || (await this.#authorizationTaken(chain, existing, token, source.address))))
+    const admission = {
+      attempt: p.attempt, cancelNeeded,
+      remedialFor: remedialFor && remedialSig ? this.#previous(remedialFor, remedialSig, cold, snap.timestamp) : undefined,
+    }
+    const admitted: Admitted = {
+      ...request, snap, market, nonce, remedialFor, rescue, cancelTopUp, replacing: previous && { ...admission, last: previous },
+    }
     // 0 额原生币提案只为释放 nonce，从头到尾都是自取消；其余新提案一律不得低于最小归集额
     if (method === 'native.transfer' && !existing && amount < this.#policy.nativeMinSweep
       && !(amount === 0n && this.#suspendedSelfPaid(p.index, sender).some((o) => o.nonce >= nonce))) {
@@ -343,28 +356,24 @@ export class SignerEngine {
       throw new Rejection('NONCE_CONSUMED', '该操作的 nonce 已上链，无法替换')
     }
 
-    const remedialSig = remedialFor && this.#store.signatures(remedialFor.id).at(-1)
-    // 代币已熔断就不能再调用它；授权已被外部消费但 relayer nonce 还空着时，不自取消会留下无人认领的 nonce 空洞
-    const cancelNeeded = Boolean(existing && !previous?.selfCancel
-      && ((tokenPaused && !cancelTopUp) || (await this.#authorizationTaken(chain, existing, token, source.address))))
-    const { objectiveEmergency } = checkFees(this.#feePolicy, market, {
-      attempt: p.attempt, fees, last: previous, cancelNeeded,
-      remedialFor: remedialFor && remedialSig ? this.#previous(remedialFor, remedialSig, cold, snap.timestamp) : undefined,
-    })
+    const { objectiveEmergency } = checkFees(this.#feePolicy, market, { ...admission, fees, last: previous })
 
     if (!previous?.selfCancel && !cancelNeeded && amount > 0n) {
       const urgency = { emergency: objectiveEmergency, coldMoved: previous?.coldMoved ?? false }
-      const transfer = async (a: Admitted) => this.#sign(a, await this.#transferPlan(a, urgency))
+      /** 眼下在尝试的那一种：补气降级为只够自取消之后，办不办得成也要按降级后的算，否则会把走得通的补气作废。 */
+      let current = admitted
+      const transfer = async () => this.#sign(current, await this.#transferPlan(current, urgency))
       /** 换谁来出价都办不成：连不留余量的最低出价也走不通，才轮得到退路。 */
       const hopeless = async (err: unknown): Promise<boolean> =>
         err instanceof Rejection && (CANCEL_FALLBACK_CODES.has(err.code) || err.code === 'NEEDS_GAS')
-        && !(await this.#cheaperWorks(admitted, urgency, err.code))
+        && !(await this.#cheaperWorks(current, urgency, err.code))
       try {
-        return await transfer(admitted).catch(async (err: unknown) => {
+        return await transfer().catch(async (err: unknown) => {
           // 被救的归集已无法原样重发（代币拉黑了该地址、余额已消失、费用超限），退一步只补一笔自取消的手续费
           if (!rescue || cancelTopUp || (err instanceof Rejection && err.code === 'GAS_NOT_NEEDED') || !(await hopeless(err))) throw err
           await this.#recordSimulationFault(p, err, snap)
-          return transfer({ ...admitted, cancelTopUp: true }).catch((second: unknown) => {
+          current = { ...admitted, cancelTopUp: true }
+          return transfer().catch((second: unknown) => {
             // 余额早已够自取消，就把补不了气的真实原因告诉提案方，它据此改走清理；只说「不缺 gas」会让它一直等下去
             throw !existing && second instanceof Rejection && second.code === 'GAS_NOT_NEEDED' ? err : second
           })
@@ -387,7 +396,7 @@ export class SignerEngine {
    * 与价格无关的拒绝换个价仍会被拒，所以不必区分拒绝码。两个驱动被拒后都会退到这个价再试（见 shared/recovery.ts）。
    */
   async #cheaperWorks(a: Admitted, urgency: Urgency, code: RejectionCode): Promise<boolean> {
-    const lowest = a.last ? lowestReplacementFees(this.#feePolicy, a.market, a.last) : computeInitialFees(this.#feePolicy, a.market, 0n)
+    const lowest = a.replacing ? lowestReplacementFees(this.#feePolicy, a.market, a.replacing) : computeInitialFees(this.#feePolicy, a.market, 0n)
     let refused = code
     if (lowest && lowest.maxFeePerGas < a.fees.maxFeePerGas) {
       const trial = { ...a, fees: lowest }
@@ -414,7 +423,7 @@ export class SignerEngine {
     if (!usual) return !coldMoved
     const sender = this.#keys.relayer.address
     const topUp: Admitted = {
-      ...a, p: { ...a.p, id: '' }, method: 'gas.topUp', relayed: true, existing: undefined, last: undefined,
+      ...a, p: { ...a.p, id: '' }, method: 'gas.topUp', relayed: true, existing: undefined, last: undefined, replacing: undefined,
       recipient: a.source.address, sender, nonce: await this.#nextNonce(a.snap.chain, sender),
       fees: usual, remedialFor: a.existing, rescue: true,
     }
@@ -818,7 +827,7 @@ export class SignerEngine {
    * 随后那笔代币归集（或自取消）还差多少手续费。required 缺了就办不成；wanted 含可选的余量，避免等待期间费用上涨导致二次补给。
    * 为在途操作补救时，required 按它下一次替换的最低合法出价核算，wanted 按允许的最大加价。
    */
-  async #gasShortfall({ snap: { chain, baseFee }, market, token, source, cold, amount, fees, remedialFor, cancelTopUp }: Admitted): Promise<Shortfall> {
+  async #gasShortfall({ snap: { chain, baseFee, timestamp }, market, token, source, cold, amount, fees, remedialFor, cancelTopUp }: Admitted): Promise<Shortfall> {
     const { maxTopUp, maxCostPerTx } = this.#policy.limits
     const call = cancelTopUp ? selfCall(source.address) : transferCall(token!, cold, amount)
     const gas = cancelTopUp ? CANCEL_GAS : await this.#estimate(chain, source.address, call, this.#policy.limits.gas.erc20, cold)
@@ -836,7 +845,10 @@ export class SignerEngine {
     let ample: bigint | null
     if (!replaced) lowest = ample = await costOf(fees)
     else {
-      const bid = lowestReplacementFees(this.#feePolicy, market, replaced)
+      const last = this.#previous(remedialFor!, replaced, cold, timestamp)
+      const bid = lowestReplacementFees(this.#feePolicy, market, {
+        attempt: replaced.attempt + 1, last, cancelNeeded: !last.selfCancel && this.#store.paused(remedialFor!.asset),
+      })
       lowest = await costOf(bid)
       const ceiling = maxBigInt(maxStep(replaced.maxFeePerGas), maxBigInt(fees.maxFeePerGas, bid.maxFeePerGas))
       ample = lowest === null ? null : await costOf({ ...fees, maxFeePerGas: ceiling })

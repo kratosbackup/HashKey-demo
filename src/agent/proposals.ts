@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { PRICE_CODES } from './price-codes.ts'
 import type { AccountView, Observation, TokenView } from './types.ts'
 
 export type RawProposal = Record<string, unknown>
@@ -20,13 +21,10 @@ export function tokenOf(o: Observation, asset: string): TokenView {
 const HEADROOM_PCT = 25n
 
 /**
- * 上次因价格被签名机拒绝，与 shared/recovery.ts 的 PRICE_CODES 一致，由测试锁定。另加 GAS_NOT_NEEDED：已有的原生币够付最低价，
+ * 上次因价格被签名机拒绝。比 PRICE_CODES 多一个 GAS_NOT_NEEDED：已有的原生币够付最低价，
  * 再按更高的价出就又会说不够。NEEDS_GAS 同理：补气若仍按带余量的价出，可能因此补不成，两种提案就会轮流被拒、永远办不成。
  */
-export const PRICE_REJECTIONS: ReadonlySet<string | null> = new Set([
-  'COST_TOO_HIGH', 'TOPUP_TOO_LARGE', 'UNECONOMIC', 'BUDGET_EXCEEDED', 'RELAYER_UNDERFUNDED', 'NEEDS_GAS', 'INSUFFICIENT_BALANCE',
-  'BELOW_MINIMUM', 'GAS_NOT_NEEDED',
-])
+export const PRICE_REJECTIONS: ReadonlySet<string | null> = new Set([...PRICE_CODES, 'GAS_NOT_NEEDED'])
 
 /**
  * 正常出价：预留 25% base fee 上涨空间，小费至少 1 gwei；策略不允许出价时返回 null。
@@ -102,10 +100,24 @@ export function unsweptOf(o: Observation, a: AccountView): bigint {
 /** 仍在退避的账户此刻归集不了，不该让别人替它等。 */
 export const backedOff = (o: Observation, a: AccountView): boolean => Boolean(a.retryAfter && Date.parse(a.retryAfter) > Date.parse(o.now))
 
+/** 冷却剩下不到这么久（秒），就先替它留着敞口：现在放别人进来，那一笔可能到它冷却结束时还没结案。 */
+const COOLING_SOON = 600
+
+/**
+ * 临近 SLA、敞口要替它留着的账户：正忙的腾空后要用，冷却快结束的随后要用。batch 与 starvedBy 用同一条规则，否则提案方会照着一边做、被另一边追究。
+ * 其余退避（如不划算）说不准何时能归集，不让别人空等。
+ */
+export function awaiting(o: Observation, a: AccountView): boolean {
+  if (!nearSla(o, a)) return false
+  if (!backedOff(o, a)) return true
+  const cooling = a.retryAfter === a.coolsAt || a.lastRejection === 'COOLDOWN'
+  return cooling && Date.parse(a.retryAfter!) - Date.parse(o.now) <= COOLING_SOON * 1000
+}
+
 /**
  * 按单代币在途敞口上限排出本轮的批次（同时计入签名机已锁定的 open / reorged / suspended 在途敞口）。
  * 同一地址每轮只归集一个资产；排在前面的代币敞口已满时让位给后面的资产，否则一种代币就能拖住整个地址。
- * 临近 SLA 却正忙、正在补 gas（或这一轮轮不到）的账户，腾空后还要用的敞口先替它留着，不急的账户不得占用。
+ * 临近 SLA 却正忙、快冷却完、正在补 gas（或这一轮轮不到）的账户，随后要用的敞口先替它留着，不急的账户不得占用。
  * 各账户按 bidFor 出价；fixed 是提案方自己指定的价，原样采用。
  */
 export function batch(o: Observation, accounts: AccountView[], fixed?: Bid): RawProposal[] {
@@ -118,7 +130,7 @@ export function batch(o: Observation, accounts: AccountView[], fixed?: Bid): Raw
   }))
   const reserved = new Map<string, bigint>()
   const reserve = (a: AccountView) => reserved.set(a.asset, (reserved.get(a.asset) ?? 0n) + unsweptOf(o, a))
-  for (const a of o.accounts) if (a.busy && nearSla(o, a) && !backedOff(o, a)) reserve(a)
+  for (const a of o.accounts) if ((a.busy || backedOff(o, a)) && awaiting(o, a)) reserve(a)
   const out: RawProposal[] = []
   const taken = new Set<number>()
   // accounts 按滞留时间从长到短排列，所以临近 SLA 的总在不急的前面

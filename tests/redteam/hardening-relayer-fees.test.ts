@@ -2323,7 +2323,7 @@ test('R29-F3：自取消在途时冷地址轮换叠加 base fee 飙升，Dispatc
   assert.equal(await env.chain.getTransactionCount({ address: env.relayer }), 1, 'relayer nonce 已消费')
 })
 
-test('R29-F7：base fee 49.5 gwei 且最小小费越过上限时，替换出价付足 baseFee + tip 并被签名机受理', async (t) => {
+test('R29-F7：base fee 49.5 gwei 且最小小费越过上限时，替换出价付足 base fee 加市场小费并被签名机受理', async (t) => {
   const env = await setup(t, { policy: (base) => referencePolicy(base, { guards: strictGuards }) })
   const user = env.user('u0')
   await env.send(user.address, parseEther('1'))
@@ -2340,7 +2340,7 @@ test('R29-F7：base fee 49.5 gwei 且最小小费越过上限时，替换出价�
   await atBaseFee(env, '49.5')
   const next = bump(p, await env.signer.status(), parseGwei('49.5'), { maxFeePerGas: 0n, maxPriorityFeePerGas: parseGwei('2') })!
   assert.equal(next.maxPriorityFeePerGas, parseGwei('2.178').toString())
-  assert.equal(next.maxFeePerGas, parseGwei('51.678').toString())
+  assert.equal(next.maxFeePerGas, parseGwei('51.5').toString(), '要付足的是市场小费，不是小费字段自身的 +10%')
   assert.ok((await env.signer.propose(next)).raw)
 })
 

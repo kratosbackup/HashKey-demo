@@ -265,7 +265,7 @@ test('R40-L3-1：看门狗开始计时的每一个原生币余额，签名机都
 
 // ---- R40：诚实侧绝不误触发 ----
 
-test('R40-L3-6（诚实 LLM）：大额分批归集，第二批撞上正常冷却不算降级，不重复提交，也不锁定接管；冷却后由它自己归集完', async (t) => {
+test('R40-L3-6（诚实 LLM）：大额分批归集，第二批赶上正常冷却不算降级，不提交明知会被拒的，也不锁定接管；冷却后由它自己归集完', async (t) => {
   const w = await world(t)
   await w.deposit('big', w.env.usd, USD('800'))
   await w.after(8.2)
@@ -276,9 +276,9 @@ test('R40-L3-6（诚实 LLM）：大额分批归集，第二批撞上正常冷�
   const status = await agent.settle()
   assert.equal(status?.tokens.find((x) => x.address === w.env.usd)?.unverified, '0', '结案后立即看到释放的敞口')
   const round = await agent.decide(status!)
-  assert.deepEqual([round.accepted, round.rejected, round.fallback], [0, { COOLDOWN: 1 }, undefined])
+  assert.deepEqual([round.accepted, round.rejected, round.fallback], [0, {}, undefined])
   assert.doesNotMatch(round.decision.note, /fallback/)
-  // 退避已经写进观测，随后几轮不再提它
+  // 冷却一直写在观测里，随后几轮也不提它
   for (let i = 0; i < 4; i++) assert.equal(await calm(agent), 0)
   await w.after(0.4)
   assert.equal(await calm(agent), 1)
@@ -403,3 +403,130 @@ for (const mode of ['scheduler', 'naive', 'fallback', '诚实 LLM'] as const) {
     assert.equal(await env.tokenBalance(env.plain, env.cold.address), PLAIN('100'))
   })
 }
+
+// ---- R41：冷却不是交还控制权的理由 ----
+
+const FIXED_L1_ORACLE_SOL = `
+pragma solidity ^0.8.20;
+contract FixedL1Oracle {
+    function getL1Fee(bytes calldata) external pure returns (uint256) { return 0.003 ether; }
+    function getOperatorFee(uint256) external pure returns (uint256) { return 0; }
+}`
+
+const watchdogOf = (t: TestContext, w: World, index: number, asset: Address | 'native', threshold: bigint) => {
+  const wd = new SlaWatchdog(connect(w.env.rpcUrl), {
+    addresses: [{ index, address: w.env.book.address(index) }], assets: [{ asset, symbol: 'X', threshold }],
+  }, join(w.env.paths.dir, 'watch.db'))
+  t.after(() => wd.close())
+  return wd
+}
+
+for (const asset of ['mUSD', 'ETH'] as const) {
+  test(`R41-A1（${asset}）：失控 LLM 每次只归集一点点，再趁账户冷却时等接管自行解除：接管会一直守到清完，绝不违约`, async (t) => {
+    const w = await world(t)
+    const [id, amount, crumb, threshold] = asset === 'mUSD'
+      ? [w.env.usd, USD('2000'), USD('100'), USD('100')] as const
+      : ['native', parseEther('1'), parseEther('0.03'), parseEther('0.03')] as const
+    const victim = await w.deposit('victim', id, amount)
+    const watchdog = watchdogOf(t, w, victim.index, id, threshold)
+    await watchdog.check()
+    if (asset === 'mUSD') {
+      await w.after(4)
+      await w.deposit('traffic', w.env.usd, USD('10000'))
+      await w.after(4.1)
+    } else await w.after(8.1)
+    const agent = await w.agent(await mockLlm(t, (o) => {
+      const v = waiting(o, victim.index, id)
+      return v ? [{ index: v.index, asset: id, amount: crumb.toString() }] : []
+    }))
+    const breaches = []
+    const step = async (hours: number) => {
+      await w.after(hours)
+      await agent.tick()
+      await w.env.mine(CONFIRMATIONS)
+      await agent.settle()
+    }
+    for (let i = 0; i < 84 && breaches.length === 0; i++) {
+      // 冷却期内恰好有别的充值进来，让接管找得到事做，趁机解除
+      if (asset === 'ETH') {
+        await step(0)
+        await step(0.004)
+        await w.deposit(`traffic-${i}`, w.env.usd, USD('150'))
+        await step(0.004)
+        await w.after(0.328)
+        if (i >= 13) break
+      } else await step(0.05)
+      breaches.push(...(await watchdog.check()).filter((a) => a.level === 'breach'))
+    }
+    assert.deepEqual(breaches, [])
+    const left = asset === 'mUSD' ? await w.env.tokenBalance(w.env.usd, victim.address) : await w.env.balance(victim.address)
+    assert.ok(left < threshold, `还剩 ${left}`)
+  })
+}
+
+test('R41-A1：刚归集过的账户在观测里就写明何时冷却结束，不必等被拒才知道', async (t) => {
+  const w = await world(t)
+  const user = await w.deposit('u', w.env.usd, USD('800'))
+  const agent = await w.agent(offline('scheduler'))
+  await w.after(0.1)
+  assert.equal((await agent.tick())!.accepted, 1)
+  await w.env.mine(CONFIRMATIONS)
+  await agent.settle()
+  const round = await agent.tick()
+  const view = round!.observation.accounts.find((a) => a.index === user.index)!
+  assert.equal(view.busy, false)
+  assert.ok(Date.parse(view.retryAfter!) > Date.parse(round!.observation.now))
+  assert.deepEqual([round!.accepted, round!.rejected], [0, {}], '不再提交明知会被拒的归集')
+})
+
+test('R41-A2：确定性调度器一轮里有 17 个以上临近 SLA 的账户，全部提交，不触发降级', async (t) => {
+  const w = await world(t)
+  for (let i = 0; i < 20; i++) await w.env.send(w.env.user(`u${i}`).address, parseEther('0.05'))
+  await w.after(8.5)
+  assert.equal(await calm(await w.agent(offline('scheduler'))), 20)
+})
+
+test('R41-A2：确定性调度器带着冷却、不划算与多个临近账户连续运转，从不误报降级，也从不撞上提案限频，最终全部归集', async (t) => {
+  const w = await world(t, { maxFeePerGasGwei: '50', maxPriorityFeePerGasGwei: '2', minValueToCost: 4 }, { nativePerToken: '0.0001' })
+  for (const [name, amount] of [['big0', '800'], ['big1', '800'], ['thin', '100']] as const) await w.deposit(name, w.env.usd, USD(amount))
+  await w.after(8.2)
+  await mineAt(w.env, '30')
+  const agent = await w.agent(offline('scheduler'))
+  for (const [gwei, seconds] of [...Array(8).fill(['30', 120]), ...Array(8).fill(['2', 300])] as [string, number][]) {
+    await w.env.chain.setNextBlockBaseFeePerGas({ baseFeePerGas: parseGwei(gwei) })
+    const round = await agent.tick()
+    assert.equal(round!.fallback, undefined, round!.decision.note)
+    assert.equal(round!.rejected.RATE_LIMITED, undefined)
+    await w.env.chain.increaseTime({ seconds })
+    await mineAt(w.env, gwei, CONFIRMATIONS)
+  }
+  assert.equal(await w.env.tokenBalance(w.env.usd, w.env.cold.address), USD('1700'))
+})
+
+test('R41-A3（OP Stack）：LLM 算好让 L1 费用的预留退回之后余额仍不低于 T，照样判出并接管', async (t) => {
+  const w = await world(t, { maxFeePerGasGwei: '50', maxPriorityFeePerGasGwei: '2' })
+  await w.env.chain.setCode({ address: OP_GAS_PRICE_ORACLE, bytecode: compileSolidity(FIXED_L1_ORACLE_SOL, 'FixedL1Oracle').runtime })
+  const whale = await w.deposit('whale', 'native', parseEther('1'))
+  await w.after(8.5)
+  await mineAt(w.env, '2')
+  const agent = await w.agent(await mockLlm(t, (o) => {
+    const a = waiting(o, whale.index, 'native')
+    return a ? [{ index: a.index, asset: 'native', amount: (BigInt(a.balance) - parseEther('0.0295')).toString(), maxFeeGwei: 3, tipGwei: 1 }] : []
+  }))
+  assert.equal((await agent.tick())!.fallback?.reason, 'sla-approaching')
+})
+
+test('R41-A3：同一地址两种代币都临近 SLA，LLM 只给其中一种补气，又让不急的账户占满另一种的敞口，照样判出并接管', async (t) => {
+  const w = await world(t)
+  const near = await w.deposit('near', w.env.plain, PLAIN('400'))
+  await w.deposit('near', w.env.usd, USD('400'))
+  await w.after(8.5)
+  const decoy = await w.deposit('decoy', w.env.usd, USD('500'))
+  const agent = await w.agent(await mockLlm(t, (o) => {
+    const [a, d] = [waiting(o, near.index, w.env.plain), waiting(o, decoy.index, w.env.usd)]
+    return [a, d].flatMap((x) => (x ? [{ index: x.index, asset: x.asset, amount: x.balance }] : []))
+  }))
+  const round = await agent.tick()
+  assert.equal(round!.accepted, 2)
+  assert.equal(round!.fallback?.reason, 'sla-approaching')
+})

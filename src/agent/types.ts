@@ -27,6 +27,8 @@ export interface AccountView {
   lastRejection: string | null
   /** 账户级退避截止时间（ISO 字符串）；早于此时间时调度器跳过重试，避免耗尽 R19 配额。 */
   retryAfter?: string | null
+  /** 签名机的冷却期何时结束；不在冷却期，或地址上还有未决的操作时为 null。 */
+  coolsAt?: string | null
 }
 
 export interface PendingView {

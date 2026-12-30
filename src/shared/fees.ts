@@ -26,6 +26,9 @@ export interface Market {
   marketTip: bigint
 }
 
+/** 出价为 base fee 上涨预留的百分比；'least' 连市场小费都不保证，只求合法，用来在付不起时尽量办成。 */
+export type Headroom = bigint | 'least'
+
 /** 被替换的上一版签名。 */
 export interface Previous {
   fees: Fees
@@ -72,44 +75,59 @@ export function computeInitialFees(policy: FeePolicy, { baseFee, marketTip }: Ma
 }
 
 /**
- * 替换出价：至少 +10%，小费一次对齐市场。
- * 能留在 feeCap 内就留在 feeCap 内（避免无谓撞单笔成本上限）；只有 +10% 本身越过上限，
- * 或 base fee 已顶到 feeCap 时，才进入签名机的紧急区间，此时必须付足 baseFee + tip。
+ * 付得足市场小费的最低替换价。能留在 feeCap 内就留在 feeCap 内（避免无谓撞单笔成本上限）；+10% 本身越过上限，
+ * 或 base fee 已顶到 feeCap 时属于签名机的紧急区间，必须付足。要付的只是市场小费：小费字段自身的 +10% 不必由单价兜住。
  */
-export function computeReplacementFees(policy: FeePolicy, { baseFee, marketTip }: Market, last: Fees, headroomPct: bigint): Fees | null {
+function marketReplacement(policy: FeePolicy, market: Market, last: Fees): Fees {
   const { feeCap, tipCap } = policy
+  const { capped } = marketTips(market, policy)
+  const [floor, tipFloor] = [minBump(last.maxFeePerGas), minBump(last.maxPriorityFeePerGas)]
+  const need = max(floor, market.baseFee + capped)
+  const emergency = market.baseFee >= feeCap || floor > feeCap || tipFloor > tipCap
+  const tip = max(tipFloor, capped)
+  return { maxFeePerGas: max(emergency ? need : min(need, feeCap), tip), maxPriorityFeePerGas: tip }
+}
+
+/** 单价不可能再低的替换：只满足 +10% 与当前 base fee。小费用满余下的空间，但不进入必须付足市场小费的区间。 */
+function leastReplacement(policy: FeePolicy, { baseFee }: Market, last: Fees): Fees {
+  const least = max(minBump(last.maxFeePerGas), baseFee)
+  const tip = max(minBump(last.maxPriorityFeePerGas), min(least - baseFee, initialCap(policy.tipCap)))
+  return { maxFeePerGas: max(least, tip), maxPriorityFeePerGas: tip }
+}
+
+/** 替换出价：至少 +10%，小费一次对齐市场，另按 headroom 为 base fee 上涨留出余量。base fee 高于 feeCap 时等它回落，返回 null。 */
+export function computeReplacementFees(policy: FeePolicy, market: Market, last: Fees, headroom: Headroom): Fees | null {
+  const { feeCap } = policy
+  const { baseFee } = market
   if (baseFee > feeCap) return null
-  const floor = minBump(last.maxFeePerGas)
-  const tipFloor = minBump(last.maxPriorityFeePerGas)
-  const tip = max(tipFloor, min(marketTip, tipCap))
-  const wanted = max(floor, (baseFee * (100n + headroomPct)) / 100n + tip)
-  const emergency = baseFee === feeCap || floor > feeCap || tipFloor > tipCap
-  return {
-    maxFeePerGas: emergency ? max(max(floor, baseFee + tip), min(wanted, feeCap)) : min(wanted, feeCap),
-    maxPriorityFeePerGas: tip,
-  }
+  if (headroom === 'least') return leastReplacement(policy, market, last)
+  const lowest = marketReplacement(policy, market, last)
+  const wanted = (baseFee * (100n + headroom)) / 100n + marketTips(market, policy).capped
+  return { ...lowest, maxFeePerGas: max(lowest.maxFeePerGas, min(wanted, feeCap)) }
 }
 
 /**
- * 签名机判断「换谁来出价都办不成」时用的最低合法出价。与 computeReplacementFees 只差一处：base fee 高于 feeCap 时提案方该等价格回落，
- * 签名机却照样受理紧急替换（computeEmergencyCeiling），所以这里必须给得出价；给不出，抬价被拒就会被当成办不成而改签自取消。
+ * 签名机判断「换谁来出价都办不成」时用的最低合法出价。合不合法直接由 checkFees 判定，不另写一套条件：
+ * 算得比真正的最低价高，抬价被拒的健康归集就会被当成办不成而改签自取消。
+ * base fee 高于 feeCap 时提案方该等价格回落，签名机却照样受理紧急替换，所以这里总给得出价。
  */
-export function lowestReplacementFees(policy: FeePolicy, market: Market, last: Fees): Fees {
-  const { baseFee } = market
-  const usual = computeReplacementFees(policy, market, last, 0n)
-  if (usual) return usual
-  // 紧急替换必须付足 base fee 加市场小费，见 checkFees
-  const { capped } = marketTips(market, policy)
-  const tip = max(minBump(last.maxPriorityFeePerGas), capped)
-  return { maxFeePerGas: max(max(minBump(last.maxFeePerGas), baseFee + capped), tip), maxPriorityFeePerGas: tip }
+export function lowestReplacementFees(policy: FeePolicy, market: Market, request: Omit<Admission, 'fees'> & { last: Previous }): Fees {
+  const least = leastReplacement(policy, market, request.last.fees)
+  try {
+    checkFees(policy, market, { ...request, fees: least })
+    return least
+  } catch (err) {
+    if (!(err instanceof Rejection)) throw err
+    return marketReplacement(policy, market, request.last.fees)
+  }
 }
 
 /** 同一 nonce 的下一版提案。除补 gas 外一律付往当前冷地址，与上一版是不是自取消无关。 */
-export function buildReplacement(last: Proposal, status: SignerStatus, market: Market, headroomPct: bigint): Proposal | null {
+export function buildReplacement(last: Proposal, status: SignerStatus, market: Market, headroom: Headroom): Proposal | null {
   if (last.attempt >= MAX_ATTEMPT) return null
   const fees = computeReplacementFees(feePolicyOf(status), market, {
     maxFeePerGas: BigInt(last.maxFeePerGas), maxPriorityFeePerGas: BigInt(last.maxPriorityFeePerGas),
-  }, headroomPct)
+  }, headroom)
   if (!fees) return null
   return {
     ...last,
@@ -184,12 +202,18 @@ export function checkMarketFee(
   if (fees.maxFeePerGas > ceiling) throw new Rejection('FEE_ABOVE_MARKET', `maxFeePerGas 超过当前市场动态上限 ${ceiling}`)
 }
 
+/** 一次费率准入要看的全部内容；remedialFor 是补气所救的那笔操作的上一版。 */
+export interface Admission {
+  attempt: number
+  fees: Fees
+  last?: Previous | undefined
+  remedialFor?: Previous | undefined
+  /** 上一版必须作废，不论价格如何。 */
+  cancelNeeded: boolean
+}
+
 /** 签名机的完整费率准入。通过时返回这次替换是否属于客观紧急救援。 */
-export function checkFees(
-  policy: FeePolicy,
-  market: Market,
-  p: { attempt: number; fees: Fees; last?: Previous | undefined; remedialFor?: Previous | undefined; cancelNeeded: boolean },
-): { objectiveEmergency: boolean } {
+export function checkFees(policy: FeePolicy, market: Market, p: Admission): { objectiveEmergency: boolean } {
   const { feeCap, tipCap } = policy
   const { baseFee } = market
   const { fees, last, cancelNeeded } = p

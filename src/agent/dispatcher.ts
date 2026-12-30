@@ -8,7 +8,7 @@ import { crashpoint } from '../shared/crashpoint.ts'
 import { buildReplacement, computeInitialFees, feePolicyOf, type Market } from '../shared/fees.ts'
 import { alert, errorMessage, log } from '../shared/log.ts'
 import { conflicts, isRelayed, proposalSchema, Rejection, type Asset, type Method, type Proposal, type SignerClient, type SignerStatus } from '../shared/protocol.ts'
-import { nonceSpent, openingBid, recoverSuspended, remedyFor, unaffordable, withoutHeadroom, type Signed } from '../shared/recovery.ts'
+import { KEPT, nonceSpent, openingBid, recoverSuspended, remedyFor, unaffordable, withoutHeadroom, type Signed } from '../shared/recovery.ts'
 import { STALE, staleReason } from '../shared/self-cancel.ts'
 import type { Journal, JournalOperation } from './journal.ts'
 
@@ -60,7 +60,7 @@ export class Dispatcher {
       else if (res === 'replayed') outcome.replayed = (outcome.replayed ?? 0) + 1
       else {
         outcome.rejected[res] = (outcome.rejected[res] ?? 0) + 1
-        if (!options?.trusted) await this.#held(raw, res, outcome, options?.nowSec)
+        await this.#held(raw, res, outcome, options)
         // 一旦触及签名机 R19 限流或队列满（BUSY）立即中止本轮剩余提交，避免垃圾提案继续空耗配额或塞满日志
         if (res === 'RATE_LIMITED' || res === 'BUSY') break
       }
@@ -73,6 +73,7 @@ export class Dispatcher {
     const submit = async (first: Proposal): Promise<string> => {
       let result = 'accepted'
       await withoutHeadroom<Proposal>(HEADROOM_PCT, async (pct) => {
+        if (pct === 'least') return null // 首签总要付市场小费
         if (pct > 0n) return first
         const [status, market] = await Promise.all([this.#signer.status(), this.#market()])
         const fees = computeInitialFees(feePolicyOf(status), market, 0n)
@@ -92,13 +93,13 @@ export class Dispatcher {
     return code
   }
 
-  /** 记下不可信提案里被冷却或敞口挡住的归集。补气的冷却与归集无关，不能用来压制归集。 */
-  async #held(raw: unknown, code: string, outcome: Outcome, nowSec?: number): Promise<void> {
-    if (code !== 'COOLDOWN' && code !== 'EXPOSURE_EXCEEDED') return
+  /** 记下被冷却或敞口挡住的归集；确定性提案的敞口本就是算好的，只记冷却。补气的冷却与归集无关，不能用来压制归集。 */
+  async #held(raw: unknown, code: string, outcome: Outcome, { nowSec, trusted }: { nowSec?: number; trusted?: boolean } = {}): Promise<void> {
+    if (code !== 'COOLDOWN' && (trusted || code !== 'EXPOSURE_EXCEEDED')) return
     const p = proposalSchema.safeParse(raw).data
     if (!p || p.method === 'gas.topUp') return
     ;(outcome.held ??= []).push({ index: p.index, asset: p.asset, amount: BigInt(p.amount), code })
-    if (code === 'COOLDOWN') this.#journal.hold(p, nowSec ?? (await this.#latestTimestamp()), this.#balanceOf(p))
+    if (code === 'COOLDOWN' && !trusted) this.#journal.hold(p, nowSec ?? (await this.#latestTimestamp()), this.#balanceOf(p))
   }
 
   #balanceOf({ index, asset, amount }: Proposal): bigint {
@@ -354,9 +355,8 @@ export class Dispatcher {
     return state !== undefined && Date.now() < state.nextAt
   }
 
-  /** 队列满与重组只是瞬态，下一轮原样重试即可，不算失败。 */
   #backoffUnlessTransient(opId: string, code: string | null): void {
-    if (code !== null && code !== 'BUSY') this.#recordRetryBackoff(opId)
+    if (code !== null && !KEPT.has(code)) this.#recordRetryBackoff(opId)
   }
 
   #recordRetryBackoff(opId: string): void {

@@ -1,4 +1,5 @@
 import type { Hash, Hex } from 'viem'
+import type { AccountView } from './types.ts'
 import { Rejection, type Proposal } from '../shared/protocol.ts'
 import { Database, META_SCHEMA, type Row } from '../shared/sqlite.ts'
 
@@ -151,11 +152,24 @@ export class Journal extends Database {
     if ((prev?.retryAfter ?? 0) < nowSec + HOLD_SEC) this.#setBackoff({ index, asset }, 'COOLDOWN', prev?.count ?? 0, nowSec + HOLD_SEC, balance)
   }
 
-  /** 该账户在观测里的最近拒绝与仍然有效的退避。 */
-  standing(index: number, asset: string, balance: bigint, nowSec: number): { lastRejection: string | null; retryAfter: string | null } {
+  /**
+   * 该账户在观测里的最近拒绝，与最早可以再归集的时刻：仍然有效的退避，或签名机的冷却期（cooldownSec）尚未过去；后者另列在 coolsAt。
+   * 冷却期不等被拒才知道：明知必被拒的账户若仍列进批次，会白占其他账户的敞口。
+   */
+  standing(index: number, asset: string, balance: bigint, nowSec: number, cooldownSec: number): Required<Pick<AccountView, 'lastRejection' | 'retryAfter' | 'coolsAt'>> {
     const r = this.rejection(index, asset)
     const moved = r !== null && BALANCE_CODES.has(r.code) && r.balance !== null && r.balance !== balance.toString()
-    return { lastRejection: r?.code ?? null, retryAfter: r && !moved && r.retryAfter > nowSec ? new Date(r.retryAfter * 1000).toISOString() : null }
+    const cools = cooldownSec > 0 ? this.#lastSweptAt(index, asset) + cooldownSec : 0
+    const later = (at: number) => (at > nowSec ? new Date(at * 1000).toISOString() : null)
+    return { lastRejection: r?.code ?? null, retryAfter: later(Math.max(r && !moved ? r.retryAfter : 0, cools)), coolsAt: later(cools) }
+  }
+
+  /** 该账户最近一次归集首签时的链上时间（秒），没有则为 0；补气不算。 */
+  #lastSweptAt(index: number, asset: string): number {
+    return Number(this.get(
+      `SELECT MAX(chain_time) AS at FROM agent_attempts WHERE attempt = 0 AND raw IS NOT NULL
+       AND proposal ->> 'index' = ? AND proposal ->> 'asset' = ? AND proposal ->> 'method' <> 'gas.topUp'`, index, asset,
+    )!.at ?? 0)
   }
 
   #setBackoff({ index, asset }: Account, code: string, count: number, retryAfter: number, balance: bigint): void {

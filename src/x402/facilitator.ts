@@ -1,4 +1,4 @@
-import { createWalletClient, http, parseAbi, parseEventLogs, parseSignature, recoverTypedDataAddress, WaitForTransactionReceiptTimeoutError, type Address, type Hash, type LocalAccount } from 'viem'
+import { encodeFunctionData, keccak256, parseAbi, parseEventLogs, parseSignature, recoverTypedDataAddress, WaitForTransactionReceiptTimeoutError, type Address, type Hash, type LocalAccount } from 'viem'
 import { z } from 'zod'
 import { connect, eip3009Abi, erc20Abi } from '../shared/chain.ts'
 import { listenLocal, readJson } from '../shared/http.ts'
@@ -11,6 +11,10 @@ import {
 
 const domainAbi = parseAbi(['function name() view returns (string)', 'function version() view returns (string)'])
 const bodySchema = z.object({ x402Version: z.literal(X402_VERSION), paymentPayload: paymentPayloadSchema, paymentRequirements: requirementsSchema })
+
+/** 等交易上链的时限；收费路由等 /settle 的时限必须比它长，见 resource-server.ts。 */
+export const RECEIPT_TIMEOUT_MS = 10_000
+const MAX_BROADCASTS = 3
 
 export interface FacilitatorOptions {
   rpcUrl: string
@@ -44,7 +48,6 @@ type Verdict = { ok: true; payer: Address; settled: Hash | null } | { ok: false;
 export async function startFacilitator(options: FacilitatorOptions) {
   const { asset, account } = options
   const client = connect(options.rpcUrl)
-  const wallet = createWalletClient({ account, chain: client.chain, transport: http(options.rpcUrl) })
   const claimed = new Set<string>()
   const db = options.statePath ? new Database(options.statePath, CLAIM_SCHEMA) : null
   const claimKey = (from: Address, nonce: string) => `${from.toLowerCase()}:${nonce.toLowerCase()}`
@@ -106,6 +109,29 @@ export async function startFacilitator(options: FacilitatorOptions) {
     return paid ? event.transactionHash : null
   }
 
+  /**
+   * 广播结算交易。应答丢了不等于没送达：报成失败，买方就付了钱却拿不到内容。所以先按交易哈希问节点，
+   * 已在内存池或已上链就算送达，否则重发同一份签名，链上最多执行一次。
+   */
+  async function submit(p: PaymentPayload): Promise<Hash> {
+    const [{ baseFeePerGas }, nonce] = await Promise.all([
+      client.getBlock({ blockTag: 'latest' }), client.getTransactionCount({ address: account.address, blockTag: 'pending' }),
+    ])
+    const raw = await account.signTransaction({
+      type: 'eip1559', chainId: client.chain.id, nonce, to: asset, data: encodeFunctionData(settleCall(asset, p)),
+      gas: 150_000n, maxFeePerGas: (baseFeePerGas ?? 0n) * 4n + 10n ** 9n, maxPriorityFeePerGas: 10n ** 9n,
+    })
+    const hash = keccak256(raw)
+    for (let tries = 1; ; tries++) {
+      try {
+        return await client.sendRawTransaction({ serializedTransaction: raw })
+      } catch (err) {
+        if (await client.getTransaction({ hash }).then(() => true, () => false)) return hash
+        if (tries === MAX_BROADCASTS) throw err
+      }
+    }
+  }
+
   async function settle(p: PaymentPayload, r: PaymentRequirements): Promise<SettlementResponse> {
     const failed = (errorReason: string, payer?: Address, transaction: Hash | '' = ''): SettlementResponse =>
       ({ success: false, errorReason, transaction, network: NETWORK, ...(payer && { payer }) })
@@ -114,13 +140,10 @@ export async function startFacilitator(options: FacilitatorOptions) {
     const { payer } = verdict
     let transaction = verdict.settled
     if (!transaction) {
-      const { baseFeePerGas } = await client.getBlock({ blockTag: 'latest' })
-      transaction = await wallet.writeContract({
-        ...settleCall(asset, p), gas: 150_000n, maxFeePerGas: (baseFeePerGas ?? 0n) * 4n + 10n ** 9n, maxPriorityFeePerGas: 10n ** 9n,
-      })
+      transaction = await submit(p)
       await options.onBroadcast?.()
       try {
-        const receipt = await client.waitForTransactionReceipt({ hash: transaction, timeout: 5_000, pollingInterval: 50 })
+        const receipt = await client.waitForTransactionReceipt({ hash: transaction, timeout: RECEIPT_TIMEOUT_MS, pollingInterval: 50 })
         if (receipt.status !== 'success') return failed('invalid_transaction_state', payer, transaction)
       } catch (err) {
         if (err instanceof WaitForTransactionReceiptTimeoutError) return failed('settlement_pending', payer, transaction)

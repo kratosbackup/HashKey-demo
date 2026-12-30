@@ -5,6 +5,7 @@ import {
   decodeHeader, encodeHeader, HEADERS, NETWORK, paymentPayloadSchema, requestBinding, X402_VERSION,
   type PaymentRequirements, type SettlementResponse,
 } from '../shared/x402.ts'
+import { RECEIPT_TIMEOUT_MS } from './facilitator.ts'
 
 export interface MerchantOptions {
   /** 买方看到的地址前缀；前面有反向代理时与监听地址不同。 */
@@ -62,7 +63,7 @@ export async function servePaid(req: IncomingMessage, res: ServerResponse, route
 
     const call = async <T>(path: string): Promise<T> => {
       const response = await fetch(`${merchant.facilitatorUrl}${path}`, {
-        method: 'POST', headers: { 'content-type': 'application/json' }, signal: AbortSignal.timeout(10_000),
+        method: 'POST', headers: { 'content-type': 'application/json' }, signal: AbortSignal.timeout(RECEIPT_TIMEOUT_MS + 2_000),
         body: JSON.stringify({ x402Version: X402_VERSION, paymentPayload: parsed.data, paymentRequirements: requirements }),
       })
       if (!response.ok) throw new Error(`facilitator 返回 ${response.status}`)

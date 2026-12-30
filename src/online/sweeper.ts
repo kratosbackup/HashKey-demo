@@ -6,7 +6,7 @@ import { crashpoint } from '../shared/crashpoint.ts'
 import { buildReplacement, computeInitialFees, feePolicyOf, type Market } from '../shared/fees.ts'
 import { alert, errorMessage, log } from '../shared/log.ts'
 import { isRelayed, Rejection, type Asset, type Method, type Proposal, type Settlement, type SignerClient, type SignerStatus } from '../shared/protocol.ts'
-import { nonceSpent, openingBid, recoverSuspended, remedyFor, unaffordable, withoutHeadroom, type Signed } from '../shared/recovery.ts'
+import { KEPT, nonceSpent, openingBid, recoverSuspended, remedyFor, unaffordable, withoutHeadroom, type Signed } from '../shared/recovery.ts'
 import { STALE, staleReason } from '../shared/self-cancel.ts'
 import type { Config } from './config.ts'
 import type { Attempt, DepositAddress, LedgerStore, Operation } from './store.ts'
@@ -14,9 +14,6 @@ import type { Sources } from './sources.ts'
 
 /** 出价时为 base fee 上涨预留的百分比。 */
 const HEADROOM_PCT = 50n
-
-/** 签名机可能已经签过、只是答不上来：这一版提案原样保留，等下一轮重试。 */
-const KEPT: ReadonlySet<string> = new Set(['BUSY', 'RATE_LIMITED', 'DESTINATION_SUPERSEDED'])
 
 /**
  * 归集编排。只提交结构化提案、广播签名机返回的交易、推动结算；没有任何签名能力。
@@ -299,7 +296,7 @@ export class Sweeper {
       refusals.push(refused)
       return refused?.code ?? null
     })
-    return code === undefined ? undefined : refusals.at(-1)
+    return code === undefined ? undefined : refusals.findLast((refused) => (refused?.code ?? null) === code)
   }
 
   /**
