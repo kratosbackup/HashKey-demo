@@ -74,9 +74,26 @@ export class SlaWatchdog {
           const exitLo = prevCanonical && prevBlock !== null && prevBlock < head
             ? prevBlock
             : await this.#blockAtOrAfterTimestamp(Math.max(0, head - 50_000), head - 1, Number(row.since))
-          const exit = exitLo !== null
+          let exit = exitLo !== null
             ? await this.#lastAboveTimestamp(address, asset, threshold, exitLo, head - 1)
             : { kind: 'pruned' as const }
+          if (exit.kind === 'below') {
+            // 1 块浅重组可能使充值从 B0 偏移至 B0+1，令 exitLo 处余额为 0；
+            // 改以 9h 告警线（及已跨 12h 时之 12h 违约线）门槛块重新检索离场时刻，绝不误判为 below 漏报 SLA 违约
+            const sinceSec = Number(row.since)
+            const searchBase = exitLo ?? Math.max(0, head - 50_000)
+            const probes = [sinceSec + SLA_WARN_HOURS * 3600]
+            if ((now - sinceSec) / 3600 >= SLA_MAX_HOURS) probes.push(sinceSec + SLA_MAX_HOURS * 3600)
+            for (const targetTs of probes) {
+              const thresholdBlock = await this.#blockAtOrAfterTimestamp(searchBase, head - 1, targetTs)
+              if (thresholdBlock === null) continue
+              const retry = await this.#lastAboveTimestamp(address, asset, threshold, thresholdBlock, head - 1)
+              if (retry.kind !== 'below') {
+                exit = retry
+                break
+              }
+            }
+          }
           let exitAt: number | null = null
           let exitPruned = false
           if (exit.kind === 'found') {

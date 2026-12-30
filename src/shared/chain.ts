@@ -1,4 +1,7 @@
 import {
+  AbiDecodingDataSizeTooSmallError,
+  AbiDecodingZeroDataError,
+  AbiErrorSignatureNotFoundError,
   BaseError,
   ContractFunctionRevertedError,
   ContractFunctionZeroDataError,
@@ -7,11 +10,14 @@ import {
   ExecutionRevertedError,
   http,
   HttpRequestError,
+  InvalidInputRpcError,
   LimitExceededRpcError,
   parseAbi,
+  RawContractError,
   ResourceUnavailableRpcError,
   serializeTransaction,
   TimeoutError,
+  TransactionRejectedRpcError,
   type Address,
   type Hex,
 } from 'viem'
@@ -133,9 +139,10 @@ export function isTransportError(err: unknown): boolean {
 }
 
 /**
- * 区分代币合约执行层回滚（EIP-1474 code=3 ExecutionReverted / ABI ContractFunctionReverted / 零字节返回，归咎于合约）
- * 与节点网络/非 archive 历史裁剪错误（RPC code=-32000 等，非上述结构化合约回滚类型，应抛错重试，绝不误熔断诚实代币）。
- * 严禁基于错误文本正则排除，防止恶意合约通过 `revert("missing trie node")` / `revert("historical state")` 伪装成节点裁剪绕过熔断。
+ * 同步判定明确的合约回滚或 ABI 解码故障（无需发 RPC）：
+ * 凡错误链包含结构化合约回滚或 ABI 解码错误（EIP-1474 code=3 ExecutionReverted / ContractFunctionReverted /
+ * ContractFunctionZeroData / RawContractError / AbiDecoding* / AbiErrorSignatureNotFound / InvalidBytesLength），
+ * 100% 归咎于合约自身。严禁基于错误文本正则排除，防止恶意合约通过 `revert("missing trie node")` 伪装成节点裁剪。
  */
 export function isContractRevertError(err: unknown): boolean {
   if (!(err instanceof BaseError) || isTransportError(err)) return false
@@ -144,9 +151,51 @@ export function isContractRevertError(err: unknown): boolean {
       (e) =>
         e instanceof ContractFunctionRevertedError ||
         e instanceof ContractFunctionZeroDataError ||
-        e instanceof ExecutionRevertedError,
+        e instanceof ExecutionRevertedError ||
+        e instanceof RawContractError ||
+        e instanceof AbiDecodingDataSizeTooSmallError ||
+        e instanceof AbiDecodingZeroDataError ||
+        e instanceof AbiErrorSignatureNotFoundError ||
+        (e instanceof BaseError && (e.name.startsWith('AbiDecoding') || e.name === 'InvalidBytesLengthError')),
     ) !== null
   )
+}
+
+/**
+ * 统一判定合约执行/返回故障（以「结构化合约/解码错误 + 同区块 getCode 金丝雀」区分恶意合约与节点网络/裁剪/RPC -32000 瞬态错）：
+ * 1. 网络/传输层错误（isTransportError）-> 无条件 false；
+ * 2. 结构化合约回滚与 ABI 解码错误（isContractRevertError）-> 无条件 true（杜绝 revert("missing trie node") 伪装）；
+ * 3. 无自订文本参数的 EVM 异常终止（Anvil -32003 TransactionRejectedRpcError，如 invalid() 0xfe / OOG；
+ *    或 Geth 风格 -32000 InvalidInputRpcError 且消息确属 out of gas / invalid opcode / execution halted / stack limit / max code size）：
+ *    在同一 blockNumber（或 latest）执行不运行字节码的 eth_getCode 金丝雀探针；仅当金丝雀成功（证实该块状态树完整可读）时返回 true，
+ *    否则返回 false（原样上抛重试，绝不因 RPC -32000 header not found / missing trie node 误熔断诚实代币）。
+ */
+export async function isContractFault(
+  client: Client,
+  token: Address,
+  err: unknown,
+  blockNumber?: bigint,
+): Promise<boolean> {
+  if (!(err instanceof BaseError) || isTransportError(err)) return false
+  if (isContractRevertError(err)) return true
+
+  const hasTxRejected = err.walk((e) => e instanceof TransactionRejectedRpcError) !== null
+  const hasInvalidInput = err.walk((e) => e instanceof InvalidInputRpcError) !== null
+  if (!hasTxRejected && !hasInvalidInput) return false
+
+  if (!hasTxRejected && hasInvalidInput) {
+    const msg = `${err.shortMessage ?? ''} ${err.message ?? ''}`
+    if (!/\b(out of gas|invalid opcode|execution halted|stack (limit|underflow|overflow)|max code size)\b/i.test(msg)) {
+      return false
+    }
+  }
+
+  try {
+    await client.getCode({ address: token, ...(blockNumber === undefined ? { blockTag: 'latest' as const } : { blockNumber }) })
+    return true
+  } catch {
+    return false
+  }
 }
 
 export async function mapLimit<T, R>(items: readonly T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {

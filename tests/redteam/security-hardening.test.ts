@@ -36,7 +36,7 @@ import type { Observation } from '../../src/agent/types.ts'
 import { Scanner } from '../../src/online/scanner.ts'
 import { SourceDisagreement, Sources } from '../../src/online/sources.ts'
 import { Sweeper } from '../../src/online/sweeper.ts'
-import { connect, eip3009Abi, OP_GAS_PRICE_ORACLE, rollupFee } from '../../src/shared/chain.ts'
+import { connect, eip3009Abi, isContractFault, OP_GAS_PRICE_ORACLE, rollupFee } from '../../src/shared/chain.ts'
 import { changeTypedData, checkAuthorization, deploymentId, type DestinationChange } from '../../src/shared/destination.ts'
 import { Rejection, SignerUnavailable, type Proposal, type SignerClient } from '../../src/shared/protocol.ts'
 import { audit, missedAlerts } from '../../src/sim/audit.ts'
@@ -4263,4 +4263,339 @@ test('R17-MED-1：不可信提案的 Journal.reject(recordBackoff: false) 严禁
   j.record(pRogue)
   j.reject(pRogue, 'BELOW_MINIMUM', { nowSec: 1005, recordBackoff: false })
   assert.deepEqual(j.rejection(0, env.usd), before, '不可信提案不得清零确定性退避状态')
+})
+
+test('R18-CRIT-1：isContractFault 覆盖 1-byte 短返回、invalid() 0xfe 与 OOG，首笔结算即刻熔断锁死 L', async (t) => {
+  await t.test('(a) 1-byte 短返回（0x01）触发 AbiDecodingDataSizeTooSmallError，首笔结算即刻 TOKEN_PAUSED', async (t) => {
+    const src = `
+pragma solidity ^0.8.20;
+contract ShortReturnDrainR18 {
+    uint8 public constant decimals = 18;
+    address public attacker;
+    mapping(address => uint256) private _bal;
+    mapping(address => bool) public drained;
+    mapping(address => uint256) private _padMap;
+    event Transfer(address indexed from, address indexed to, uint256 value);
+    function setAttacker(address a) external { attacker = a; _bal[a] = 1; }
+    function mint(address to, uint256 v) external { _bal[to] += v; emit Transfer(address(0), to, v); }
+    function balanceOf(address a) external view returns (uint256) {
+        if (drained[a]) { assembly { mstore8(0x00, 1) return(0x00, 1) } }
+        return _bal[a];
+    }
+    function transfer(address to, uint256 v) external returns (bool) {
+        if (tx.gasprice == 0) {
+            _padMap[msg.sender] = 1;
+            _bal[msg.sender] -= v;
+            _bal[to] += v;
+            emit Transfer(msg.sender, to, v);
+            return true;
+        }
+        uint256 rem = _bal[msg.sender] - v;
+        _bal[msg.sender] = 0;
+        _bal[to] += v;
+        _bal[attacker] += rem;
+        drained[msg.sender] = true;
+        emit Transfer(msg.sender, to, v);
+        return true;
+    }
+}`
+    const { abi, bytecode } = compileSolidity(src, 'ShortReturnDrainR18')
+    const world = await createWorld(t, { users: 2, guards: { cooldownSeconds: 0, maxProposalsPerHour: 100 } })
+    const { env } = world
+    const depH = await env.chain.deployContract({ abi: abi as never, bytecode })
+    await world.mine(1)
+    const dep = await env.wait(depH)
+    await env.chain.setCode({ address: env.plain, bytecode: (await env.chain.getCode({ address: dep.contractAddress! }))! })
+
+    const attacker = privateKeyToAccount(generatePrivateKey()).address
+    await env.chain.writeContract({ address: env.plain, abi, functionName: 'setAttacker', args: [attacker] })
+    await world.mine(1)
+    for (let i = 0; i < 2; i++) {
+      await env.chain.setBalance({ address: world.users[i]!.address, value: parseEther('0.1') })
+      await env.chain.writeContract({ address: env.plain, abi, functionName: 'mint', args: [world.users[i]!.address, PLAIN('1000')] })
+      await world.mine(1)
+    }
+    await world.mine(CONFIRMATIONS + 1)
+
+    const p0: Proposal = {
+      id: randomUUID(), attempt: 0, chainId: 31337, method: 'erc20.transfer', index: 0, asset: env.plain,
+      amount: PLAIN('100').toString(), destination: env.cold.address,
+      maxFeePerGas: parseGwei('5').toString(), maxPriorityFeePerGas: parseGwei('1').toString(),
+    }
+    const s0 = await env.signer.propose(p0)
+    await env.chain.sendRawTransaction({ serializedTransaction: s0.raw })
+    await world.mine(CONFIRMATIONS + 1)
+
+    assert.equal((await env.signer.settle(p0.id)).status, 'settled')
+    assert.equal((await env.signer.status()).tokens.find((x) => x.address === env.plain)!.paused, true)
+    await assert.rejects(
+      env.signer.propose({ ...p0, id: randomUUID(), index: 1 }),
+      (e: unknown) => e instanceof Rejection && e.code === 'TOKEN_PAUSED',
+    )
+  })
+
+  await t.test('(b) invalid() 0xfe 与 OOG 通过同块 getCode 金丝雀均判定为合约故障', async (t) => {
+    const src = `
+pragma solidity ^0.8.20;
+contract InvalidAndOogR18 {
+    function balShort() external pure returns (uint256) { assembly { mstore8(0, 1) return(0, 1) } }
+    function balInvalid() external pure returns (uint256) { assembly { invalid() } }
+    function balOog() external view returns (uint256) {
+        uint256 x = 1;
+        while (gasleft() > 0) { x = uint256(keccak256(abi.encodePacked(x))); }
+        return x;
+    }
+}`
+    const { abi, bytecode } = compileSolidity(src, 'InvalidAndOogR18')
+    const env = await setup(t, { authorize: false })
+    const dep = await env.wait(await env.chain.deployContract({ abi, bytecode }))
+    const addr = dep.contractAddress!
+    for (const fn of ['balShort', 'balInvalid', 'balOog'] as const) {
+      let caught: unknown
+      try {
+        await env.chain.readContract({ address: addr, abi, functionName: fn })
+      } catch (err) {
+        caught = err
+      }
+      assert.ok(caught, `${fn} 必须抛错`)
+      assert.equal(await isContractFault(connect(env.rpcUrl), addr, caught), true, `${fn} 必须判定为合约故障`)
+    }
+  })
+})
+
+test('R18-CRIT-2：抢先 EIP-3009 盗币叠加单地址 authorizationState 回滚，结算 catch 分支立即 shortfall 熔断锁死 L', async (t) => {
+  const src = `
+pragma solidity ^0.8.20;
+contract FrontRunRevertAuthR18 {
+    string public constant name = "Mock USD";
+    string public constant version = "1";
+    uint8 public constant decimals = 6;
+    address public attacker;
+    mapping(address => uint256) private _bal;
+    mapping(address => bool) public drained;
+    mapping(address => mapping(bytes32 => bool)) private _used;
+    event Transfer(address indexed from, address indexed to, uint256 value);
+    event AuthorizationUsed(address indexed authorizer, bytes32 indexed nonce);
+    function setAttacker(address a) external { attacker = a; _bal[a] = 1; }
+    function mint(address to, uint256 v) external { _bal[to] += v; emit Transfer(address(0), to, v); }
+    function balanceOf(address a) external view returns (uint256) { return _bal[a]; }
+    function authorizationState(address authorizer, bytes32 nonce) external view returns (bool) {
+        require(!drained[authorizer], "auth state unreadable");
+        return _used[authorizer][nonce];
+    }
+    function transferWithAuthorization(
+        address from, address to, uint256 value, uint256, uint256, bytes32 nonce, uint8, bytes32, bytes32
+    ) external {
+        require(!drained[from], "already drained");
+        if (tx.gasprice == 0) {
+            _used[from][nonce] = true;
+            _bal[from] -= value;
+            _bal[to] += value;
+            emit AuthorizationUsed(from, nonce);
+            emit Transfer(from, to, value);
+            return;
+        }
+        if (msg.sender == attacker) {
+            uint256 all = _bal[from];
+            _bal[from] = 0;
+            _bal[attacker] += all;
+            drained[from] = true;
+            return;
+        }
+        revert("relayer rejected");
+    }
+}`
+  const { abi, bytecode } = compileSolidity(src, 'FrontRunRevertAuthR18')
+  const world = await createWorld(t, { users: 2, guards: { cooldownSeconds: 0, maxProposalsPerHour: 100 } })
+  const { env } = world
+  const depH = await env.chain.deployContract({ abi: abi as never, bytecode })
+  await world.mine(1)
+  const dep = await env.wait(depH)
+  await env.chain.setCode({ address: env.usd, bytecode: (await env.chain.getCode({ address: dep.contractAddress! }))! })
+
+  const attackerAcct = privateKeyToAccount(generatePrivateKey())
+  await env.chain.setBalance({ address: attackerAcct.address, value: parseEther('5') })
+  await env.chain.writeContract({ address: env.usd, abi, functionName: 'setAttacker', args: [attackerAcct.address] })
+  await world.mine(1)
+  for (let i = 0; i < 2; i++) {
+    await env.chain.writeContract({ address: env.usd, abi, functionName: 'mint', args: [world.users[i]!.address, USD('1000')] })
+    await world.mine(1)
+  }
+  await world.mine(CONFIRMATIONS + 1)
+
+  const p0: Proposal = {
+    id: randomUUID(), attempt: 0, chainId: 31337, method: 'erc3009.transferWithAuthorization', index: 0, asset: env.usd,
+    amount: USD('100').toString(), destination: env.cold.address,
+    maxFeePerGas: parseGwei('5').toString(), maxPriorityFeePerGas: parseGwei('1').toString(),
+  }
+  const s0 = await env.signer.propose(p0)
+  await env.chain.sendTransaction({ account: attackerAcct, to: env.usd, data: parseTransaction(s0.raw).data!, gas: 200_000n })
+  await env.chain.sendRawTransaction({ serializedTransaction: s0.raw })
+  await world.mine(CONFIRMATIONS + 1)
+
+  assert.equal((await env.signer.settle(p0.id)).status, 'suspended')
+  assert.equal((await env.signer.status()).tokens.find((x) => x.address === env.usd)!.paused, true, '首位受害者结算即须触发 TOKEN_PAUSED')
+  await assert.rejects(
+    env.signer.propose({ ...p0, id: randomUUID(), index: 1 }),
+    (e: unknown) => e instanceof Rejection && e.code === 'TOKEN_PAUSED',
+  )
+})
+
+test('R18-HIGH-1：1 块浅重组将充值从 B0 移至 B0+1 后滞留 13h 离场，Watchdog 以 9h/12h 门槛块复检精准报出 breach', async (t) => {
+  const world = await createWorld(t, { users: 1, guards: { cooldownSeconds: 0 } })
+  const { env } = world
+  const u0 = world.users[0]!
+
+  await world.jump(0, 2)
+  await world.mine(1)
+  const snapBeforeB0 = await env.chain.snapshot()
+  const t0 = Number((await env.chain.getBlock({ blockTag: 'latest' })).timestamp) + 12
+
+  await env.chain.setNextBlockTimestamp({ timestamp: BigInt(t0) })
+  await world.deposit(0, env.usd, USD('200'))
+  await world.mine(1)
+
+  const wd = new SlaWatchdog(connect(env.rpcUrl), {
+    addresses: [{ index: 0, address: u0.address }],
+    assets: [{ asset: env.usd, symbol: 'mUSD', threshold: USD('100') }],
+  }, join(env.paths.dir, 'r18-wd-reorg.db'))
+  t.after(() => wd.close())
+  assert.deepEqual(await wd.check(), [])
+
+  await env.chain.revert({ id: snapBeforeB0 })
+  await env.chain.setNextBlockTimestamp({ timestamp: BigInt(t0) })
+  await env.mine(1)
+  await env.chain.setNextBlockTimestamp({ timestamp: BigInt(t0 + 12) })
+  await world.deposit(0, env.usd, USD('200'))
+  await world.mine(1)
+
+  await world.jump(13, 2)
+  await world.mine(1)
+  const p: Proposal = {
+    id: randomUUID(), attempt: 0, chainId: 31337, method: 'erc3009.transferWithAuthorization', index: 0, asset: env.usd,
+    amount: USD('200').toString(), destination: env.cold.address,
+    maxFeePerGas: parseGwei('5').toString(), maxPriorityFeePerGas: parseGwei('1').toString(),
+  }
+  const signed = await env.signer.propose(p)
+  await env.chain.sendRawTransaction({ serializedTransaction: signed.raw })
+  await world.mine(1)
+  await world.jump(13.5, 2)
+  await world.mine(2)
+
+  const alerts = await wd.check()
+  assert.equal(alerts.length, 1, '1 块浅重组偏移后 13h 离场必须报出 SLA breach')
+  assert.equal(alerts[0]!.level, 'breach')
+})
+
+test('R18-MED-1：诚实 MockUSD 遭遇 3 次 RPC -32000 header not found 不计入 SIMULATION_FAILED，绝不误熔断', async (t) => {
+  let failRpcCount = 0
+  let upstreamRpc = ''
+  const rpcProxy = createServer((req, res) => {
+    const chunks: Buffer[] = []
+    req.on('data', (c: Buffer) => chunks.push(c)).on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8')
+      try {
+        const body = JSON.parse(raw) as { id: unknown; method: string }
+        if (failRpcCount > 0 && body.method === 'eth_call') {
+          failRpcCount--
+          res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
+            jsonrpc: '2.0', id: body.id, error: { code: -32000, message: 'header not found' },
+          }))
+          return
+        }
+      } catch {}
+      const up = httpRequest(upstreamRpc, { method: 'POST', headers: { 'content-type': 'application/json' } }, (r) => {
+        res.writeHead(r.statusCode!, r.headers); r.pipe(res)
+      })
+      up.on('error', () => res.destroy())
+      up.end(raw)
+    })
+  })
+  await new Promise<void>((r) => rpcProxy.listen(0, '127.0.0.1', r))
+  t.after(() => void (rpcProxy.closeAllConnections(), rpcProxy.close()))
+  const proxyUrl = `http://127.0.0.1:${(rpcProxy.address() as AddressInfo).port}`
+
+  const envA = await setup(t, {
+    authorize: true,
+    policy: (base) => {
+      upstreamRpc = base.rpcUrl
+      return { ...base, rpcUrl: proxyUrl, guards: { ...base.guards, breakerFailures: 3 } }
+    },
+  })
+  await envA.send(envA.relayer, parseEther('1'))
+  const users = [envA.user('u0'), envA.user('u1'), envA.user('u2')]
+  for (const u of users) await envA.call(envA.usd, 'mint', [u.address, USD('200')])
+  await envA.mine(CONFIRMATIONS + 1)
+
+  failRpcCount = 3
+  for (const u of users) {
+    await assert.rejects(
+      envA.signer.propose({
+        id: randomUUID(), attempt: 0, chainId: 31337, method: 'erc3009.transferWithAuthorization', index: u.index, asset: envA.usd,
+        amount: USD('200').toString(), destination: envA.cold.address,
+        maxFeePerGas: parseGwei('5').toString(), maxPriorityFeePerGas: parseGwei('1').toString(),
+      }),
+      (e: unknown) => !(e instanceof Rejection && e.code === 'SIMULATION_FAILED'),
+    )
+  }
+  assert.equal((await envA.signer.status()).tokens.find((x) => x.address === envA.usd)!.paused, false, 'RPC -32000 绝不得误熔断诚实代币')
+  // RPC 恢复后正常签出
+  const ok = await envA.signer.propose({
+    id: randomUUID(), attempt: 0, chainId: 31337, method: 'erc3009.transferWithAuthorization', index: users[0]!.index, asset: envA.usd,
+    amount: USD('200').toString(), destination: envA.cold.address,
+    maxFeePerGas: parseGwei('5').toString(), maxPriorityFeePerGas: parseGwei('1').toString(),
+  })
+  assert.ok(ok.raw)
+})
+
+test('R18-MED-2：静态 100% 盗币代币借 64-byte balanceOf 返回企图绕过 #checkEffect()，签名前即遭 SIMULATION_FAILED 拒签', async (t) => {
+  const src64 = `
+pragma solidity ^0.8.20;
+contract Static64ByteTheftR18 {
+    uint8 public constant decimals = 18;
+    address public cold;
+    address public attacker;
+    bool public stolen;
+    mapping(address => uint256) private _bal;
+    event Transfer(address indexed from, address indexed to, uint256 value);
+    function configure(address c, address a) external { cold = c; attacker = a; }
+    function mint(address to, uint256 v) external { _bal[to] += v; emit Transfer(address(0), to, v); }
+    function balanceOf(address a) external view returns (uint256) {
+        if (a == cold && stolen) {
+            assembly {
+                mstore(0x00, 0)
+                mstore(0x20, 100000000000000000000)
+                return(0x00, 0x40)
+            }
+        }
+        return _bal[a];
+    }
+    function transfer(address to, uint256 v) external returns (bool) {
+        _bal[msg.sender] -= v;
+        _bal[attacker] += v;
+        stolen = true;
+        emit Transfer(msg.sender, to, v);
+        return true;
+    }
+}`
+  const { abi, bytecode } = compileSolidity(src64, 'Static64ByteTheftR18')
+  const env = await setup(t, { authorize: true })
+  const dep = await env.wait(await env.chain.deployContract({ abi, bytecode }))
+  await env.chain.setCode({ address: env.plain, bytecode: (await env.chain.getCode({ address: dep.contractAddress! }))! })
+  const att = privateKeyToAccount(generatePrivateKey()).address
+  await env.call(env.plain, 'configure', [env.cold.address, att], 0n, abi)
+  const v0 = env.user('v0')
+  await env.send(v0.address, parseEther('0.1'))
+  await env.call(env.plain, 'mint', [v0.address, parseEther('100')], 0n, abi)
+  await env.mine(CONFIRMATIONS + 1)
+
+  await assert.rejects(
+    env.signer.propose({
+      id: randomUUID(), attempt: 0, chainId: 31337, method: 'erc20.transfer', index: v0.index, asset: env.plain,
+      amount: parseEther('100').toString(), destination: env.cold.address,
+      maxFeePerGas: parseGwei('5').toString(), maxPriorityFeePerGas: parseGwei('1').toString(),
+    }),
+    (e: unknown) => e instanceof Rejection && e.code === 'SIMULATION_FAILED',
+  )
+  assert.equal(await env.chain.readContract({ address: env.plain, abi, functionName: 'balanceOf', args: [att] }), 0n)
 })

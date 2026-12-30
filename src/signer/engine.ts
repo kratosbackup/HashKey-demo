@@ -1,5 +1,6 @@
 import {
   decodeFunctionData,
+  decodeFunctionResult,
   encodeFunctionData,
   keccak256,
   parseEventLogs,
@@ -17,6 +18,7 @@ import {
   eip3009Abi,
   erc20Abi,
   finalHeight,
+  isContractFault,
   isContractRevertError,
   isTransportError,
   LOCAL_CHAIN_ID,
@@ -231,7 +233,7 @@ export class SignerEngine {
       throw new Rejection('NONCE_CONSUMED', '该操作的 nonce 已上链，无法替换')
     }
     if (existing?.authNonce && token) {
-      const used = await this.#read(() => this.#authorizationUsed(token.address, source.address, existing.authNonce!))
+      const used = await this.#read(() => this.#authorizationUsed(token.address, source.address, existing.authNonce!), token.address)
       if (used) throw new Rejection('NONCE_CONSUMED', '该操作的 EIP-3009 授权已在链上使用，无法替换')
     }
 
@@ -411,8 +413,10 @@ export class SignerEngine {
       return { account: source, call: { to: recipient, value: 1n, data: '0x' }, gasCap: gas.native, authNonce: null, sourceBalance: balance, startBlock }
     }
 
-    const balance = await this.#read(() =>
-      this.#client.readContract({ address: token!.address, abi: erc20Abi, functionName: 'balanceOf', args: [source.address], blockNumber: latest.number }),
+    const balance = await this.#read(
+      () => this.#client.readContract({ address: token!.address, abi: erc20Abi, functionName: 'balanceOf', args: [source.address], blockNumber: latest.number }),
+      token!.address,
+      latest.number,
     )
     if (balance < amount) throw new Rejection('INSUFFICIENT_BALANCE', '代币余额不足')
 
@@ -447,7 +451,9 @@ export class SignerEngine {
    */
   async #authorizationNonce(token: TokenPolicy, from: Address, p: Proposal): Promise<Hex> {
     const previous = this.#store.lastRelay(p.index, p.asset)
-    if (previous && !(await this.#authorizationUsed(token.address, from, previous.authNonce!))) return previous.authNonce!
+    if (previous && !(await this.#read(() => this.#authorizationUsed(token.address, from, previous.authNonce!), token.address))) {
+      return previous.authNonce!
+    }
     return keccak256(stringToHex(`${this.#deployment}:${token.address}:${from}:${p.id}`))
   }
 
@@ -469,7 +475,7 @@ export class SignerEngine {
       }
       // 必须显式用 latest：有的节点默认按 pending 估算，会把待替换的旧交易也算进去
       return this.#client.estimateGas({ account: sender, ...call, blockTag: 'latest' })
-    })
+    }, call.to)
     const gas = estimate === 21_000n ? estimate : (estimate * 12n) / 10n
     if (gas > gasCap) throw new Rejection('GAS_LIMIT_EXCEEDED', `gas 用量 ${gas} 超过上限 ${gasCap}`)
     return gas
@@ -488,6 +494,12 @@ export class SignerEngine {
     const balanceOf = (owner: Address) => ({
       account: sender, to: token.address, data: encodeFunctionData({ abi: erc20Abi, functionName: 'balanceOf', args: [owner] }),
     })
+    const decodeBalance = (data: Hex): bigint => {
+      if (!/^0x[0-9a-fA-F]{64}$/.test(data)) {
+        throw new Rejection('SIMULATION_FAILED', 'balanceOf 返回数据长度异常')
+      }
+      return decodeFunctionResult({ abi: erc20Abi, functionName: 'balanceOf', data })
+    }
     await this.#read(async () => {
       const [block] = await this.#client.simulateBlocks({
         blockTag: 'latest',
@@ -495,11 +507,14 @@ export class SignerEngine {
       })
       const calls = block!.calls
       if (calls.some((c) => c.status !== 'success')) throw new Rejection('SIMULATION_FAILED', '余额预演执行失败')
-      const [fromBefore, toBefore, , fromAfter, toAfter] = calls.map((c) => (c.data === '0x' ? 0n : BigInt(c.data)))
-      if (toAfter! - toBefore! < amount || fromBefore! - fromAfter! > amount) {
+      const fromBefore = decodeBalance(calls[0]!.data)
+      const toBefore = decodeBalance(calls[1]!.data)
+      const fromAfter = decodeBalance(calls[3]!.data)
+      const toAfter = decodeBalance(calls[4]!.data)
+      if (toAfter - toBefore < amount || fromBefore - fromAfter > amount) {
         throw new Rejection('SIMULATION_FAILED', '预演到账金额与转账金额不符')
       }
-    })
+    }, token.address)
   }
 
   /** 代币自身造成的失败；达到阈值即持久化熔断并告警。 */
@@ -511,13 +526,17 @@ export class SignerEngine {
     if (reason) alert(`token-paused:${asset}`, '代币行为异常，已自动熔断', { asset, reason, id: operationId })
   }
 
-  /** 合约层失败转成 SIMULATION_FAILED；网络错误原样抛出，由调用方重试。 */
-  async #read<T>(fn: () => Promise<T>): Promise<T> {
+  /** 确证为合约层故障时转成 SIMULATION_FAILED；网络与节点 RPC -32000 瞬态/裁剪错误原样抛出，绝不误熔断诚实代币。 */
+  async #read<T>(fn: () => Promise<T>, token?: Address, blockNumber?: bigint): Promise<T> {
     try {
       return await fn()
     } catch (err) {
       if (err instanceof Rejection || isTransportError(err)) throw err
-      throw new Rejection('SIMULATION_FAILED', errorMessage(err))
+      const fault = token
+        ? await isContractFault(this.#client, token, err, blockNumber)
+        : isContractRevertError(err)
+      if (fault) throw new Rejection('SIMULATION_FAILED', errorMessage(err))
+      throw err
     }
   }
 
@@ -599,13 +618,15 @@ export class SignerEngine {
         try {
           settled = await this.#arrival(op, [sig], receipt)
         } catch (err) {
-          if (op.asset === 'native' || op.method === 'gas.topUp' || !isContractRevertError(err)) throw err
-          // 先持久化熔断再结案：合约在到账核验（balanceOf）阶段回滚，立即永久熔断该代币，绝不抛 INTERNAL 放行后续提案
+          if (op.asset === 'native' || op.method === 'gas.topUp' || !(await isContractFault(this.#client, op.asset, err, receipt.blockNumber))) {
+            throw err
+          }
+          // 先持久化熔断再结案：合约在到账核验（balanceOf）阶段发生合约故障，立即永久熔断该代币，绝不抛 INTERNAL 放行后续提案
           this.#fault(op.asset, 'shortfall', op.index, op.id, await this.#clock.now())
-          alert(`token-unreadable:${op.asset}`, '结算到账核验被代币合约回滚，已立即熔断代币', {
+          alert(`token-unreadable:${op.asset}`, '结算到账核验遭遇代币合约故障，已立即熔断代币', {
             id: op.id, asset: op.asset, index: op.index, hash: receipt.transactionHash, error: errorMessage(err),
           })
-          return failed('结算到账核验被代币合约回滚，已立即熔断代币')
+          return failed('结算到账核验遭遇代币合约故障，已立即熔断代币')
         }
         if (!settled) return failed('收款地址没有收到对应金额')
         if (settled.status === 'settled') {
@@ -617,9 +638,9 @@ export class SignerEngine {
                 amount: BigInt(settled.received),
               })
             } catch (err) {
-              if (!isContractRevertError(err)) throw err
+              if (!(await isContractFault(this.#client, op.asset as Address, err, BigInt(final)))) throw err
               this.#fault(op.asset as Address, 'shortfall', op.index, op.id, await this.#clock.now())
-              alert(`token-unreadable:${op.asset}`, 'EIP-3009 结算后余额核查被代币合约回滚，已立即熔断代币', {
+              alert(`token-unreadable:${op.asset}`, 'EIP-3009 结算后余额核查遭遇代币合约故障，已立即熔断代币', {
                 id: op.id, asset: op.asset, index: op.index, error: errorMessage(err),
               })
             }
@@ -627,9 +648,9 @@ export class SignerEngine {
             try {
               await this.#checkErc20SenderDebit(op, sig, receipt)
             } catch (err) {
-              if (!isContractRevertError(err)) throw err
+              if (!(await isContractFault(this.#client, op.asset as Address, err, receipt.blockNumber))) throw err
               this.#fault(op.asset as Address, 'shortfall', op.index, op.id, await this.#clock.now())
-              alert(`token-unreadable:${op.asset}`, 'ERC-20 发送方余额守恒核查被代币合约回滚，已立即熔断代币', {
+              alert(`token-unreadable:${op.asset}`, 'ERC-20 发送方余额守恒核查遭遇代币合约故障，已立即熔断代币', {
                 id: op.id, asset: op.asset, index: op.index, hash: receipt.transactionHash, error: errorMessage(err),
               })
             }
@@ -651,9 +672,17 @@ export class SignerEngine {
         if (await this.#authorizationStillValid(op, signatures, final)) return { status: 'suspended' }
         return failed('交易执行失败')
       } catch (err) {
-        if (op.method !== 'erc3009.transferWithAuthorization' || isTransportError(err)) throw err
-        // 仅该代币合约自身的只读方法（authorizationState / balanceOf）回滚：保持操作 suspended 锁住在途敞口，不向上抛 INTERNAL 拖死其他健康资产
-        alert(`token-unreadable:${op.asset}`, '代币合约只读查询回滚，保持该操作挂起并锁定敞口，不影响其他资产归集', {
+        if (
+          op.method !== 'erc3009.transferWithAuthorization' ||
+          op.asset === 'native' ||
+          !(await isContractFault(this.#client, op.asset, err, BigInt(final)))
+        ) {
+          throw err
+        }
+        // 代币合约只读方法（authorizationState / balanceOf）在结算期发生合约故障：
+        // 立即持久化 shortfall 熔断（锁死 L，防止跨地址继续盗币），同时保持操作 suspended 锁住在途敞口且不影响其他健康资产归集
+        this.#fault(op.asset, 'shortfall', op.index, op.id, await this.#clock.now())
+        alert(`token-unreadable:${op.asset}`, '代币合约只读查询发生合约故障，已立即熔断代币并保持该操作挂起锁定敞口', {
           id: op.id, asset: op.asset, index: op.index, error: errorMessage(err),
         })
         return { status: 'suspended' }
@@ -671,8 +700,15 @@ export class SignerEngine {
         if (await this.#authorizationStillValid(op, signatures, final)) return { status: 'suspended' }
         return failed('nonce 被其他交易占用')
       } catch (err) {
-        if (op.method !== 'erc3009.transferWithAuthorization' || isTransportError(err)) throw err
-        alert(`token-unreadable:${op.asset}`, '代币合约只读查询回滚，保持该操作挂起并锁定敞口，不影响其他资产归集', {
+        if (
+          op.method !== 'erc3009.transferWithAuthorization' ||
+          op.asset === 'native' ||
+          !(await isContractFault(this.#client, op.asset, err, BigInt(final)))
+        ) {
+          throw err
+        }
+        this.#fault(op.asset, 'shortfall', op.index, op.id, await this.#clock.now())
+        alert(`token-unreadable:${op.asset}`, '代币合约只读查询发生合约故障，已立即熔断代币并保持该操作挂起锁定敞口', {
           id: op.id, asset: op.asset, index: op.index, error: errorMessage(err),
         })
         return { status: 'suspended' }
@@ -686,8 +722,9 @@ export class SignerEngine {
           await this.#checkSilentDrain(op, final)
         }
       } catch (err) {
-        if (isTransportError(err)) throw err
-        alert(`token-unreadable:${op.asset}`, '代币合约只读查询回滚，继续等待交易上链并锁定敞口', {
+        if (!(await isContractFault(this.#client, op.asset, err, BigInt(final)))) throw err
+        this.#fault(op.asset, 'shortfall', op.index, op.id, await this.#clock.now())
+        alert(`token-unreadable:${op.asset}`, '代币合约只读查询发生合约故障，已立即熔断代币并继续锁定敞口', {
           id: op.id, asset: op.asset, index: op.index, error: errorMessage(err),
         })
       }
@@ -971,7 +1008,7 @@ export class SignerEngine {
         try {
           drained = await this.#checkSilentDrain(op, final)
         } catch (err) {
-          if (!isContractRevertError(err)) throw err
+          if (!(await isContractFault(this.#client, op.asset, err, BigInt(final)))) throw err
         }
         if (!drained) this.#fault(op.asset, 'shortfall', op.index, op.id, await this.#clock.now())
         alert(`missing-auth-event:${op.id}`, '授权在最终块已消费但缺少 AuthorizationUsed 事件，已立即熔断代币', {
@@ -983,14 +1020,17 @@ export class SignerEngine {
     }
     // 重组后新旧操作可能共用一个授权 nonce，同一份授权只能归属其中一个；
     // 但外部 Multicall 将不同授权打包进同一笔交易时，各操作按 (asset, authNonce) 独立归属，互不排斥。
+    let checkBlock = BigInt(final)
     try {
       if (this.#store.claimedAuthorizationByOther(op.id, op.asset, op.authNonce, event.transactionHash)) {
         await this.#checkSilentDrain(op, final)
         return { status: 'failed', reason: '授权已由其他操作结算', blockNumber: final }
       }
       const receipt = (await this.#receipt(event.transactionHash))!
+      checkBlock = receipt.blockNumber
       const ownMatched = await this.#matchArrival(op, signatures, receipt)
       if (ownMatched) {
+        checkBlock = BigInt(final)
         await this.#checkSilentDrain(op, final, {
           txHash: receipt.transactionHash,
           blockNumber: Number(receipt.blockNumber),
@@ -1003,10 +1043,12 @@ export class SignerEngine {
       const siblings = this.#store.operationsByAuthNonce(op.asset, op.authNonce)
         .filter((other) => other.id !== op.id && other.index === op.index)
       for (const other of siblings) {
+        checkBlock = receipt.blockNumber
         const otherMatched = await this.#matchArrival(other, this.#store.signatures(other.id), receipt)
         if (!otherMatched) continue
         const now = await this.#clock.now()
         if (other.status !== 'settled') this.#store.conclude(other.id, 'settled', receipt.transactionHash, now)
+        checkBlock = BigInt(final)
         await this.#checkSilentDrain(other, final, {
           txHash: receipt.transactionHash,
           blockNumber: Number(receipt.blockNumber),
@@ -1020,13 +1062,13 @@ export class SignerEngine {
       alert(`not-received:${op.id}`, '交易成功但收款地址没有收到对应金额', { id: op.id, hash: receipt.transactionHash })
       return { status: 'failed', reason: '收款地址没有收到对应金额', blockNumber: final }
     } catch (err) {
-      if (!isContractRevertError(err)) throw err
-      // AuthorizationUsed 已确证授权在链上执行，但到账/发送方余额核验被合约回滚：立即持久化熔断，防止落入 suspended 绕过 TOKEN_PAUSED
+      if (!(await isContractFault(this.#client, op.asset, err, checkBlock))) throw err
+      // AuthorizationUsed 已确证授权在链上执行，但到账/发送方余额核验遭遇合约故障：立即持久化熔断，防止落入 suspended 绕过 TOKEN_PAUSED
       this.#fault(op.asset, 'shortfall', op.index, op.id, await this.#clock.now())
-      alert(`token-unreadable:${op.asset}`, 'EIP-3009 已消费授权的到账/余额核验被代币合约回滚，已立即熔断代币', {
+      alert(`token-unreadable:${op.asset}`, 'EIP-3009 已消费授权的到账/余额核验遭遇代币合约故障，已立即熔断代币', {
         id: op.id, asset: op.asset, index: op.index, hash: event.transactionHash, error: errorMessage(err),
       })
-      return { status: 'failed', reason: '已消费授权的到账/余额核验被代币合约回滚，已立即熔断代币', blockNumber: final }
+      return { status: 'failed', reason: '已消费授权的到账/余额核验遭遇代币合约故障，已立即熔断代币', blockNumber: final }
     }
   }
 
