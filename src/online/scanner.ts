@@ -196,8 +196,9 @@ export class Scanner {
 
   /**
    * 重新核对因 balanceOf 查询失败而暂挂的 unavailable 充值：
-   * - 结合最近一次 deficit 区块处的基线盈余核验真实净增，放行确实到账的 unavailable 充值，不被历史虚假事件阻断；
-   * - 无法覆盖的 unavailable 转为 deficit 隔离；
+   * - 按 blockNumber 递增逐块核验每批 unavailable 记录，复用与 #findDeficits() 一致的单块真实净增规则，
+   *   防止未对账正向 rebase 盈余在 balanceOf 恢复时洗白虚假 Transfer 事件，也不让同窗口的虚假事件连坐打死真实充值；
+   * - 若历史区块因合约当时 revert（如 Mode.BalanceReverts）而永久不可读，但当前游标已恢复可读，则回退至游标基线净增核验；
    * - 已确证为 deficit 的虚假事件绝不因后续链上余额自然增加（如正向 rebase）自动放行为 final。
    */
   async releaseHeld(): Promise<void> {
@@ -206,31 +207,56 @@ export class Scanner {
     if (!cursor || held.length === 0) return
     const addresses = new Map(this.#store.addresses().map((a) => [a.index, a.address]))
     for (const { index, asset } of held) {
-      const unavailable = this.#store.heldBalance(index, asset, 'unavailable')
-      if (unavailable === 0n) continue
+      const rows = this.#store.heldMovements(index, asset, 'unavailable')
+      if (rows.length === 0) continue
       const address = addresses.get(index)!
       const actual = await this.balanceAt(index, asset, address, cursor.number)
       if (actual === null) continue
-      const confirmed = this.#store.balance(index, asset)
-      const deficitBlock = this.#store.latestDeficitBlock(index, asset)
-      let priorSurplus = 0n
-      if (deficitBlock !== null) {
-        const baseline = await this.balanceAt(index, asset, address, deficitBlock)
-        if (baseline === null) continue
-        const confirmedAtBaseline = this.#store.finalBalanceUpTo(index, asset, deficitBlock)
-        const unavailableAtBaseline = this.#store.heldBalanceUpTo(index, asset, deficitBlock, 'unavailable')
-        if (baseline > confirmedAtBaseline + unavailableAtBaseline) {
-          priorSurplus = baseline - confirmedAtBaseline - unavailableAtBaseline
+
+      const byBlock = Map.groupBy(rows, (m) => m.blockNumber)
+      for (const [blockNumber, blockRows] of [...byBlock.entries()].sort(([a], [b]) => a - b)) {
+        const blockDelta = blockRows.reduce((sum, m) => sum + m.delta, 0n)
+        const [prevActual, blockActual] = await Promise.all([
+          this.#balanceBefore(index, asset, address, blockNumber - 1),
+          blockNumber === cursor.number ? Promise.resolve(actual) : this.balanceAt(index, asset, address, blockNumber),
+        ])
+        const confirmedNow = this.#store.balance(index, asset)
+        if (blockActual !== null) {
+          // 单块历史状态可读：严格校验单块真实净增（防止正向 rebase 盈余洗白虚假事件）且游标处账面不超链上余额
+          const bookBefore = this.#store.finalBalanceUpTo(index, asset, blockNumber - 1)
+          const floor = prevActual !== null && prevActual > bookBefore ? prevActual : bookBefore
+          if (blockActual >= floor + blockDelta && actual >= confirmedNow + blockDelta) {
+            this.#store.releaseBlock(index, asset, blockNumber, 'unavailable')
+            log.info('余额查询恢复，单块暂挂充值核实通过并入账', { index, asset, blockNumber })
+          } else {
+            this.#store.markHeldDeficitBlock(index, asset, blockNumber)
+            alert(`deficit:${accountKey(index, asset)}`, '余额查询恢复后单块净增不足，转为缺口隔离', {
+              index, asset, blockNumber, expected: floor + blockDelta, actual: blockActual,
+            })
+          }
+          continue
         }
-      }
-      if (actual >= confirmed + priorSurplus + unavailable) {
-        this.#store.release(index, asset, 'unavailable')
-        log.info('余额查询恢复，暂挂充值核实通过并入账', { index, asset })
-      } else {
-        this.#store.markHeldDeficit(index, asset)
-        alert(`deficit:${accountKey(index, asset)}`, '余额查询恢复后仍低于待核实金额，转为缺口隔离', {
-          index, asset, expected: confirmed + priorSurplus + unavailable, actual,
-        })
+        // 历史区块合约本身 revert（如 Mode.BalanceReverts），当前游标已恢复：按游标基线净增核验该区块
+        const deficitBlock = this.#store.latestDeficitBlock(index, asset)
+        let priorSurplus = 0n
+        if (deficitBlock !== null) {
+          const baseline = await this.balanceAt(index, asset, address, deficitBlock)
+          if (baseline === null) continue
+          const confirmedAtBaseline = this.#store.finalBalanceUpTo(index, asset, deficitBlock)
+          const unavailableAtBaseline = this.#store.heldBalanceUpTo(index, asset, deficitBlock, 'unavailable')
+          if (baseline > confirmedAtBaseline + unavailableAtBaseline) {
+            priorSurplus = baseline - confirmedAtBaseline - unavailableAtBaseline
+          }
+        }
+        if (actual >= confirmedNow + priorSurplus + blockDelta) {
+          this.#store.releaseBlock(index, asset, blockNumber, 'unavailable')
+          log.info('余额查询恢复，暂挂充值核实通过并入账', { index, asset, blockNumber })
+        } else {
+          this.#store.markHeldDeficitBlock(index, asset, blockNumber)
+          alert(`deficit:${accountKey(index, asset)}`, '余额查询恢复后仍低于待核实金额，转为缺口隔离', {
+            index, asset, blockNumber, expected: confirmedNow + priorSurplus + blockDelta, actual,
+          })
+        }
       }
     }
   }

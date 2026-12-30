@@ -32,7 +32,7 @@ CREATE TABLE IF NOT EXISTS agent_rejections (
 ) STRICT;
 `
 
-/** 仅对由账户/链上状态导致的拒绝码设账户级退避；提案自身非法（如 DESTINATION_NOT_ALLOWED / METHOD_NOT_ALLOWED）绝不设退避，防止恶意提案毒化正常调度或降级兜底。 */
+/** 仅对由账户/链上状态导致的拒绝码设账户级退避；提案自身参数错误（如 BELOW_MINIMUM / DESTINATION_NOT_ALLOWED / METHOD_NOT_ALLOWED）绝不设退避，且仅在确定性调度路径显式启用，防止不可信 LLM 毒化退避压制 fallback。 */
 const BACKOFF_CODES = new Set([
   'COOLDOWN',
   'SIMULATION_FAILED',
@@ -40,11 +40,7 @@ const BACKOFF_CODES = new Set([
   'BUDGET_EXCEEDED',
   'TOPUP_TOO_LARGE',
   'RELAYER_UNDERFUNDED',
-  'INSUFFICIENT_BALANCE',
-  'BELOW_MINIMUM',
-  'UNECONOMIC',
   'TOKEN_PAUSED',
-  'COST_TOO_HIGH',
   'GAS_LIMIT_EXCEEDED',
 ])
 
@@ -98,15 +94,15 @@ export class Journal extends Database {
     })
   }
 
-  /** 被明确拒绝的 attempt 从未产生签名，可以删除；操作若没有其他签名则整体关闭，并按拒绝码记录账户退避。 */
-  reject(p: Proposal, code: string, options?: { nowSec?: number; balance?: string }): void {
+  /** 被明确拒绝的 attempt 从未产生签名，可以删除；操作若没有其他签名则整体关闭，仅在显式 recordBackoff=true（确定性调度路径）且命中账户状态拒绝码时记录退避。 */
+  reject(p: Proposal, code: string, options?: { nowSec?: number; balance?: string; recordBackoff?: boolean }): void {
     this.transaction(() => {
       this.run('DELETE FROM agent_attempts WHERE id = ? AND attempt = ? AND raw IS NULL', p.id, p.attempt)
       this.run(
         `UPDATE agent_operations SET status = 'rejected', reason = ? WHERE id = ? AND NOT EXISTS (SELECT 1 FROM agent_attempts a WHERE a.id = agent_operations.id)`,
         code, p.id,
       )
-      if (!BACKOFF_CODES.has(code)) {
+      if (!options?.recordBackoff || !BACKOFF_CODES.has(code)) {
         this.run(
           `INSERT INTO agent_rejections (idx, asset, code, count, retry_after, balance) VALUES (?, ?, ?, 0, 0, NULL)
            ON CONFLICT (idx, asset) DO UPDATE SET code = excluded.code, count = 0, retry_after = 0, balance = NULL`,

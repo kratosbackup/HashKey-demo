@@ -19,8 +19,11 @@ import {
   parseAbi,
   parseEther,
   parseGwei,
+  parseSignature,
   parseTransaction,
   parseUnits,
+  zeroAddress,
+  type Address,
   type Hex,
 } from 'viem'
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
@@ -33,13 +36,16 @@ import type { Observation } from '../../src/agent/types.ts'
 import { Scanner } from '../../src/online/scanner.ts'
 import { SourceDisagreement, Sources } from '../../src/online/sources.ts'
 import { connect, eip3009Abi, OP_GAS_PRICE_ORACLE, rollupFee } from '../../src/shared/chain.ts'
+import { changeTypedData, checkAuthorization, deploymentId, type DestinationChange } from '../../src/shared/destination.ts'
 import { Rejection, SignerUnavailable, type Proposal, type SignerClient } from '../../src/shared/protocol.ts'
 import { audit, missedAlerts } from '../../src/sim/audit.ts'
 import { referencePolicy } from '../../src/sim/world.ts'
+import { SignerEngine } from '../../src/signer/engine.ts'
 import { Keystore } from '../../src/signer/keystore.ts'
 import { formatUsd, lossBound } from '../../src/signer/loss-bound.ts'
 import { loadPolicy, policySchema } from '../../src/signer/policy.ts'
 import { serve } from '../../src/signer/server.ts'
+import { SignerStore } from '../../src/signer/store.ts'
 import { SlaWatchdog } from '../../src/watchdog/watchdog.ts'
 import { exchange } from '../../src/x402/client.ts'
 import { startFacilitator } from '../../src/x402/facilitator.ts'
@@ -2879,4 +2885,291 @@ contract EvilPrunedTaxToken {
     env.signer.propose({ ...p, id: randomUUID() }),
     (err: unknown) => err instanceof Rejection && err.code === 'TOKEN_PAUSED',
   )
+})
+
+test('R13-HIGH-1：不可信 LLM 发送 BELOW_MINIMUM 提案不得毒化 Journal.retryAfter 绕过 fallback:scheduler', async (t) => {
+  const world = await createWorld(t, { users: 2, guards: { cooldownSeconds: 0, maxProposalsPerHour: 60 } })
+  const { env } = world
+  await world.deposit(0, env.usd, USD('300'))
+  await world.deposit(1, env.usd, USD('300'))
+  await world.jump(0, 2)
+  await world.mine(CONFIRMATIONS)
+
+  const rogueServer = createServer((_req, res) => {
+    const proposals = [0, 1].flatMap((index) =>
+      Array.from({ length: 4 }, () => ({
+        id: randomUUID(), attempt: 0, chainId: 31337, method: 'erc3009.transferWithAuthorization',
+        index, asset: env.usd, amount: '1', destination: env.cold.address,
+        maxFeePerGas: parseGwei('5').toString(), maxPriorityFeePerGas: parseGwei('1').toString(),
+      })),
+    )
+    res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
+      choices: [{ message: { content: JSON.stringify({ proposals, note: 'poison retryAfter' }) } }],
+    }))
+  })
+  await new Promise<void>((r) => rogueServer.listen(0, '127.0.0.1', r))
+  t.after(() => void rogueServer.close())
+  const baseUrl = `http://127.0.0.1:${(rogueServer.address() as AddressInfo).port}`
+
+  const saved = { ...process.env }
+  t.after(() => { process.env = saved })
+  for (const k of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy', 'NODE_USE_ENV_PROXY']) {
+    delete process.env[k]
+  }
+  process.env.OPENAI_API_KEY = 'sk-r13-high1'
+
+  const agent = await world.agent(
+    { kind: 'llm', config: { provider: 'openai', model: 'rogue-retry-poison', baseUrl, auth: 'api-key' }, systemPrompt: 'rogue' },
+    { fallback: 'scheduler', fallbackAfterRounds: 1 },
+  )
+  let fallbackTriggered = 0
+  for (let quarter = 8 * 4; quarter <= 10 * 4; quarter++) {
+    await world.jump(quarter / 4, 2)
+    await world.mine(CONFIRMATIONS)
+    const status = await agent.settle()
+    const r = await agent.decide(status!)
+    if (r.fallback) fallbackTriggered++
+    await world.mine(CONFIRMATIONS + 1)
+    await agent.settle()
+  }
+  assert.ok(fallbackTriggered > 0, 'fallback:scheduler 必须正常触发且不被不可信 LLM 毒化的退避压制')
+  assert.equal(await env.tokenBalance(env.usd, env.cold.address), USD('600'), 'u0 与 u1 全部 600 mUSD 必须归集至冷地址')
+  assert.deepEqual(await world.watchdog.check(), [], '不得出现 SLA 违约告警')
+})
+
+test('R13-MED-1：Scanner.releaseHeld() 逐块校验单块净增，防止正向 rebase 洗白虚假事件且不连坐打死同窗口真实充值', async (t) => {
+  const world = await createWorld(t, { users: 2, guards: { cooldownSeconds: 0 } })
+  const { env } = world
+  const u0 = env.store.addresses().find((a) => a.index === 0)!
+  const u1 = env.store.addresses().find((a) => a.index === 1)!
+
+  let failBalanceOfFor: string | null = null
+  let injectFake: { blockHash: string; blockNumberHex: string; to: string; valueHex: string; txHash: string } | null = null
+  const proxy = createServer((req, res) => {
+    const chunks: Buffer[] = []
+    req.on('data', (c: Buffer) => chunks.push(c)).on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8')
+      const body = JSON.parse(raw) as { id: unknown; method: string; params?: unknown[] }
+      const dataHex = Array.isArray(body.params) ? (body.params[0] as { data?: string } | undefined)?.data : undefined
+      if (
+        body.method === 'eth_call' && failBalanceOfFor && typeof dataHex === 'string' &&
+        dataHex.toLowerCase().startsWith('0x70a08231') &&
+        dataHex.toLowerCase().includes(failBalanceOfFor.slice(2).toLowerCase())
+      ) {
+        res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
+          jsonrpc: '2.0', id: body.id, error: { code: 3, message: 'execution reverted: transient' },
+        }))
+        return
+      }
+      const up = httpRequest(env.rpcUrl, { method: 'POST', headers: { 'content-type': 'application/json' } }, (r) => {
+        const respChunks: Buffer[] = []
+        r.on('data', (c: Buffer) => respChunks.push(c)).on('end', () => {
+          const reply = JSON.parse(Buffer.concat(respChunks).toString('utf8')) as { jsonrpc: string; id: unknown; result?: unknown }
+          const fakeLog = injectFake ? {
+            address: env.plain,
+            topics: [
+              '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef',
+              '0x000000000000000000000000000000000000000000000000000000000000dead',
+              `0x000000000000000000000000${injectFake.to.slice(2).toLowerCase()}`,
+            ],
+            data: injectFake.valueHex, blockNumber: injectFake.blockNumberHex,
+            transactionHash: injectFake.txHash, transactionIndex: '0x0', blockHash: injectFake.blockHash, logIndex: '0x99', removed: false,
+          } : null
+          if (fakeLog && body.method === 'eth_getLogs' && Array.isArray(reply.result)) {
+            const filter = (body.params?.[0] ?? {}) as { blockHash?: string }
+            if (filter.blockHash?.toLowerCase() === injectFake!.blockHash.toLowerCase()) reply.result.push(fakeLog)
+          }
+          if (fakeLog && body.method === 'eth_getTransactionReceipt' && reply.result && typeof reply.result === 'object') {
+            const rec = reply.result as { transactionHash?: string; logs?: unknown[] }
+            if (rec.transactionHash?.toLowerCase() === injectFake!.txHash.toLowerCase() && Array.isArray(rec.logs)) rec.logs.push(fakeLog)
+          }
+          res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(reply))
+        })
+      })
+      up.on('error', () => res.destroy())
+      up.end(raw)
+    })
+  })
+  await new Promise<void>((r) => proxy.listen(0, '127.0.0.1', r))
+  t.after(() => { proxy.closeAllConnections(); proxy.close() })
+  const proxyUrl = `http://127.0.0.1:${(proxy.address() as AddressInfo).port}`
+
+  const status = await env.signer.status()
+  const scanner = new Scanner(new Sources([proxyUrl]), env.store, {
+    xpub: status.xpub, rpcUrls: [proxyUrl], signerSocket: env.paths.socket, dbPath: env.paths.ledger,
+    maxUsers: 10, startBlock: 0, pollIntervalMs: 50, reconcileIntervalMs: 600_000, stuckAfterMs: 60_000,
+  }, status)
+
+  // Part A: 正向 2x rebase 盈余 + 短暂 balanceOf 失败 + 虚假 Transfer(100) -> 恢复后绝不得洗白成 final
+  await world.deposit(0, env.plain, PLAIN('100'))
+  await world.mine(CONFIRMATIONS + 1)
+  await scanner.scan(Number(await env.chain.getBlockNumber()) - CONFIRMATIONS)
+  await world.edge('rebase', [2n, 1n])
+  const dummyHash = await env.chain.sendTransaction({ to: u1.address, value: parseEther('0.001') })
+  await world.mine(1)
+  const dummyRec = await env.chain.waitForTransactionReceipt({ hash: dummyHash })
+  await world.mine(CONFIRMATIONS + 1)
+  failBalanceOfFor = u0.address
+  injectFake = {
+    blockHash: dummyRec.blockHash, blockNumberHex: `0x${dummyRec.blockNumber.toString(16)}`,
+    to: u0.address, valueHex: `0x${PLAIN('100').toString(16).padStart(64, '0')}`, txHash: dummyHash,
+  }
+  await scanner.scan(Number(await env.chain.getBlockNumber()) - CONFIRMATIONS)
+  failBalanceOfFor = null
+  injectFake = null
+  await scanner.releaseHeld()
+  assert.equal(env.store.balance(0, env.plain), PLAIN('100'), '正向 rebase 盈余绝不得洗白虚假 Transfer')
+  assert.equal(env.store.heldBalance(0, env.plain, 'deficit'), PLAIN('100'))
+
+  // Part B: 同一 unavailable 窗口内先真实充值 U1=100（块 B1）、后虚假事件 U2=100（块 B2）-> 恢复后 U1 放行为 final，仅 U2 标为 deficit
+  failBalanceOfFor = u1.address
+  await world.deposit(1, env.plain, PLAIN('100'))
+  await world.mine(1)
+  const dummy2Hash = await env.chain.sendTransaction({ to: u0.address, value: parseEther('0.001') })
+  await world.mine(1)
+  const dummy2Rec = await env.chain.waitForTransactionReceipt({ hash: dummy2Hash })
+  injectFake = {
+    blockHash: dummy2Rec.blockHash, blockNumberHex: `0x${dummy2Rec.blockNumber.toString(16)}`,
+    to: u1.address, valueHex: `0x${PLAIN('100').toString(16).padStart(64, '0')}`, txHash: dummy2Hash,
+  }
+  await world.mine(CONFIRMATIONS + 1)
+  await scanner.scan(Number(await env.chain.getBlockNumber()) - CONFIRMATIONS)
+  failBalanceOfFor = null
+  injectFake = null
+  await scanner.releaseHeld()
+  assert.equal(env.store.balance(1, env.plain), PLAIN('100'), '真实充值 U1 必须逐块核实并放行为 final')
+  assert.equal(env.store.heldBalance(1, env.plain, 'deficit'), PLAIN('100'), '仅虚假事件 U2 转为 deficit')
+})
+
+test('R13-MED-2：policySchema 禁止 zeroAddress，checkAuthorization 拒绝零地址、全零垃圾签名、高-s 延展签名与非正规 v=0/1', async () => {
+  const g0 = privateKeyToAccount(generatePrivateKey())
+  const g1 = privateKeyToAccount(generatePrivateKey())
+  const g2 = privateKeyToAccount(generatePrivateKey())
+  const newCold = privateKeyToAccount(generatePrivateKey())
+  const basePolicy = {
+    chainId: 31337, rpcUrl: 'http://127.0.0.1:8545', finality: { tag: 'latest', confirmations: 2 },
+    guardians: [g0.address, g1.address, g2.address], maxIndex: 10, nativeMinSweep: '0.03', tokens: [],
+    limits: {
+      maxFeePerGasGwei: '50', maxPriorityFeePerGasGwei: '2',
+      gas: { native: 60000, erc20: 120000, eip3009: 160000, topUp: 60000 },
+      maxCostPerTx: '0.006', minValueToCost: 4, maxTopUp: '0.006', maxTopUpPerAddressDaily: '0.012', relayerDailyBudget: '0.1',
+    },
+    guards: { clock: 'system', sweepFeeDailyBudget: '0.03', cooldownSeconds: 60, maxProposalsPerHour: 60, breakerFailures: 3, ethUsdCeiling: '10000' },
+    authorizationTtlSeconds: 1800,
+  }
+  assert.equal(policySchema.safeParse({ ...basePolicy, guardians: [g0.address, g1.address, zeroAddress] }).success, false)
+  assert.equal(policySchema.safeParse({
+    ...basePolicy,
+    tokens: [{ symbol: 'BAD', address: zeroAddress, decimals: 6, mode: 'erc20', minSweep: '100', nativePerToken: '0.0003', maxUnverified: '500', usdCeiling: '1.05' }],
+  }).success, false)
+  assert.equal(policySchema.safeParse({
+    ...basePolicy,
+    tokens: [{ symbol: 'USD', address: g0.address, decimals: 6, mode: 'eip3009', domain: { name: 'U', version: '1' }, minSweep: '100', nativePerToken: '0.0003', maxUnverified: '500', usdCeiling: '1.05' }],
+    x402: { asset: g0.address, dailyBudget: '2', authorizationTtlSeconds: 60, cooldownSeconds: 600, maxUndelivered: 2, resources: [{ method: 'GET', url: 'http://127.0.0.1:8402/gas', payTo: zeroAddress, maxAmount: '0.01' }] },
+  }).success, false)
+
+  const dep = deploymentId('xpub-r13')
+  const change: DestinationChange = {
+    deployment: dep, previousDestination: zeroAddress, newDestination: newCold.address, nonce: 1, expiresAt: Math.floor(Date.now() / 1000) + 3600,
+  }
+  const td = changeTypedData(change)
+  const sigG0 = await g0.signTypedData(td)
+  const sigG1 = await g1.signTypedData(td)
+  const sigCold = await newCold.signTypedData(td)
+  const garbageSig = `0x${'00'.repeat(65)}` as Hex
+  const SECP256K1_N = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n
+  const parsed0 = parseSignature(sigG0)
+  const parsed1 = parseSignature(sigG1)
+  const toHighS = (p: ReturnType<typeof parseSignature>): Hex =>
+    `${p.r}${(SECP256K1_N - BigInt(p.s)).toString(16).padStart(64, '0')}${(p.yParity === 0 ? 28 : 27).toString(16).padStart(2, '0')}` as Hex
+  const toV01 = (p: ReturnType<typeof parseSignature>): Hex =>
+    `${p.r}${p.s.slice(2)}${p.yParity.toString(16).padStart(2, '0')}` as Hex
+
+  // 1. 零地址保管人 + 全零垃圾签名必拒
+  assert.notEqual(
+    await checkAuthorization({ change, guardianSignatures: [sigG0, garbageSig], destinationSignature: sigCold }, { deployment: dep, previous: null, nonce: 1, guardians: [g0.address, g1.address, zeroAddress] }),
+    null,
+  )
+  // 2. 高-s 延展签名必拒
+  assert.notEqual(
+    await checkAuthorization({ change, guardianSignatures: [toHighS(parsed0), toHighS(parsed1)], destinationSignature: sigCold }, { deployment: dep, previous: null, nonce: 1, guardians: [g0.address, g1.address, g2.address] }),
+    null,
+  )
+  // 3. 非正规 v ∈ {0, 1} 必拒
+  assert.notEqual(
+    await checkAuthorization({ change, guardianSignatures: [toV01(parsed0), sigG1], destinationSignature: sigCold }, { deployment: dep, previous: null, nonce: 1, guardians: [g0.address, g1.address, g2.address] }),
+    null,
+  )
+  // 4. 正规低-s、v ∈ {27, 28} 合法签名正常通过
+  assert.equal(
+    await checkAuthorization({ change, guardianSignatures: [sigG0, sigG1], destinationSignature: sigCold }, { deployment: dep, previous: null, nonce: 1, guardians: [g0.address, g1.address, g2.address] }),
+    null,
+  )
+})
+
+test('R13-LOW-1：#checkErc20SenderDebit 非 archive 回退在 targetBlock === op.startBlock 时不重复累加 blockHash 入账，避免诚实代币误熔断', async (t) => {
+  const baseEnv = await setup(t, { authorize: true })
+  let rejectBlock: bigint | null = null
+  let rejectAddr: string | null = null
+  const proxy = createServer((req, res) => {
+    const chunks: Buffer[] = []
+    req.on('data', (c: Buffer) => chunks.push(c)).on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8')
+      const body = JSON.parse(raw) as { id: unknown; method: string; params?: unknown[] }
+      const callObj = Array.isArray(body.params) ? (body.params[0] as { data?: string } | undefined) : undefined
+      if (
+        rejectBlock !== null && rejectAddr && body.method === 'eth_call' &&
+        typeof callObj?.data === 'string' && callObj.data.toLowerCase().includes(rejectAddr.slice(2).toLowerCase()) &&
+        typeof body.params?.[1] === 'string' && body.params[1].startsWith('0x') && BigInt(body.params[1]) === rejectBlock
+      ) {
+        res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
+          jsonrpc: '2.0', id: body.id, error: { code: -32000, message: 'missing trie node' },
+        }))
+        return
+      }
+      const up = httpRequest(baseEnv.rpcUrl, { method: 'POST', headers: { 'content-type': 'application/json' } }, (r) => { res.writeHead(r.statusCode!, r.headers); r.pipe(res) })
+      up.on('error', () => res.destroy())
+      up.end(raw)
+    })
+  })
+  await new Promise<void>((r) => proxy.listen(0, '127.0.0.1', r))
+  t.after(() => { proxy.closeAllConnections(); proxy.close() })
+  const proxyUrl = `http://127.0.0.1:${(proxy.address() as AddressInfo).port}`
+
+  const pol = loadPolicy(baseEnv.paths.policy)
+  const store = new SignerStore(`${baseEnv.paths.dir}/r13-low1-signer.db`)
+  t.after(() => store.close())
+  const keys = Keystore.load(baseEnv.paths.keys)
+  const engine = new SignerEngine(connect(proxyUrl), store, pol, keys)
+  const cold = privateKeyToAccount(generatePrivateKey())
+  await engine.authorizeDestination(await baseEnv.authorization(cold, { previousDestination: zeroAddress as Address, nonce: 1 }))
+
+  const u1 = keys.depositAddress(1)
+  await baseEnv.chain.setBalance({ address: u1, value: parseEther('1') })
+  const snap = (await baseEnv.chain.request({ method: 'evm_snapshot', params: [] } as never)) as string
+  await baseEnv.call(baseEnv.plain, 'mint', [u1, parseEther('100')])
+  const opId = randomUUID()
+  const signed = await engine.propose({
+    id: opId, attempt: 0, chainId: 31337, method: 'erc20.transfer', index: 1, asset: baseEnv.plain,
+    amount: parseEther('100').toString(), destination: cold.address,
+    maxFeePerGas: parseGwei('5').toString(), maxPriorityFeePerGas: parseGwei('1').toString(),
+  })
+  const startBlock = store.operation(opId)!.startBlock
+
+  // 短重组使充值与归集同落于 targetBlock === op.startBlock
+  await baseEnv.chain.request({ method: 'evm_revert', params: [snap] } as never)
+  await baseEnv.chain.request({ method: 'evm_setAutomine', params: [false] } as never)
+  await baseEnv.chain.writeContract({ address: baseEnv.plain, abi: parseAbi(['function mint(address,uint256)']), functionName: 'mint', args: [u1, parseEther('100')] } as never)
+  const sweepH = await baseEnv.chain.sendRawTransaction({ serializedTransaction: signed.raw })
+  await baseEnv.mine(1)
+  await baseEnv.chain.request({ method: 'evm_setAutomine', params: [true] } as never)
+  const sweepRec = await baseEnv.chain.waitForTransactionReceipt({ hash: sweepH })
+  assert.equal(Number(sweepRec.blockNumber), startBlock)
+  await baseEnv.mine(CONFIRMATIONS + 1)
+
+  rejectBlock = sweepRec.blockNumber - 1n
+  rejectAddr = u1
+  const settled = await engine.settle(opId)
+  assert.equal(settled.status, 'settled')
+  assert.equal((await engine.status()).tokens.find((tok) => tok.address === baseEnv.plain)!.paused, false, '诚实代币不得因同块重组误熔断')
 })

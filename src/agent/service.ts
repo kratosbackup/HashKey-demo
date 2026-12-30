@@ -155,9 +155,13 @@ export class AgentService {
     }
     const nowSec = Math.floor(Date.parse(observation.now) / 1000)
     const beforeOpenIds = new Set(this.#journal.operations('open').map((o) => o.id))
+    // 仅允许确定性调度器（offline scheduler/naive）写入账户级 retryAfter 退避；不可信 LLM/失控策略的拒签绝不得毒化 retryAfter 压制 fallback:scheduler
+    const trustedDeterministic = this.#engine.kind === 'offline' && (this.#engine.strategy === 'scheduler' || this.#engine.strategy === 'naive')
     const outcome = await this.#dispatcher.submit(
       decision.proposals,
-      this.#fallback === 'scheduler' ? { maxProposals: MAX_UNTRUSTED_PROPOSALS_PER_ROUND, nowSec } : { nowSec },
+      this.#fallback === 'scheduler'
+        ? { maxProposals: MAX_UNTRUSTED_PROPOSALS_PER_ROUND, nowSec, recordBackoff: trustedDeterministic }
+        : { nowSec, recordBackoff: trustedDeterministic },
     )
     const fallback = this.#fallback === 'scheduler'
       ? await this.#maybeFallback(observation, decision, outcome, agentError, beforeOpenIds)
@@ -199,7 +203,10 @@ export class AgentService {
       takeover: true,
       fallbackProposals: fallbackDecision.proposals.length,
     })
-    const fbOutcome = await this.#dispatcher.submit(fallbackDecision.proposals, { nowSec: Math.floor(Date.parse(observation.now) / 1000) })
+    const fbOutcome = await this.#dispatcher.submit(fallbackDecision.proposals, {
+      nowSec: Math.floor(Date.parse(observation.now) / 1000),
+      recordBackoff: true,
+    })
     if ((fbOutcome.rejected.INSUFFICIENT_BALANCE ?? 0) > 0) this.#reconcileRequested = true
     const needsMore = this.#hasRemainingApproaching(observation, approaching, fallbackDecision.proposals)
       || fbOutcome.accepted === 0
@@ -379,7 +386,7 @@ export class AgentService {
       ...(uncoveredApproaching.length > 0 ? { approachingIndices: uncoveredApproaching.map((a) => a.index) } : {}),
     })
 
-    const fbOutcome = await this.#dispatcher.submit(filtered, { nowSec })
+    const fbOutcome = await this.#dispatcher.submit(filtered, { nowSec, recordBackoff: true })
     outcome.accepted += fbOutcome.accepted
     for (const [code, n] of Object.entries(fbOutcome.rejected)) {
       outcome.rejected[code] = (outcome.rejected[code] ?? 0) + n

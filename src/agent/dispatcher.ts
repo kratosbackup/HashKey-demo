@@ -35,11 +35,11 @@ export class Dispatcher {
     if (ledger) this.#ledger = ledger
   }
 
-  async submit(proposals: unknown[], options?: { maxProposals?: number; nowSec?: number }): Promise<Outcome> {
+  async submit(proposals: unknown[], options?: { maxProposals?: number; nowSec?: number; recordBackoff?: boolean }): Promise<Outcome> {
     const outcome: Outcome = { accepted: 0, rejected: {} }
     const list = options?.maxProposals !== undefined ? proposals.slice(0, options.maxProposals) : proposals
     for (const raw of list) {
-      const code = await this.#submitOne(raw, options?.nowSec)
+      const code = await this.#submitOne(raw, options?.nowSec, options?.recordBackoff === true)
       if (code === null) outcome.accepted++
       else {
         outcome.rejected[code] = (outcome.rejected[code] ?? 0) + 1
@@ -50,7 +50,7 @@ export class Dispatcher {
     return outcome
   }
 
-  async #submitOne(raw: unknown, nowSec?: number): Promise<string | null> {
+  async #submitOne(raw: unknown, nowSec?: number, recordBackoff = false): Promise<string | null> {
     const parsed = proposalSchema.safeParse(raw)
     try {
       // 格式非法或与已登记内容冲突的，照样交给签名机裁决，但不进日志
@@ -60,7 +60,7 @@ export class Dispatcher {
       }
       this.#journal.record(parsed.data)
       crashpoint('agent:after-intent')
-      return await this.#sign(parsed.data, 0, nowSec)
+      return await this.#sign(parsed.data, 0, nowSec, recordBackoff)
     } catch (err) {
       if (err instanceof Rejection) return err.code
       alert('agent-submit', '提交提案失败，稍后重试', { error: errorMessage(err) })
@@ -74,7 +74,7 @@ export class Dispatcher {
   }
 
   /** 请求签名、落盘、广播；对同一 attempt 可以安全地重复执行。返回拒绝码，成功为 null。 */
-  async #sign(p: Proposal, depth = 0, nowSec?: number): Promise<string | null> {
+  async #sign(p: Proposal, depth = 0, nowSec?: number, recordBackoff = false): Promise<string | null> {
     try {
       const signed = await this.#signer.propose(p)
       crashpoint('agent:before-store-signature')
@@ -112,7 +112,7 @@ export class Dispatcher {
         next.destination = latest.destination.address
         this.#journal.record(next)
         if (depth < 2) {
-          const code = await this.#sign(next, depth + 1, nowSec)
+          const code = await this.#sign(next, depth + 1, nowSec, recordBackoff)
           if (code === 'NEEDS_GAS' && next.method === 'erc20.transfer') {
             await this.#requestRemedialTopUp(next)
           }
@@ -122,7 +122,7 @@ export class Dispatcher {
       }
       const ts = nowSec ?? (await this.#latestTimestamp())
       const balance = this.#ledger?.balance(p.index, p.asset)?.toString()
-      this.#journal.reject(p, err.code, { nowSec: ts, ...(balance !== undefined ? { balance } : {}) })
+      this.#journal.reject(p, err.code, { nowSec: ts, recordBackoff, ...(balance !== undefined ? { balance } : {}) })
       return err.code
     }
   }

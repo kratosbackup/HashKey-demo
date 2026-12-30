@@ -767,14 +767,16 @@ export class SignerEngine {
       }
       fromWas = op.sourceBalance
       const targetBlock = Number(blockNumber)
+      if (targetBlock < op.startBlock) {
+        throw new Error(`无法读取历史区块 ${blockNumber - 1n} 的发送方余额且签发基准区块 ${op.startBlock} 晚于交易区块 ${targetBlock}，阻断 ERC-20 发送方扣费核验`)
+      }
+      // op.sourceBalance 已反映 op.startBlock 块末余额：仅当 targetBlock > op.startBlock 时累加 [startBlock + 1, targetBlock] 入账，避免 targetBlock === op.startBlock 时重复计入
       const inLogs = targetBlock > op.startBlock
         ? await this.#client.getContractEvents({
           address: token, abi: erc20Abi, eventName: 'Transfer', args: { to: from },
           fromBlock: BigInt(op.startBlock + 1), toBlock: blockNumber, strict: true,
         })
-        : await this.#client.getContractEvents({
-          address: token, abi: erc20Abi, eventName: 'Transfer', args: { to: from }, blockHash, strict: true,
-        })
+        : []
       for (const l of inLogs) {
         if (!sameAddress(l.args.from, from)) incoming += l.args.value
       }

@@ -283,6 +283,37 @@ export class LedgerStore extends Database {
     return this.all(`SELECT DISTINCT idx, asset FROM movements WHERE status = 'held'`).map((r) => ({ index: Number(r.idx), asset: r.asset as Asset }))
   }
 
+  /** 返回指定账户处于 held 且指定挂起原因的全部充值记录，按区块号升序排列。 */
+  heldMovements(index: number, asset: Asset, reason: HoldReason): StoredMovement[] {
+    return this.all(
+      `SELECT * FROM movements WHERE status = 'held' AND hold_reason = ? AND idx = ? AND asset = ? ORDER BY block_number ASC, id ASC`,
+      reason, index, asset,
+    ).map(toMovement)
+  }
+
+  releaseBlock(index: number, asset: Asset, blockNumber: number, reason: HoldReason): void {
+    this.transaction(() => {
+      const rows = this.all(
+        `SELECT delta FROM movements WHERE status = 'held' AND hold_reason = ? AND idx = ? AND asset = ? AND block_number = ?`,
+        reason, index, asset, blockNumber,
+      )
+      if (rows.length === 0) return
+      const total = rows.reduce((sum, r) => sum + BigInt(r.delta!), 0n)
+      this.run(
+        `UPDATE movements SET status = 'final', hold_reason = NULL WHERE status = 'held' AND hold_reason = ? AND idx = ? AND asset = ? AND block_number = ?`,
+        reason, index, asset, blockNumber,
+      )
+      this.#addBalance(index, asset, total)
+    })
+  }
+
+  markHeldDeficitBlock(index: number, asset: Asset, blockNumber: number): void {
+    this.run(
+      `UPDATE movements SET hold_reason = 'deficit' WHERE status = 'held' AND hold_reason = 'unavailable' AND idx = ? AND asset = ? AND block_number = ?`,
+      index, asset, blockNumber,
+    )
+  }
+
   release(index: number, asset: Asset, reason?: HoldReason): void {
     this.transaction(() => {
       const rows = reason === undefined

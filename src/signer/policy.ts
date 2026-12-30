@@ -1,9 +1,11 @@
 import { readFileSync } from 'node:fs'
-import { parseEther, parseGwei, parseUnits } from 'viem'
+import { parseEther, parseGwei, parseUnits, zeroAddress } from 'viem'
 import { z } from 'zod'
 import { finalitySchema, LOCAL_CHAIN_ID, localRpcUrl } from '../shared/chain.ts'
 import { checksumAddress, GUARDIAN_COUNT } from '../shared/destination.ts'
 import { canonicalUrl } from '../shared/x402.ts'
+
+const nonZeroAddress = checksumAddress.refine((v) => v !== zeroAddress, '不能为零地址')
 
 const decimal = z
   .string()
@@ -17,7 +19,7 @@ const gasLimit = z.int().min(21_000).max(1_000_000).transform(BigInt)
 const tokenSchema = z
   .strictObject({
     symbol: z.string().min(1),
-    address: checksumAddress,
+    address: nonZeroAddress,
     decimals: z.int().min(0).max(36),
     /** eip3009：签名中继，无需预注 gas；erc20：由受控 gas 站补 gas。 */
     mode: z.enum(['eip3009', 'erc20']),
@@ -39,7 +41,7 @@ const tokenSchema = z
 /** Part C：x402 小额付款。整段省略即禁用。 */
 const x402Schema = z.strictObject({
   /** 付款用的稳定币，必须是 tokens 里的 eip3009 代币。 */
-  asset: checksumAddress,
+  asset: nonZeroAddress,
   /** 滑动 24 小时付款总额上限。 */
   dailyBudget: decimal,
   /** 授权有效期上限；报价要求更短时取更短的。 */
@@ -53,7 +55,7 @@ const x402Schema = z.strictObject({
     method: z.literal('GET'),
     /** 完整 URL，含查询串；请求与报价都必须与它完全相同。 */
     url: localRpcUrl.refine((v) => canonicalUrl(v) === v, '必须是归一化后的绝对 URL，不含用户信息与片段'),
-    payTo: checksumAddress,
+    payTo: nonZeroAddress,
     maxAmount: decimal,
   })).min(1).refine((list) => new Set(list.map((r) => r.url)).size === list.length, '资源重复'),
 })
@@ -64,7 +66,7 @@ export const policySchema = z.strictObject({
   rpcUrl: localRpcUrl,
   finality: finalitySchema,
   guardians: z
-    .array(checksumAddress)
+    .array(nonZeroAddress)
     .length(GUARDIAN_COUNT)
     .refine((g) => new Set(g).size === g.length, '保管人地址重复'),
   /** 允许签名的最大充值地址序号（上限 20,000，兼顾容量与冷地址查重及 Watchdog 扫查上界）。 */
