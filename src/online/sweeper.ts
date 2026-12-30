@@ -449,6 +449,7 @@ function raise(p: Proposal): Pick<Proposal, 'maxFeePerGas' | 'maxPriorityFeePerG
 }
 
 function nextFees(last: Proposal, status: SignerStatus, now?: Fees, baseFee?: bigint): Fees | null {
+  if (last.attempt >= 50) return null
   const maxFeeCap = BigInt(status.maxFeePerGas)
   const maxTipCap = BigInt(status.maxPriorityFeePerGas)
   if (baseFee !== undefined && baseFee > maxFeeCap) return null

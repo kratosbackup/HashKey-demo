@@ -241,8 +241,24 @@ export class SignerEngine {
     const { baseFeePerGas } = await this.#client.getBlock({ blockTag: 'latest' })
     const baseFee = baseFeePerGas ?? 0n
     if (fees.maxFeePerGas < baseFee) throw new Rejection('FEE_TOO_LOW', 'maxFeePerGas 低于当前 base fee')
+    const rawMarketTip = await this.#client.estimateMaxPriorityFeePerGas().catch((err: unknown) => {
+      if (isTransportError(err)) throw err
+      return 0n
+    })
+    const { limits } = this.#policy
+    const tipRoom = limits.maxFeePerGasGwei > baseFee ? limits.maxFeePerGasGwei - baseFee : 0n
+    const effectiveMarketTip = minBigInt(rawMarketTip, minBigInt(limits.maxPriorityFeePerGasGwei, tipRoom))
+    // R21-HIGH-2：封死贴近 R8 硬顶的 tip < effectiveMarketTip 不可替换陷阱（首次提案已无法再 +10% 替换且 baseFee < feeCap 时，强制小费达有效市场水平）
+    if (
+      !existing &&
+      baseFee < limits.maxFeePerGasGwei &&
+      fees.maxFeePerGas * 11n > limits.maxFeePerGasGwei * 10n &&
+      fees.maxPriorityFeePerGas < effectiveMarketTip
+    ) {
+      throw new Rejection('FEE_TOO_LOW', '贴近手续费上限的首次提案小费低于当前市场小费，无法保证可替换性')
+    }
     // R8b：相对当前链上 baseFee 的动态市场溢价护栏，防止低油价时被诱导开出顶格天价并膨胀 gas.topUp 与预算占用
-    this.#checkMarketFee(existing, signatures.at(-1), fees, baseFee, cold!.address, remedialFor)
+    this.#checkMarketFee(existing, signatures.at(-1), fees, baseFee, cold!.address, remedialFor, effectiveMarketTip)
 
     const draft = await this.#draft(method, token, source, recipient, amount, existing, p)
     if (draft.call.data !== '0x') this.#checkExposure(p, token!)
@@ -374,6 +390,7 @@ export class SignerEngine {
     baseFee: bigint,
     coldAddress: Address,
     remedialFor: Operation | undefined,
+    effectiveMarketTip: bigint,
   ): void {
     const { maxFeeBaseMultiplier, maxFeeBaseBufferGwei } = this.#policy.limits
     if (maxFeeBaseMultiplier === undefined && maxFeeBaseBufferGwei === undefined) return
@@ -387,6 +404,16 @@ export class SignerEngine {
       if (lastErc20 && !sameAddress(lastErc20.destination, coldAddress)) {
         ceiling = maxBigInt(ceiling, (lastErc20.maxFeePerGas * 5n + 3n) / 4n)
       }
+    } else if (
+      existing &&
+      last &&
+      effectiveMarketTip > 0n &&
+      last.maxPriorityFeePerGas < effectiveMarketTip &&
+      fees.maxPriorityFeePerGas >= effectiveMarketTip
+    ) {
+      // R21-HIGH-2 一次性低小费救援豁免（零棘轮）：仅当上一版小费低于有效市场小费且本笔一次提升至有效市场水平时，
+      // 允许单次 +10% 替换解除 R8b vs R26 Catch-22；下一次因 last.tip >= effectiveMarketTip 立即失效
+      ceiling = maxBigInt(ceiling, (last.maxFeePerGas * 11n + 9n) / 10n)
     }
     if (fees.maxFeePerGas > ceiling) {
       throw new Rejection('FEE_ABOVE_MARKET', `maxFeePerGas 超过当前市场动态上限 ${ceiling}`)
@@ -1237,6 +1264,10 @@ function sum(list: bigint[]): bigint {
 
 function maxBigInt(a: bigint, b: bigint): bigint {
   return a > b ? a : b
+}
+
+function minBigInt(a: bigint, b: bigint): bigint {
+  return a < b ? a : b
 }
 
 /** 构造与 n 等字节长度的全 0xff 上界值，确保 native.transfer 的 L1 数据费预估不低于最终实际发送值的编码成本。 */

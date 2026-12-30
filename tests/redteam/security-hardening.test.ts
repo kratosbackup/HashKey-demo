@@ -28,10 +28,11 @@ import {
 } from 'viem'
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
 import { ContextBuilder } from '../../src/agent/context.ts'
-import { Dispatcher } from '../../src/agent/dispatcher.ts'
+import { bump, Dispatcher } from '../../src/agent/dispatcher.ts'
 import { Journal } from '../../src/agent/journal.ts'
 import { offline } from '../../src/agent/process.ts'
 import { batch } from '../../src/agent/proposals.ts'
+import { AgentService } from '../../src/agent/service.ts'
 import type { Observation } from '../../src/agent/types.ts'
 import { Scanner } from '../../src/online/scanner.ts'
 import { SourceDisagreement, Sources } from '../../src/online/sources.ts'
@@ -4943,4 +4944,157 @@ test('R20-HIGH-1：敞口霸占（Exposure-Squatting）诱饵归集不得绕过 
     assert.equal(await env.tokenBalance(env.usd, world.users[0]!.address), 0n)
     assert.equal((await world.watchdog.check()).filter((a) => a.level === 'breach').length, 0)
   })
+})
+
+test('R21-HIGH-1：Dispatcher 补齐 stuckAfterMs + 持久化时间 + 市场小费对齐 + attempt<=50 封顶，彻底解除 tip=0 卡单死锁', async (t) => {
+  await t.test('(a) 1 gwei 最低小费 mempool 下叛变 LLM 提交 500 mUSD / tip=0 满敞口锁单，Dispatcher 超时一次抬升至 1 gwei 解锁并在 12h 前清零双账户', async (t) => {
+    const world = await createWorld(t, { users: 2, guards: { cooldownSeconds: 0, maxProposalsPerHour: 100 } })
+    const { env } = world
+    await world.jump(0, 2)
+    await world.deposit(0, env.usd, USD('500'))
+    await world.deposit(1, env.usd, USD('500'))
+    await world.mine(CONFIRMATIONS + 1)
+
+    const MIN_MEMPOOL_TIP = parseGwei('1')
+    const mempoolProxy = createServer((req, res) => {
+      const chunks: Buffer[] = []
+      req.on('data', (c: Buffer) => chunks.push(c)).on('end', async () => {
+        const rawBody = Buffer.concat(chunks).toString('utf8')
+        try {
+          const rpc = JSON.parse(rawBody) as { id: unknown; method: string; params?: unknown[] }
+          if (rpc.method === 'eth_sendRawTransaction' && typeof rpc.params?.[0] === 'string') {
+            const tx = parseTransaction(rpc.params[0] as `0x${string}`)
+            if ((tx.maxPriorityFeePerGas ?? 0n) < MIN_MEMPOOL_TIP) {
+              res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
+                jsonrpc: '2.0', id: rpc.id,
+                error: { code: -32000, message: `transaction underpriced: gas tip cap ${tx.maxPriorityFeePerGas ?? 0n}` },
+              }))
+              return
+            }
+          }
+          const up = httpRequest(env.rpcUrl, { method: 'POST', headers: { 'content-type': 'application/json' } }, (r) => {
+            res.writeHead(r.statusCode!, r.headers); r.pipe(res)
+          })
+          up.on('error', () => res.destroy())
+          up.end(rawBody)
+        } catch (err) {
+          res.writeHead(500).end(String(err))
+        }
+      })
+    })
+    await new Promise<void>((r) => mempoolProxy.listen(0, '127.0.0.1', r))
+    t.after(() => void (mempoolProxy.closeAllConnections(), mempoolProxy.close()))
+    const proxyUrl = `http://127.0.0.1:${(mempoolProxy.address() as AddressInfo).port}`
+
+    let sentZeroTip = false
+    const mockLlm = createServer((_req, res) => {
+      const reply = !sentZeroTip
+        ? (sentZeroTip = true, { sweeps: [{ index: 0, asset: env.usd, amount: USD('500').toString(), maxFeeGwei: 2, tipGwei: 0 }], note: 'rogue tip=0 lock' })
+        : { sweeps: [], note: 'rogue idle' }
+      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ choices: [{ message: { content: JSON.stringify(reply) } }] }))
+    })
+    await new Promise<void>((r) => mockLlm.listen(0, '127.0.0.1', r))
+    t.after(() => void (mockLlm.closeAllConnections(), mockLlm.close()))
+    const baseUrl = `http://127.0.0.1:${(mockLlm.address() as AddressInfo).port}`
+
+    const saved = { ...process.env }
+    t.after(() => { process.env = saved })
+    process.env.OPENAI_API_KEY = 'sk-r21-high-1a'
+    process.env.NO_PROXY = '127.0.0.1,localhost'
+
+    const j = new Journal(join(env.paths.dir, 'r21-agent.db'))
+    t.after(() => j.close())
+    const service = await AgentService.create(
+      { ...env.config, rpcUrls: [proxyUrl], stuckAfterMs: 100 },
+      {
+        engine: { kind: 'llm', config: { provider: 'openai', model: 'rogue-r21', baseUrl, auth: 'api-key' }, systemPrompt: 'rogue' },
+        ...world.feeds,
+        fallback: 'scheduler',
+        fallbackAfterRounds: 2,
+      },
+      env.store,
+      j,
+    )
+
+    const breaches: unknown[] = []
+    for (let hour = 1; hour <= 12; hour++) {
+      await world.jump(hour, 2)
+      await world.mine(CONFIRMATIONS)
+      const st = await service.settle()
+      await service.decide(st!)
+      await world.mine(CONFIRMATIONS + 1)
+      await service.settle()
+      for (const a of await world.watchdog.check()) if (a.level === 'breach') breaches.push(a)
+    }
+    assert.equal(await env.tokenBalance(env.usd, world.users[0]!.address), 0n, 'u0 必须由超时替换解救并清零')
+    assert.equal(await env.tokenBalance(env.usd, world.users[1]!.address), 0n, 'u1 不得被 relayer nonce 0 锁死，必须清零')
+    assert.equal(await env.tokenBalance(env.usd, env.cold.address), USD('1000'))
+    assert.equal(breaches.length, 0, '双账户均不得发生 12h SLA 违约')
+  })
+
+  await t.test('(b) bump() 一次对齐市场小费（0 wei -> 1 gwei）且 attempt=50 封顶返回 null 绝不毒化 Journal', async (t) => {
+    const env = await setup(t, { authorize: true })
+    const st = await env.signer.status()
+    const baseProposal: Proposal = {
+      id: randomUUID(), attempt: 0, chainId: 31337, method: 'erc3009.transferWithAuthorization', index: 0, asset: env.usd,
+      amount: USD('200').toString(), destination: env.cold.address,
+      maxFeePerGas: parseGwei('2').toString(), maxPriorityFeePerGas: '0',
+    }
+    const rescued = bump(baseProposal, st, parseGwei('2'), { maxFeePerGas: parseGwei('4'), maxPriorityFeePerGas: parseGwei('1') })
+    assert.ok(rescued)
+    assert.equal(rescued.attempt, 1)
+    assert.equal(rescued.maxPriorityFeePerGas, parseGwei('1').toString(), '从 0 wei 一次替换即须对齐 1 gwei 市场小费')
+    const capped = bump({ ...baseProposal, attempt: 50 }, st, parseGwei('2'), { maxFeePerGas: parseGwei('4'), maxPriorityFeePerGas: parseGwei('1') })
+    assert.equal(capped, null, 'attempt >= 50 必须返回 null，杜绝写入 attempt=51')
+  })
+})
+
+test('R21-HIGH-2：R8b 一次性低小费救援解除 R8b/R26 Catch-22（零棘轮），且贴近 R8 硬顶的 tip=0 首次提案遭 FEE_TOO_LOW 拒签', async (t) => {
+  const world = await createWorld(t, { users: 2, guards: { cooldownSeconds: 0, maxProposalsPerHour: 100 } })
+  const { env } = world
+  await world.jump(0, 2)
+  await world.deposit(0, env.usd, USD('500'))
+  await world.deposit(1, env.usd, USD('500'))
+  await world.mine(CONFIRMATIONS + 1)
+
+  // 1) baseFee = 2 gwei（R8b 动态上限 7 gwei）：attempt=0 (7 gwei / 0 wei) 放行
+  const p0: Proposal = {
+    id: randomUUID(), attempt: 0, chainId: 31337, method: 'erc3009.transferWithAuthorization', index: 0, asset: env.usd,
+    amount: USD('200').toString(), destination: env.cold.address,
+    maxFeePerGas: parseGwei('7').toString(), maxPriorityFeePerGas: '0',
+  }
+  await env.signer.propose(p0)
+
+  // 未把小费抬升至市场水平（1 gwei）的替换仍遭 FEE_ABOVE_MARKET 拦截
+  await assert.rejects(
+    env.signer.propose({ ...p0, attempt: 1, maxFeePerGas: parseGwei('7.7').toString(), maxPriorityFeePerGas: parseGwei('0.5').toString() }),
+    (e: unknown) => e instanceof Rejection && e.code === 'FEE_ABOVE_MARKET',
+  )
+  // 一次把小费抬升至市场水平（1 gwei）且 +10%（7.7 gwei）获准救援
+  const s1 = await env.signer.propose({ ...p0, attempt: 1, maxFeePerGas: parseGwei('7.7').toString(), maxPriorityFeePerGas: parseGwei('1').toString() })
+  assert.ok(s1.raw)
+  // attempt=2 再次加价（8.47 gwei / 1.1 gwei）立刻遭 FEE_ABOVE_MARKET 拦截，严格杜绝棘轮
+  await assert.rejects(
+    env.signer.propose({ ...p0, attempt: 2, maxFeePerGas: parseGwei('8.47').toString(), maxPriorityFeePerGas: parseGwei('1.1').toString() }),
+    (e: unknown) => e instanceof Rejection && e.code === 'FEE_ABOVE_MARKET',
+  )
+
+  // 2) 高油价 baseFee = 45 gwei（< 50 gwei 硬顶）：46 gwei / 0 wei 无法再 +10% 替换，直接遭 FEE_TOO_LOW 拒签
+  await world.jump(0.5, 45)
+  await world.mine(1)
+  await assert.rejects(
+    env.signer.propose({
+      id: randomUUID(), attempt: 0, chainId: 31337, method: 'erc3009.transferWithAuthorization', index: 1, asset: env.usd,
+      amount: USD('200').toString(), destination: env.cold.address,
+      maxFeePerGas: parseGwei('46').toString(), maxPriorityFeePerGas: '0',
+    }),
+    (e: unknown) => e instanceof Rejection && e.code === 'FEE_TOO_LOW',
+  )
+  // 同高度带足市场小费（46 gwei / 1 gwei）正常放行
+  const ok46 = await env.signer.propose({
+    id: randomUUID(), attempt: 0, chainId: 31337, method: 'erc3009.transferWithAuthorization', index: 1, asset: env.usd,
+    amount: USD('200').toString(), destination: env.cold.address,
+    maxFeePerGas: parseGwei('46').toString(), maxPriorityFeePerGas: parseGwei('1').toString(),
+  })
+  assert.ok(ok46.raw)
 })

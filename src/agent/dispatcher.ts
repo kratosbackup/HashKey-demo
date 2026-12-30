@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { parseTransaction, recoverTransactionAddress, type TransactionSerialized } from 'viem'
-import { LOCAL_CHAIN_ID } from '../shared/chain.ts'
+import { LOCAL_CHAIN_ID, type Fees } from '../shared/chain.ts'
 import type { Sources } from '../online/sources.ts'
 import type { LedgerStore } from '../online/store.ts'
 import { crashpoint } from '../shared/crashpoint.ts'
@@ -26,13 +26,15 @@ export class Dispatcher {
   readonly #journal: Journal
   readonly #signer: SignerClient
   readonly #ledger?: LedgerStore
+  readonly #stuckAfterMs: number
   readonly #retryBackoff = new Map<string, { failures: number; nextAt: number }>()
 
-  constructor(sources: Sources, journal: Journal, signer: SignerClient, ledger?: LedgerStore) {
+  constructor(sources: Sources, journal: Journal, signer: SignerClient, ledger?: LedgerStore, stuckAfterMs = 120_000) {
     this.#sources = sources
     this.#journal = journal
     this.#signer = signer
     if (ledger) this.#ledger = ledger
+    this.#stuckAfterMs = stuckAfterMs
   }
 
   async submit(proposals: unknown[], options?: { maxProposals?: number; nowSec?: number; recordBackoff?: boolean }): Promise<Outcome> {
@@ -58,9 +60,10 @@ export class Dispatcher {
         await this.#signer.propose(raw as Proposal)
         return null
       }
-      this.#journal.record(parsed.data)
+      const chainTime = nowSec ?? (await this.#latestTimestamp())
+      this.#journal.record(parsed.data, { chainTime })
       crashpoint('agent:after-intent')
-      return await this.#sign(parsed.data, 0, nowSec, recordBackoff)
+      return await this.#sign(parsed.data, 0, chainTime, recordBackoff)
     } catch (err) {
       if (err instanceof Rejection) return err.code
       alert('agent-submit', '提交提案失败，稍后重试', { error: errorMessage(err) })
@@ -103,16 +106,17 @@ export class Dispatcher {
           alert(`moved:${p.id}`, '冷地址已变更且当前无有效冷地址，等待处理', { id: p.id })
           return err.code
         }
-        const baseFee = await this.#sources.latestBaseFee()
-        const next = bump(p, latest, baseFee)
+        const [baseFee, nowFees] = await Promise.all([this.#sources.latestBaseFee(), this.#sources.currentFees()])
+        const next = bump(p, latest, baseFee, nowFees)
         if (!next) {
           alert(`moved:${p.id}`, '冷地址已变更但加价会超过策略上限，等待处理', { id: p.id })
           return err.code
         }
         next.destination = latest.destination.address
-        this.#journal.record(next)
+        const chainTime = nowSec ?? (await this.#latestTimestamp())
+        this.#journal.record(next, { chainTime })
         if (depth < 2) {
-          const code = await this.#sign(next, depth + 1, nowSec, recordBackoff)
+          const code = await this.#sign(next, depth + 1, chainTime, recordBackoff)
           if (code === 'NEEDS_GAS' && next.method === 'erc20.transfer') {
             await this.#requestRemedialTopUp(next)
           }
@@ -225,9 +229,10 @@ export class Dispatcher {
     }
   }
 
-  /** 仍未上链：必要时用同一 nonce 加价替换（价格过低，或冷地址已变更），否则重播。 */
+  /** 仍未上链：必要时用同一 nonce 加价替换（价格过低、超时卡单或冷地址已变更），否则重播。 */
   async #push(attempts: JournalAttempt[], status: SignerStatus): Promise<void> {
-    const { proposal, raw } = attempts.at(-1)!
+    const last = attempts.at(-1)!
+    const { proposal, raw } = last
     const moved = proposal.method !== 'gas.topUp' && proposal.destination !== status.destination!.address
     const hasOpenTopUp = proposal.method === 'erc20.transfer' && this.#journal.operations('open').some((o) => {
       const p = this.#journal.attempts(o.id)[0]?.proposal
@@ -241,13 +246,19 @@ export class Dispatcher {
       if (!moved) await this.#broadcast(raw!)
       return
     }
-    const baseFeePerGas = await this.#sources.latestBaseFee()
-    if (moved || baseFeePerGas > BigInt(proposal.maxFeePerGas)) {
-      const next = bump(proposal, status, baseFeePerGas)
+    const [baseFeePerGas, nowFees, chainNowSec] = await Promise.all([
+      this.#sources.latestBaseFee(),
+      this.#sources.currentFees(),
+      this.#latestTimestamp(),
+    ])
+    const stuck = (last.createdAt > 0 && Date.now() - last.createdAt >= this.#stuckAfterMs)
+      || (last.chainTime > 0 && (chainNowSec - last.chainTime) * 1000 >= this.#stuckAfterMs)
+    if (moved || baseFeePerGas > BigInt(proposal.maxFeePerGas) || stuck) {
+      const next = bump(proposal, status, baseFeePerGas, nowFees)
       if (next) {
         if (moved) next.destination = status.destination!.address
-        this.#journal.record(next)
-        const code = await this.#sign(next)
+        this.#journal.record(next, { chainTime: chainNowSec })
+        const code = await this.#sign(next, 0, chainNowSec)
         if (code === null) {
           this.#retryBackoff.delete(proposal.id)
           return
@@ -304,8 +315,9 @@ export class Dispatcher {
       maxFeePerGas: next.maxFeePerGas,
       maxPriorityFeePerGas: next.maxPriorityFeePerGas,
     }
-    this.#journal.record(topUp)
-    return this.#sign(topUp)
+    const chainTime = await this.#latestTimestamp()
+    this.#journal.record(topUp, { chainTime })
+    return this.#sign(topUp, 0, chainTime)
   }
 
   async #broadcast(raw: `0x${string}`): Promise<void> {
@@ -326,21 +338,26 @@ export class Dispatcher {
   }
 }
 
-function bump(p: Proposal, status: SignerStatus, baseFee: bigint): Proposal | null {
+export function bump(p: Proposal, status: SignerStatus, baseFee: bigint, now?: Fees): Proposal | null {
+  if (p.attempt >= 50) return null
   const min = (a: bigint, b: bigint) => (a < b ? a : b)
   const max = (a: bigint, b: bigint) => (a > b ? a : b)
   const raise = (v: string) => {
     const n = BigInt(v)
     return n === 0n ? 1n : (n * 11n + 9n) / 10n
   }
-  const tip = raise(p.maxPriorityFeePerGas)
-  const floor = raise(p.maxFeePerGas)
   const [feeCap, tipCap] = [BigInt(status.maxFeePerGas), BigInt(status.maxPriorityFeePerGas)]
-  if (floor > feeCap || tip > tipCap || baseFee > feeCap || tip > feeCap) return null
+  const minTip = raise(p.maxPriorityFeePerGas)
+  const floor = raise(p.maxFeePerGas)
+  if (floor > feeCap || minTip > tipCap || baseFee > feeCap || minTip > feeCap) return null
+  const clampedNowTip = now ? min(now.maxPriorityFeePerGas, tipCap) : 0n
+  const tip = min(max(clampedNowTip, minTip), min(tipCap, feeCap))
   const wanted = (baseFee * 5n) / 4n + tip
   const maxFeePerGas = min(max(max(wanted, floor), baseFee), feeCap)
+  const finalTip = min(tip, maxFeePerGas)
+  if (finalTip < minTip) return null
   return {
     ...p, attempt: p.attempt + 1,
-    maxFeePerGas: maxFeePerGas.toString(), maxPriorityFeePerGas: tip.toString(),
+    maxFeePerGas: maxFeePerGas.toString(), maxPriorityFeePerGas: finalTip.toString(),
   }
 }

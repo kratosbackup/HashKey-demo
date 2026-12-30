@@ -18,6 +18,8 @@ CREATE TABLE IF NOT EXISTS agent_attempts (
   proposal TEXT NOT NULL,
   hash TEXT,
   raw TEXT,
+  created_at INTEGER NOT NULL DEFAULT 0,
+  chain_time INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (id, attempt)
 ) STRICT;
 -- 每个账户最近一次被拒的原因与退避状态，供下一轮决策参考
@@ -68,11 +70,16 @@ export interface JournalAttempt {
   attempt: number
   proposal: Proposal
   raw: Hex | null
+  createdAt: number
+  chainTime: number
 }
 
 export class Journal extends Database {
   constructor(path: string) {
     super(path, SCHEMA)
+    const attemptCols = new Set(this.all('PRAGMA table_info(agent_attempts)').map((r) => String(r.name)))
+    if (!attemptCols.has('created_at')) this.run('ALTER TABLE agent_attempts ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0')
+    if (!attemptCols.has('chain_time')) this.run('ALTER TABLE agent_attempts ADD COLUMN chain_time INTEGER NOT NULL DEFAULT 0')
     const cols = new Set(this.all('PRAGMA table_info(agent_rejections)').map((r) => String(r.name)))
     if (!cols.has('count')) this.run('ALTER TABLE agent_rejections ADD COLUMN count INTEGER NOT NULL DEFAULT 1')
     if (!cols.has('retry_after')) this.run('ALTER TABLE agent_rejections ADD COLUMN retry_after INTEGER NOT NULL DEFAULT 0')
@@ -80,10 +87,13 @@ export class Journal extends Database {
   }
 
   /** 登记意图。同一 (id, attempt) 已存在时不改动，返回是否为新登记。 */
-  record(p: Proposal): boolean {
+  record(p: Proposal, options?: { chainTime?: number }): boolean {
     return this.transaction(() => {
       this.run(`INSERT OR IGNORE INTO agent_operations (id, status) VALUES (?, 'open')`, p.id)
-      return this.run('INSERT OR IGNORE INTO agent_attempts (id, attempt, proposal) VALUES (?, ?, ?)', p.id, p.attempt, JSON.stringify(p)) > 0
+      return this.run(
+        'INSERT OR IGNORE INTO agent_attempts (id, attempt, proposal, created_at, chain_time) VALUES (?, ?, ?, ?, ?)',
+        p.id, p.attempt, JSON.stringify(p), Date.now(), options?.chainTime ?? 0,
+      ) > 0
     })
   }
 
@@ -149,7 +159,11 @@ export class Journal extends Database {
 
   attempts(id: string): JournalAttempt[] {
     return this.all('SELECT * FROM agent_attempts WHERE id = ? ORDER BY attempt', id).map((r) => ({
-      attempt: Number(r.attempt), proposal: JSON.parse(String(r.proposal)) as Proposal, raw: r.raw as Hex | null,
+      attempt: Number(r.attempt),
+      proposal: JSON.parse(String(r.proposal)) as Proposal,
+      raw: r.raw as Hex | null,
+      createdAt: Number(r.created_at ?? 0),
+      chainTime: Number(r.chain_time ?? 0),
     }))
   }
 
