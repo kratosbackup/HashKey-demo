@@ -1,9 +1,9 @@
 import { decodeFunctionData, parseEventLogs, type Address, type Hash, type Log } from 'viem'
-import { eip3009Abi, erc20Abi, isTransportError, mapLimit, pinnedTo, type Client } from '../shared/chain.ts'
+import { authorizationExpiry, eip3009Abi, erc20Abi, isTransportError, mapLimit, pinnedTo, type Client } from '../shared/chain.ts'
 import { isSelfCancelSignature } from '../shared/self-cancel.ts'
-import { claimsOf, transferKey, type Claim } from './allocation.ts'
+import { claimsOf, transferKey, type Claim, type Party } from './allocation.ts'
 import type { Operation, Signature, SignerStore } from './store.ts'
-import { authKey, authorizationUsed, readToken, sameAddress, type Auth } from './token.ts'
+import { authKey, authorizationUsed, lower, readToken, sameAddress, type Auth } from './token.ts'
 
 export interface Transfer { from: Address; to: Address; value: bigint }
 
@@ -12,7 +12,7 @@ type BlockRef = Pick<FullBlock, 'hash' | 'parentHash'>
 type LoggedTransfer = Transfer & { hash: Hash }
 
 /** 一个区块里确实执行了的一份本系统交付。claims 是与日志逐字段吻合的可能去向，多于一个时由调用方决定采信哪个。 */
-export interface Executed { key: string; authorized: boolean; claims: (Claim & { log: string })[] }
+export interface Executed extends Party { key: string }
 
 /** 一段区间内有 Transfer 日志可查的收支；自转不算。 */
 export interface LoggedFlows {
@@ -29,7 +29,8 @@ export interface LoggedFlows {
 /** 余额在一个区块里的净变化；任一端读不出来时为 null。 */
 type Change = (owner: Address) => Promise<bigint | null>
 
-export const total = (list: Transfer[]): bigint => list.reduce((sum, t) => sum + t.value, 0n)
+export const sum = (list: bigint[]): bigint => list.reduce((a, b) => a + b, 0n)
+export const total = (list: Transfer[]): bigint => sum(list.map((t) => t.value))
 const clamp = (value: bigint, limit: bigint): bigint => (value < 0n ? 0n : value < limit ? value : limit)
 const extreme = (claims: Claim[], larger: boolean): Claim => claims.reduce((a, b) => ((b.value > a.value) === larger ? b : a))
 
@@ -71,7 +72,7 @@ export class Flows {
     for (const { transactionHash: hash, args } of sent) outgoing.set(hash, (outgoing.get(hash) ?? 0n) + args.value)
 
     const perBlock = async (logs: typeof received, part: (hash: Hash) => Promise<bigint>) =>
-      (await mapLimit([...new Set(logs.map((l) => l.blockHash))], 8, part)).reduce((sum, v) => sum + v, 0n)
+      sum(await mapLimit([...new Set(logs.map((l) => l.blockHash))], 8, part))
     return {
       incoming: total(received.map((l) => l.args)),
       outgoing,
@@ -93,7 +94,7 @@ export class Flows {
     const logs = await this.logs(token, block)
     const gained = clamp(change + (await this.#signedIn(token, owner, block, logs, false)), claimed)
     if (gained === claimed) return claimed
-    const proven = await provenIncome(owner, transfersIn(token, logs), changeOf)
+    const proven = sum([...(await provenIncome(owner, transfersIn(token, logs), changeOf)).values()])
     return gained > proven ? gained : proven
   }
 
@@ -118,7 +119,7 @@ export class Flows {
     const found = new Map<string, Executed>()
     const logged = new Set(transfersIn(token, logs).map(blockLogKey))
     const add = (key: string, from: Address, hash: Hash, signatures: Signature[], authorized: boolean): void => {
-      const claims = claimsOf(from, signatures).map((c) => ({ ...c, log: blockLogKey({ ...c, hash }) })).filter((c) => logged.has(c.log))
+      const claims = loggedClaims(from, signatures, block.timestamp, logged, (c) => blockLogKey({ ...c, hash }))
       if (claims.length > 0) found.set(key, { key, authorized, claims })
     }
     for (const { hash } of block.transactions) {
@@ -164,6 +165,18 @@ export class Flows {
   }
 }
 
+/**
+ * 这些签名里有日志对得上的去向。到区块时间已过期的授权，诚实的代币不会执行，攻击者却能替它附上假日志，
+ * 所以只在没有别的签名对得上时才考虑它：那是无视有效期的代币，照样要计入应收。
+ */
+export function loggedClaims(
+  from: Address, signatures: Signature[], at: bigint, logged: Pick<ReadonlySet<string>, 'has'>, keyOf: (t: Transfer) => string,
+): Claim[] {
+  const among = (list: Signature[]) => claimsOf(from, list).map((c) => ({ ...c, log: keyOf(c) })).filter((c) => logged.has(c.log))
+  const live = among(signatures.filter((s) => (authorizationExpiry(s.raw) ?? at + 1n) > at))
+  return live.length > 0 ? live : among(signatures)
+}
+
 /** 一份交付的身份：授权无论由谁提交都只执行一次，其余按交易哈希。 */
 export function deliveryKey(op: Operation, from: Address, hash: Hash): string {
   return op.authNonce ? authKey({ authorizer: from, nonce: op.authNonce }) : hash
@@ -174,26 +187,24 @@ export function deliveryKey(op: Operation, from: Address, hash: Hash): string {
  * 本人签名直接调用 transfer 的数额，加上 authorized 里本区块执行的授权数额。都不超过签名数额，也都要有日志。
  */
 export function signedOutflow(token: Address, owner: Address, block: FullBlock, transfers: LoggedTransfer[], authorized: Transfer[]): bigint {
-  const direct = block.transactions.filter((tx) => sameAddress(tx.from, owner)).reduce((sum, tx) =>
-    sum + clamp(signedTransfer(tx, token), total(transfers.filter((t) => t.hash === tx.hash && sameAddress(t.from, owner)))), 0n)
-  return direct + total(authorized.filter((t) => sameAddress(t.from, owner)))
+  const direct = block.transactions.filter((tx) => sameAddress(tx.from, owner)).map((tx) =>
+    clamp(signedTransfer(tx, token), total(transfers.filter((t) => t.hash === tx.hash && sameAddress(t.from, owner)))))
+  return sum(direct) + total(authorized.filter((t) => sameAddress(t.from, owner)))
 }
 
 /**
- * 一个区块里付给 owner、且有付款方余额佐证的入账：只认「余额净减少 − 付给别人的」，零地址铸币也一样。
+ * 一个区块里付给 owner、且有付款方余额佐证的入账，按付款地址（小写）列出：只认「余额净减少 − 付给别人的」，零地址铸币也一样。
  * 任何付款地址都不例外，包括冷地址与充值地址：日志谁都能伪造，凭地址免检就等于让一条假日志误熔断诚实代币。
- * delivered 是本区块里确实执行了的本系统交付，这部分照单全收：否则代币谎报付款方余额，就能用一笔入账冒充两次交付。
+ * 本系统的交付另有签名为证，由 conserved 照单全收：否则代币谎报付款方余额，就能用一笔入账冒充两次交付。
  */
-export async function provenIncome(owner: Address, transfers: Transfer[], changeOf: Change, delivered: Transfer[] = []): Promise<bigint> {
+export async function provenIncome(owner: Address, transfers: Transfer[], changeOf: Change): Promise<Map<string, bigint>> {
   const payers = new Map(transfers.filter((t) => sameAddress(t.to, owner)).map((t) => [t.from.toLowerCase(), t.from]))
-  const parts = await mapLimit([...payers.values()], 8, async (payer) => {
+  return new Map(await mapLimit([...payers.values()], 8, async (payer) => {
     const paid = transfers.filter((t) => sameAddress(t.from, payer))
     const claimed = total(paid.filter((t) => sameAddress(t.to, owner)))
-    const signed = clamp(total(delivered.filter((t) => sameAddress(t.from, payer) && sameAddress(t.to, owner))), claimed)
     const change = await changeOf(payer)
-    return change === null ? claimed : signed + clamp(-change - (total(paid) - claimed) - signed, claimed - signed)
-  })
-  return parts.reduce((sum, part) => sum + part, 0n)
+    return [lower(payer), change === null ? claimed : clamp(-change - (total(paid) - claimed), claimed)] as const
+  }))
 }
 
 /** 该代币的全部 Transfer，自转除外。 */

@@ -1,4 +1,4 @@
-import { batch, buildSweep, capBid, marketBid, type RawProposal } from './proposals.ts'
+import { batch, bidFor, buildSweep, capBid, type RawProposal } from './proposals.ts'
 import type { Decision, LlmConfig, Observation } from './types.ts'
 
 const TIMEOUT_MS = 90_000
@@ -50,7 +50,7 @@ export function expand(text: string, o: Observation): Decision {
     const { maxFeeGwei, tipGwei, ...fields } = item as RawProposal
     const account = o.accounts.find((a) => a.index === fields.index && a.asset === fields.asset)
     if (!account) return fields
-    const bid = marketBid(o) ?? capBid(o)
+    const bid = bidFor(o, account) ?? capBid(o)
     if (typeof maxFeeGwei === 'number' && maxFeeGwei >= 0) bid.maxFeePerGas = toWei(maxFeeGwei)
     if (typeof tipGwei === 'number' && tipGwei >= 0) bid.maxPriorityFeePerGas = toWei(tipGwei)
     return { ...(batch(o, [account], bid)[0] ?? buildSweep(o, account, bid)), ...fields }

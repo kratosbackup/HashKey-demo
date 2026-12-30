@@ -50,6 +50,6 @@ Principles: never hand-roll cryptographic primitives; prefer Node.js built-ins o
 | `node:sqlite` (built-in) | Persistent ledgers on both sides | Zero native addons; WAL mode + `synchronous=FULL` |
 | `solc` 0.8.36 (dev only) | Compiling test contracts | `overrides` raises `tmp` to `^0.2.7` to remediate its known vulnerability |
 
-`overrides` also raises `ws`, a transitive dependency of `viem`, to `^8.23.4` (CVE-2026-162250, CVE-2026-162253). This project only uses HTTP transports, so the affected WebSocket code never runs; the override keeps `npm audit` clean.
+`overrides` also raises `ws`, a transitive dependency of `viem`, to `^8.23.4` (CVE-2026-162250 to CVE-2026-162253, all fixed by 8.23.4). This project only uses HTTP transports, so the affected WebSocket code never runs; the override keeps `npm audit` clean.
 
 `package-lock.json` pins exact versions and integrity hashes; install with `npm ci`.

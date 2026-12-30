@@ -12,7 +12,7 @@ import { ContextBuilder, readFeed } from './context.ts'
 import { Dispatcher, type Outcome } from './dispatcher.ts'
 import type { Journal } from './journal.ts'
 import { decide, type Engine } from './process.ts'
-import { backedOff, candidates, min, nearSla, sweepsInFlight, tokenOf, unsweptOf } from './proposals.ts'
+import { backedOff, candidates, min, nearSla, tokenOf, unsweptOf } from './proposals.ts'
 import { schedule } from './scheduler.ts'
 import type { AccountView, Decision, Observation } from './types.ts'
 
@@ -210,7 +210,7 @@ export class AgentService {
       }
     }
     const fallbackDecision = schedule(observation)
-    const activeApproaching = observation.accounts.filter((a) => nearSla(observation, a))
+    const activeApproaching = observation.accounts.filter((a) => nearSla(observation, a) && !backedOff(observation, a))
     const approaching = activeApproaching.filter((a) => !a.busy)
     if (fallbackDecision.proposals.length === 0) {
       if (approaching.length > 0) {
@@ -327,8 +327,11 @@ export class AgentService {
       proposal: this.#journal.attempts(o.id)[0]?.proposal,
     }))
     const openIndices = new Set(openOps.map((o) => o.proposal?.index).filter((i): i is number => i !== undefined))
-    const approaching = observation.accounts.filter((a) => nearSla(observation, a) && !a.busy)
-    const uncoveredApproaching = approaching.filter((a) => !openIndices.has(a.index))
+    const approaching = observation.accounts.filter((a) => nearSla(observation, a) && !a.busy && !backedOff(observation, a))
+    const nowSec = Math.floor(Date.parse(observation.now) / 1000)
+    // 确定性路径本轮刚被拒而进入退避的，观测里还看不到，要查日志
+    const coolingDown = (index: number, asset: string) => (this.#journal.rejection(index, asset)?.retryAfter ?? 0) > nowSec
+    const uncoveredApproaching = approaching.filter((a) => !openIndices.has(a.index) && !coolingDown(a.index, a.asset))
 
     let reason: FallbackReason | null = null
     let planned: Decision | null = null
@@ -337,6 +340,10 @@ export class AgentService {
     // R7-MED-1 / R8-MED-1：临近 SLA 的账户是否被本轮签发的操作跨币种占槽、碎片化拖延，或抢走了敞口
     const started = openOps.flatMap(({ id, proposal }) => (proposal && !beforeOpenIds.has(id) ? [proposal] : []))
     const partialStarved = outcome.accepted > 0 ? starvedBy(observation, started) : []
+    // 本轮有不急的归集占走了同一种代币的敞口，临近 SLA 的账户才排不上；敞口若是被其他临近 SLA 的账户用满的，谁来排都一样
+    const crowdedOut = started.some((p) => p.method !== 'gas.topUp'
+      && uncoveredApproaching.some((a) => a.asset === p.asset)
+      && !observation.accounts.some((a) => a.index === p.index && a.asset === p.asset && nearSla(observation, a)))
 
     const hitRateLimit = (outcome.rejected.RATE_LIMITED ?? 0) > 0
     // 识别「少量合法 + 大量垃圾」混杂洪泛（例如 1 合法 + 15 垃圾），防止借单笔合法归集每轮清零退化计数并耗尽 R19
@@ -382,19 +389,13 @@ export class AgentService {
       return { reason, proposals: 0, accepted: 0 }
     }
 
-    const llmAccepted = outcome.accepted
     const postLlmObservation = this.#withNewOpenOps(observation, beforeOpenIds)
     const fallbackDecision = schedule(postLlmObservation)
-    const nowSec = Math.floor(Date.parse(observation.now) / 1000)
     const filtered = fallbackDecision.proposals.filter((raw) => {
       if (typeof raw !== 'object' || raw === null) return true
       const p = raw as { index?: unknown; asset?: unknown }
       if (typeof p.index === 'number' && openIndices.has(p.index)) return false
-      if (typeof p.index === 'number' && typeof p.asset === 'string') {
-        const rej = this.#journal.rejection(p.index, p.asset)
-        if (rej && rej.retryAfter > nowSec) return false
-      }
-      return true
+      return !(typeof p.index === 'number' && typeof p.asset === 'string' && coolingDown(p.index, p.asset))
     })
 
     // 占住地址或敞口的操作本轮已无法撤回，提案方下一轮还能照做，所以从下一轮起直接由确定性调度器接管，直到这些账户归集完
@@ -404,7 +405,7 @@ export class AgentService {
     if (
       reason === 'sla-approaching' &&
       filtered.length === 0 &&
-      (partialStarved.length > 0 || (uncoveredApproaching.length > 0 && llmAccepted > 0))
+      (partialStarved.length > 0 || crowdedOut)
     ) {
       this.#degradedTakeover = 'sla-approaching'
       alert('agent-degraded:sla-approaching', 'Agent 占槽或挤占敞口导致临近 SLA 账户未能覆盖，已启动确定性调度器接管', {
@@ -468,9 +469,13 @@ export class AgentService {
   }
 }
 
-/** 本轮签发的操作耽误了哪些临近 SLA 的地址。同一地址可能同时有一笔归集和一笔补 gas，各按各的算。 */
-function starvedBy(o: Observation, started: Proposal[]): number[] {
+/**
+ * 本轮签发的操作耽误了哪些临近 SLA 的地址；仍在退避的归集不了，不算。同一地址可能同时有一笔归集和一笔补 gas，各按各的算。
+ * 只追究本轮：更早签发的在途归集，签的时候没有人临近 SLA，或当时那一轮已经追究过。
+ */
+export function starvedBy(o: Observation, started: Proposal[]): number[] {
   const near = o.accounts.filter((a) => nearSla(o, a))
+  const waiting = near.filter((a) => !backedOff(o, a))
   const isNear = (p: { index: number; asset: string }) => near.some((a) => a.index === p.index && a.asset === p.asset)
   const amountOf = (list: { amount: bigint }[]) => list.reduce((sum, p) => sum + p.amount, 0n)
   const sweeps = started.filter((p) => p.method !== 'gas.topUp').map((p) => ({ index: p.index, asset: p.asset as string, amount: BigInt(p.amount) }))
@@ -480,25 +485,30 @@ function starvedBy(o: Observation, started: Proposal[]): number[] {
     const { threshold, maxUnverified, unverified } = tokenOf(o, asset)
     const balance = BigInt(a.balance)
     const others = sweeps.filter((p) => p.asset === asset && p.index !== index)
+    const free = maxUnverified === null ? null : BigInt(maxUnverified) - BigInt(unverified ?? '0')
     if (busy) {
-      // 上一笔还没结清，腾空后剩下的部分还要用敞口：不急的账户这一轮又占走了它
-      if (maxUnverified === null || backedOff(o, a) || others.every(isNear)) return false
-      return BigInt(maxUnverified) - BigInt(unverified ?? '0') - amountOf(others) < unsweptOf(o, a)
+      // 上一笔还没结清，腾空后剩下的部分还要用敞口：不急的账户这一轮又占走了它。要留够的是所有临近 SLA 的账户合计还要用的
+      if (free === null || others.every(isNear)) return false
+      const needed = waiting.filter((n) => n.asset === asset).reduce((sum, n) => {
+        const left = unsweptOf(o, n) - amountOf(sweeps.filter((p) => p.asset === asset && p.index === n.index))
+        return left >= BigInt(threshold) ? sum + left : sum
+      }, 0n)
+      return free - amountOf(others) < needed
     }
     const own = started.filter((p) => p.index === index)
     if (own.length === 0) return false // 完全没有覆盖的账户另行统计
+    // 该归多少只看余额与剩余敞口，不看调度器这一轮挑了哪种资产：同地址几种资产都临近时它只会列出一种，另一种就成了盲区。
+    // 剩余敞口可以让给本轮其他临近 SLA 的归集；被本轮不临近的账户占去的部分不算借口
+    const target = free === null ? balance : min(balance, free - amountOf(others.filter(isNear)))
+    // 敞口已被更早的归集或其他临近 SLA 的账户用满，这一轮谁来排都归集不了它，地址让给别的资产不算耽误
+    if (target < BigInt(threshold)) return false
     // 占住该地址的全是不临近 SLA 的资产（含对它的补气）；几种资产同时临近时，先归集哪一种都是进展
     if (!own.some(isNear)) return true
     const mine = sweeps.filter((p) => p.index === index && p.asset === asset)
     if (mine.length === 0) return false // 正在补 gas
-    // 该归多少只看余额与剩余敞口，不看调度器这一轮挑了哪种资产：同地址几种资产都临近时它只会列出一种，另一种就成了盲区。
-    // 剩余敞口只让给其他临近 SLA 的归集，无论它们是本轮还是之前发出的；被不临近的账户占去的部分不算借口
-    const idle = amountOf(sweepsInFlight(o).filter((p) => p.asset === asset && !isNear(p)))
-    const excused = BigInt(unverified ?? '0') - idle
-    const target = maxUnverified === null ? balance
-      : min(balance, BigInt(maxUnverified) - (excused > 0n ? excused : 0n) - amountOf(others.filter(isNear)))
     const swept = amountOf(mine)
-    return balance - swept >= BigInt(threshold) && swept * 10n < target * 9n
+    // 归集后剩下的不足 T 就算清空，手续费预留也在其中；否则要用足敞口，只容得下固定的零头。按比例放宽会让人每轮留一成，几何衰减着拖到违约
+    return balance - swept >= BigInt(threshold) && swept < target - BigInt(threshold) / 100n
   }
-  return [...new Set(near.filter(starved).map((a) => a.index))]
+  return [...new Set(waiting.filter(starved).map((a) => a.index))]
 }

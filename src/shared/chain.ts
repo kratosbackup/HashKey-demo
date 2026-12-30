@@ -24,6 +24,7 @@ import {
   serializeTransaction,
   TimeoutError,
   TransactionRejectedRpcError,
+  type AccessList,
   type Address,
   type Hash,
   type Hex,
@@ -149,14 +150,14 @@ const opOracleAbi = parseAbi([
   'function getOperatorFee(uint256) view returns (uint256)',
 ])
 
-type Unsigned = { nonce: number; to: Address; value: bigint; data: Hex; gas: bigint } & Fees
+type Unsigned = { nonce: number; to: Address; value: bigint; data: Hex; gas: bigint; accessList?: AccessList } & Fees
 
 /**
  * OP Stack 按当前价格在 gas * price 之外为这笔交易收取的 L1 数据费与 operator fee；其他链为 0。
  * getL1Fee 要的是未签名交易的 RLP，签名的 68 字节由合约自己加上；把签过名的交易交给它就会重复计费。
  */
-async function rollupCharge(client: Client, { nonce, to, value, data, gas, maxFeePerGas, maxPriorityFeePerGas }: Unsigned): Promise<bigint> {
-  const raw = serializeTransaction({ type: 'eip1559', chainId: LOCAL_CHAIN_ID, nonce, to, value, data, gas, maxFeePerGas, maxPriorityFeePerGas })
+async function rollupCharge(client: Client, { nonce, to, value, data, gas, maxFeePerGas, maxPriorityFeePerGas, accessList = [] }: Unsigned): Promise<bigint> {
+  const raw = serializeTransaction({ type: 'eip1559', chainId: LOCAL_CHAIN_ID, nonce, to, value, data, gas, maxFeePerGas, maxPriorityFeePerGas, accessList })
   const code = await client.getCode({ address: OP_GAS_PRICE_ORACLE })
   if (code === undefined || code === '0x') return 0n
   const oracle = { address: OP_GAS_PRICE_ORACLE, abi: opOracleAbi } as const
@@ -181,8 +182,11 @@ export async function rollupFee(client: Client, tx: Unsigned): Promise<bigint> {
  * 原生币归集签的是「余额 − 含余量的手续费」，若连余量也要求，费用稍涨就会把付得起的交易误判为付不起。
  */
 export async function requiredBalance(client: Client, raw: Hex): Promise<bigint> {
-  const { nonce = 0, to, value = 0n, data = '0x', gas = 0n, maxFeePerGas = 0n, maxPriorityFeePerGas = 0n } = parseTransaction(raw)
-  return value + gas * maxFeePerGas + (await rollupCharge(client, { nonce, to: to!, value, data, gas, maxFeePerGas, maxPriorityFeePerGas }))
+  const { type, nonce = 0, to, value = 0n, data = '0x', gas = 0n, maxFeePerGas = 0n, maxPriorityFeePerGas = 0n, accessList } = parseTransaction(raw)
+  // 本系统只签这一种；别的类型没有 maxFeePerGas，照算会把手续费当成 0
+  if (type !== 'eip1559' || !to) throw new Error('只能核算 EIP-1559 转账交易')
+  return value + gas * maxFeePerGas
+    + (await rollupCharge(client, { nonce, to, value, data, gas, maxFeePerGas, maxPriorityFeePerGas, accessList: accessList ?? [] }))
 }
 
 /**

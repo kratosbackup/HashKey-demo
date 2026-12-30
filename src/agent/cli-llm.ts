@@ -84,12 +84,13 @@ export async function askCliLlm(
 function extractCliResponse(provider: LlmConfig['provider'], stdout: string): string {
   const trimmed = stdout.trim()
   if (!trimmed) throw new Error(`${provider} 输出为空`)
-  let parsed: Record<string, unknown>
+  let parsed: Record<string, unknown> | null
   try {
-    parsed = JSON.parse(trimmed) as Record<string, unknown>
+    parsed = JSON.parse(trimmed) as Record<string, unknown> | null
   } catch {
     throw new Error(`${provider} 未返回合法 JSON`)
   }
+  if (!parsed || typeof parsed !== 'object') throw new Error(`${provider} 未返回 JSON 对象`)
   if (parsed.is_error === true || typeof parsed.result !== 'string') {
     const reason = typeof parsed.error === 'string' ? parsed.error : typeof parsed.result === 'string' ? parsed.result : 'unknown'
     throw new Error(`claude-cli 返回失败状态: ${reason}`)

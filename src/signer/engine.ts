@@ -37,6 +37,7 @@ import {
   Rejection,
   type Method,
   type Proposal,
+  type RejectionCode,
   type Settlement,
   type SignedOperation,
   type SignerStatus,
@@ -79,6 +80,9 @@ interface Plan {
   topUp: bigint
   sent: bigint
 }
+
+/** 替换为什么急：emergency 是客观紧急救援，coldMoved 是其中旧签名还付往旧冷地址的那一种。 */
+interface Urgency { emergency: boolean; coldMoved: boolean }
 
 /** 充值地址还差的手续费：required 缺了就办不成，missing 够付较高的出价，wanted 另含余量。 */
 interface Shortfall { required: bigint; missing: bigint; wanted: bigint }
@@ -349,13 +353,16 @@ export class SignerEngine {
     })
 
     if (!previous?.selfCancel && !cancelNeeded && amount > 0n) {
-      const transfer = async (a: Admitted) =>
-        this.#sign(a, await this.#transferPlan(a, { emergency: objectiveEmergency, coldMoved: previous?.coldMoved ?? false }))
-      const fallsBack = (err: unknown): err is Rejection => err instanceof Rejection && CANCEL_FALLBACK_CODES.has(err.code)
+      const urgency = { emergency: objectiveEmergency, coldMoved: previous?.coldMoved ?? false }
+      const transfer = async (a: Admitted) => this.#sign(a, await this.#transferPlan(a, urgency))
+      /** 换谁来出价都办不成：连不留余量的最低出价也走不通，才轮得到退路。 */
+      const hopeless = async (err: unknown): Promise<boolean> =>
+        err instanceof Rejection && (CANCEL_FALLBACK_CODES.has(err.code) || err.code === 'NEEDS_GAS')
+        && !(await this.#cheaperWorks(admitted, urgency, err.code))
       try {
         return await transfer(admitted).catch(async (err: unknown) => {
           // 被救的归集已无法原样重发（代币拉黑了该地址、余额已消失、费用超限），退一步只补一笔自取消的手续费
-          if (!rescue || cancelTopUp || !fallsBack(err) || err.code === 'GAS_NOT_NEEDED') throw err
+          if (!rescue || cancelTopUp || (err instanceof Rejection && err.code === 'GAS_NOT_NEEDED') || !(await hopeless(err))) throw err
           await this.#recordSimulationFault(p, err, snap)
           return transfer({ ...admitted, cancelTopUp: true }).catch((second: unknown) => {
             // 余额早已够自取消，就把补不了气的真实原因告诉提案方，它据此改走清理；只说「不缺 gas」会让它一直等下去
@@ -363,10 +370,10 @@ export class SignerEngine {
           })
         })
       } catch (err) {
-        const cancellable = existing && (fallsBack(err)
-          ? objectiveEmergency || (method === 'gas.topUp' && err.code === 'GAS_NOT_NEEDED')
-          : objectiveEmergency && err instanceof Rejection && err.code === 'NEEDS_GAS' && !(await this.#fundable(admitted, previous!)))
-        if (!cancellable) throw err
+        // 不等紧急情况也该释放的 nonce：已经不需要的补气，和旧版本签出的低于最小额的清理交易
+        const moot = (method === 'gas.topUp' && err instanceof Rejection && err.code === 'GAS_NOT_NEEDED')
+          || (method === 'native.transfer' && amount < this.#policy.nativeMinSweep)
+        if (!existing || !(objectiveEmergency || moot) || !(await hopeless(err))) throw err
         // 自取消只是释放 nonce，代币的故障仍要照常计数
         await this.#recordSimulationFault(p, err, snap)
       }
@@ -375,11 +382,31 @@ export class SignerEngine {
   }
 
   /**
-   * 在途归集付不起替换的手续费时，补气是否还走得通。走得通就只能补气，走不通才轮到自取消，否则旧签名永远作废不了。
-   * 与 gas.topUp 提案走同一条路径，出价取不留余量的市场价：提案方无法靠抬价，或先占住一笔补气，把走得通说成走不通；
-   * 两个驱动在带余量的补气被拒后也会退到这个价再试（见 shared/recovery.ts），所以这里说走得通就真的走得通。
+   * 这次出价被拒（code）后，换成不留余量的最低合法出价是否就办得成，或缺的手续费还补得上。
+   * 办得成就只退回原来的拒绝码，绝不改签自取消：否则提案方抬高出价，就能让签名机亲手作废一笔健康的归集。
+   * 与价格无关的拒绝换个价仍会被拒，所以不必区分拒绝码。两个驱动被拒后都会退到这个价再试（见 shared/recovery.ts）。
    */
-  async #fundable(a: Admitted, { coldMoved }: Previous): Promise<boolean> {
+  async #cheaperWorks(a: Admitted, urgency: Urgency, code: RejectionCode): Promise<boolean> {
+    const lowest = a.last ? computeReplacementFees(this.#feePolicy, a.market, a.last, 0n) : computeInitialFees(this.#feePolicy, a.market, 0n)
+    let refused = code
+    if (lowest && lowest.maxFeePerGas < a.fees.maxFeePerGas) {
+      const trial = { ...a, fees: lowest }
+      try {
+        await this.#reserve(trial, await this.#transferPlan(trial, urgency))
+        return true
+      } catch (err) {
+        if (!(err instanceof Rejection)) throw err
+        refused = err.code
+      }
+    }
+    return refused === 'NEEDS_GAS' && this.#fundable(a, urgency)
+  }
+
+  /**
+   * 在途归集付不起替换的手续费时，补气是否还走得通。走得通就只能补气，走不通才轮到自取消，否则旧签名永远作废不了。
+   * 与 gas.topUp 提案走同一条路径，出价取不留余量的市场价：提案方无法靠抬价，或先占住一笔补气，把走得通说成走不通。
+   */
+  async #fundable(a: Admitted, { coldMoved }: Urgency): Promise<boolean> {
     const usual = computeInitialFees(this.#feePolicy, a.market, 0n)
     const pending = this.#store.pendingOperations().find((o) => o.index === a.p.index && o.method === 'gas.topUp')
     if (pending && (usual || this.#store.signatures(pending.id).at(-1)!.maxFeePerGas >= a.market.baseFee)) return true
@@ -392,8 +419,7 @@ export class SignerEngine {
       fees: usual, remedialFor: a.existing, rescue: true,
     }
     try {
-      const plan = await this.#transferPlan(topUp, { emergency: false, coldMoved: false })
-      await this.#checkRelayerBudget(topUp, plan.topUp, plan.topUp + plan.cost)
+      await this.#reserve(topUp, await this.#transferPlan(topUp, { emergency: false, coldMoved: false }))
       return true
     } catch (err) {
       if (!(err instanceof Rejection) || !CANCEL_FALLBACK_CODES.has(err.code)) throw err
@@ -401,9 +427,9 @@ export class SignerEngine {
     }
   }
 
-  /** 预算占用按全部 attempt 的最大值保留；操作与签名同一事务落盘之后，签名才允许离开进程。 */
-  async #sign(admitted: Admitted, plan: Plan): Promise<SignedOperation> {
-    const { snap, p, method, relayed, existing, sender, nonce, amount, fees, fingerprint, now } = admitted
+  /** 这份方案要占用的预算，按全部 attempt 的最大值保留；装不下就拒绝。 */
+  async #reserve(admitted: Admitted, plan: Plan): Promise<Pick<Operation, 'topUp' | 'budget' | 'fee'>> {
+    const { p, relayed, existing, sender, nonce, now } = admitted
     const topUp = maxBigInt(existing?.topUp ?? 0n, plan.topUp)
     const budget = relayed ? maxBigInt(existing?.budget ?? 0n, plan.topUp + plan.cost) : 0n
     const fee = relayed ? 0n : maxBigInt(existing?.fee ?? 0n, plan.cost)
@@ -411,6 +437,13 @@ export class SignerEngine {
     else if (selfPaidFees([...this.#store.chargedOperations(now - DAY_MS).filter((o) => o.id !== p.id), { sender, nonce, fee }]) > this.#policy.guards.sweepFeeDailyBudget) {
       throw new Rejection('BUDGET_EXCEEDED', '充值地址自付手续费的 24 小时总上限已用完')
     }
+    return { topUp, budget, fee }
+  }
+
+  /** 操作与签名同一事务落盘之后，签名才允许离开进程。 */
+  async #sign(admitted: Admitted, plan: Plan): Promise<SignedOperation> {
+    const { snap, p, method, existing, sender, nonce, amount, fees, fingerprint, now } = admitted
+    const reserved = await this.#reserve(admitted, plan)
 
     await this.#requireCanonical(snap)
     const raw = await plan.account.signTransaction({ type: 'eip1559', chainId: LOCAL_CHAIN_ID, nonce, gas: plan.gas, ...plan.call, ...fees })
@@ -420,10 +453,10 @@ export class SignerEngine {
       throw new Rejection('DUPLICATE_TRANSACTION', '完全相同的交易已由另一个操作签出，请继续那个操作或调整费用')
     }
     const operation: Operation = existing
-      ? { ...existing, topUp, budget, fee, signedAt: now }
+      ? { ...existing, ...reserved, signedAt: now }
       : {
           ...plan.basis, id: p.id, method, index: p.index, asset: p.asset, amount, sender, nonce,
-          status: 'open', topUp, budget, fee, signedAt: now, openedAt: now,
+          status: 'open', ...reserved, signedAt: now, openedAt: now,
         }
     crashpoint('signer:before-persist')
     this.#store.recordSignature(operation, {
@@ -578,7 +611,7 @@ export class SignerEngine {
     }
   }
 
-  async #transferPlan(a: Admitted, rescue: { emergency: boolean; coldMoved: boolean }): Promise<Plan> {
+  async #transferPlan(a: Admitted, { emergency, coldMoved }: Urgency): Promise<Plan> {
     const { snap: { chain }, p, method, token, source, recipient, sender, nonce, amount, fees, existing, cancelTopUp } = a
     const draft = await this.#draft(a)
     const { basis, account, call } = draft
@@ -588,21 +621,22 @@ export class SignerEngine {
     if (callsToken) await this.#checkEffect(chain, sender, token!, source.address, recipient, amount, call, gas)
 
     const shortfall = method === 'gas.topUp' ? await this.#gasShortfall(a) : null
-    if (shortfall) call.value = shortfall.wanted
     // 旧版本签出过低于最小额的清理交易，它们的替换也按救援处理
-    const salvage = method === 'native.transfer' && (rescue.emergency || (existing !== undefined && existing.amount < this.#policy.nativeMinSweep))
-    const cost = await this.#cost(chain, method === 'native.transfer' ? { ...call, value: worstByteValue(amount) } : call, nonce, gas, fees)
+    const salvage = method === 'native.transfer' && (emergency || (existing !== undefined && existing.amount < this.#policy.nativeMinSweep))
+    // 实际转出多少要等手续费算完才知道，先按同字节数的上界估 L1 费用
+    const atMost = shortfall?.wanted ?? (method === 'native.transfer' ? amount : 0n)
+    const cost = await this.#cost(chain, { ...call, value: worstByteValue(atMost) }, nonce, gas, fees)
     let sent = amount
     if (method === 'native.transfer') {
       // 首签时余额必须足额；替换时可能已被浅重组带走一部分，只转还在的
       sent = minBigInt(amount, basis.sourceBalance) - cost
-      // 紧急替换只要付得起手续费就放行：坚持最小额会让旧签名永远占住 nonce，或流向已轮换的冷地址；什么都转不出时改为自取消
-      if (salvage && sent <= 0n) return this.#cancelPlan(a)
+      // 紧急替换只要付得起手续费就放行：坚持最小额会让旧签名永远占住 nonce，或流向已轮换的冷地址；什么都转不出才轮到自取消
+      if (salvage && sent <= 0n) throw new Rejection('UNECONOMIC', '余额扣除手续费后什么都转不出')
       if (!salvage && sent < this.#policy.nativeMinSweep) throw new Rejection('BELOW_MINIMUM', '扣除手续费后低于最小归集额')
       call.value = sent
     }
     // R13。补给会留在地址上供归集消耗，按全部花掉计算；清理与紧急救援的目的是释放 nonce 或改付新冷地址，不论是否划算
-    const exempt = cancelTopUp || rescue.coldMoved || salvage
+    const exempt = cancelTopUp || coldMoved || salvage
     const value = method === 'native.transfer' ? sent : tokenValue(token!, amount)
     const { minValueToCost } = this.#policy.limits
     const topUp = shortfall ? await this.#affordableTopUp(a, shortfall, cost, exempt ? null : value / minValueToCost) : 0n

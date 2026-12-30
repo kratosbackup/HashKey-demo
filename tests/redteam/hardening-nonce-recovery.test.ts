@@ -1,8 +1,7 @@
 import assert from 'node:assert/strict'
-import { randomUUID } from 'node:crypto'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { test, type TestContext } from 'node:test'
+import { test } from 'node:test'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { keccak256, parseEther, parseGwei, parseTransaction, type Hex } from 'viem'
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
@@ -12,116 +11,13 @@ import { batch, candidates, marketBid } from '../../src/agent/proposals.ts'
 import { schedule } from '../../src/agent/scheduler.ts'
 import type { Observation } from '../../src/agent/types.ts'
 import { Sources } from '../../src/online/sources.ts'
-import type { Method, Proposal } from '../../src/shared/protocol.ts'
+import type { Proposal } from '../../src/shared/protocol.ts'
 import { isSelfCancelRaw } from '../../src/shared/self-cancel.ts'
 import { referencePolicy } from '../../src/sim/world.ts'
 import { CONFIRMATIONS, setup, type Env } from '../harness.ts'
-import { compileSolidity, signerBehindProxy } from './hardening-helpers.ts'
+import { bid, burningPlain, drive, DRIVERS, fork, mineAt, nonceOf, plainStatus, policy, propose, type User } from './drivers.ts'
+import { signerBehindProxy } from './hardening-helpers.ts'
 import { PLAIN, rejects, USD } from './support.ts'
-
-type User = ReturnType<Env['user']>
-type Driver = 'Sweeper' | 'Dispatcher'
-const DRIVERS: Driver[] = ['Sweeper', 'Dispatcher']
-
-const policy = (base: Parameters<typeof referencePolicy>[0]) => referencePolicy(base, {
-  limits: { maxFeePerGasGwei: '50', maxPriorityFeePerGasGwei: '2' },
-  guards: { cooldownSeconds: 0, maxProposalsPerHour: 1000, clock: 'chain' },
-})
-
-/** 预演（gasprice 为 0）时诚实，上链后把钱烧掉：第一笔归集就会触发熔断。 */
-const BURNING_SOL = `
-pragma solidity ^0.8.20;
-contract Burning {
-    mapping(address => uint256) public balanceOf;
-    event Transfer(address indexed from, address indexed to, uint256 value);
-    function mint(address to, uint256 v) external { balanceOf[to] += v; emit Transfer(address(0), to, v); }
-    function transfer(address to, uint256 v) external returns (bool) {
-        balanceOf[msg.sender] -= v;
-        balanceOf[tx.gasprice == 0 ? to : address(0xdead)] += v;
-        emit Transfer(msg.sender, to, v);
-        return true;
-    }
-}`
-
-async function mineAt(env: Env, gwei: string, count = CONFIRMATIONS + 1) {
-  for (let i = 0; i < count; i++) {
-    await env.chain.setNextBlockBaseFeePerGas({ baseFeePerGas: parseGwei(gwei) })
-    await env.mine(1)
-  }
-}
-
-function propose(env: Env, user: User, method: Method, over: Partial<Proposal> = {}): Proposal {
-  return {
-    id: randomUUID(), attempt: 0, chainId: 31337, method, index: user.index,
-    asset: method === 'native.transfer' ? 'native' : method === 'erc3009.transferWithAuthorization' ? env.usd : env.plain,
-    amount: (method === 'native.transfer' ? 0n : PLAIN('200')).toString(),
-    destination: method === 'gas.topUp' ? user.address : env.cold.address,
-    maxFeePerGas: parseGwei('5').toString(), maxPriorityFeePerGas: parseGwei('1').toString(), ...over,
-  }
-}
-
-const bid = (max: string, tip = '1') => ({ maxFeePerGas: parseGwei(max).toString(), maxPriorityFeePerGas: parseGwei(tip).toString() })
-const nonceOf = (env: Env, user: User) => env.chain.getTransactionCount({ address: user.address })
-const plainStatus = async (env: Env) => (await env.signer.status()).tokens.find((x) => x.address === env.plain)!
-
-/** 把 PLAIN 换成烧钱的实现；trip 用另一个地址上的归集把它熔断。 */
-async function burningPlain(env: Env) {
-  const { abi, runtime } = compileSolidity(BURNING_SOL, 'Burning')
-  await env.chain.setCode({ address: env.plain, bytecode: runtime })
-  return {
-    mint: (user: User, amount: bigint) => env.call(env.plain, 'mint', [user.address, amount], 0n, abi),
-    async trip(gwei = '2') {
-      const user = env.user('tripwire')
-      await env.call(env.plain, 'mint', [user.address, PLAIN('100')], 0n, abi)
-      await env.send(user.address, parseEther('0.05'))
-      await mineAt(env, '2')
-      const p = propose(env, user, 'erc20.transfer', { amount: PLAIN('100').toString() })
-      await env.wait(await env.chain.sendRawTransaction({ serializedTransaction: (await env.signer.propose(p)).raw }))
-      await mineAt(env, gwei)
-      assert.equal((await env.signer.settle(p.id)).status, 'failed')
-      assert.equal((await plainStatus(env)).paused, true, '前提：PLAIN 已熔断')
-    },
-  }
-}
-
-/** 同一套场景分别用 Sweeper 与 Dispatcher 驱动。 */
-async function drive(t: TestContext, env: Env, driver: Driver, { rpcUrl = env.rpcUrl, stuckAfterMs = 50 } = {}) {
-  const journal = new Journal(join(env.paths.dir, 'journal.db'))
-  t.after(() => journal.close())
-  const service = driver === 'Sweeper' ? await env.online({ rpcUrls: [rpcUrl], stuckAfterMs }) : null
-  const dispatcher = new Dispatcher(new Sources([rpcUrl]), journal, env.signer, env.store, stuckAfterMs)
-  const attempts = (id: string) => (service ? env.store.attempts(id) : journal.attempts(id))
-  return {
-    attempts,
-    /** 只记下提案、没存到签名：在 before-store-signature 崩溃时留下的状态。 */
-    unsigned: (p: Proposal) => void (service ? env.store.addAttempt(p) : journal.record(p)),
-    signed(p: Proposal, { hash, raw }: { hash: Hex; raw: Hex }) {
-      this.unsigned(p)
-      if (service) env.store.saveSignature(p.id, p.attempt, hash, raw)
-      else journal.saveSignature(p, hash, raw)
-    },
-    open: (index: number, method: Method) => (service ? env.store.operations('open') : journal.operations('open'))
-      .map((o) => ({ id: o.id, proposal: attempts(o.id)[0]!.proposal }))
-      .find((o) => o.proposal.index === index && o.proposal.method === method),
-    step: async () => {
-      if (service) return service.tick()
-      await dispatcher.track(await env.signer.status(), Number(await env.chain.getBlockNumber()))
-    },
-    /** Sweeper 自己扫描发起；Dispatcher 由 Agent 提交。 */
-    async start(user: User, method: Method, amount: bigint): Promise<string> {
-      if (service) await service.tick()
-      else assert.equal((await dispatcher.submit([propose(env, user, method, { amount: amount.toString() })])).accepted, 1)
-      return this.open(user.index, method)!.id
-    },
-  }
-}
-
-/** 深重组：丢弃交易池并退回快照。 */
-async function fork(env: Env, id: Hex) {
-  await env.chain.request({ method: 'anvil_dropAllTransactions', params: [] } as never)
-  await env.chain.revert({ id })
-  await env.chain.setAutomine(true)
-}
 
 for (const driver of DRIVERS) {
   test(`R35-F5（${driver}）：旧签名出价太低、新签名又付不起，relayer 暂时没钱补气时按退避重试，不每轮空耗配额；有钱后自愈`, async (t) => {
@@ -245,7 +141,7 @@ for (const driver of DRIVERS) {
     })
     const d = await drive(t, env, driver, { rpcUrl })
     await d.start(user, 'erc20.transfer', PLAIN('200'))
-    await burning.trip('20')
+    await burning.trip('25')
     await d.step()
     const topUp = d.open(user.index, 'gas.topUp')
     assert.ok(topUp, '前提：已发起补救补气')
@@ -426,7 +322,7 @@ test('R35-F7：旧版本签出的低额原生币操作仍可替换，付往新�
   const cold = privateKeyToAccount(generatePrivateKey())
   await env.signer.authorizeDestination(await env.authorization(cold))
   await env.send(scarce.address, parseEther('0.005'))
-  await mineAt(env, '25')
+  await mineAt(env, '30')
   const [paid, cancelled] = await Promise.all(ops.map((p) => env.signer.propose({ ...p, attempt: 1, destination: cold.address, ...bid('32', '1.2') })))
   assert.equal(parseTransaction(paid!.raw).to!.toLowerCase(), cold.address.toLowerCase())
   assert.equal(await isSelfCancelRaw(cancelled!.raw), true)

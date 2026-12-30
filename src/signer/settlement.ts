@@ -16,10 +16,11 @@ import {
 import { alert, errorMessage, log } from '../shared/log.ts'
 import { Rejection, type Settlement } from '../shared/protocol.ts'
 import { isSelfCancelSignature } from '../shared/self-cancel.ts'
-import { assignments, claimsOf, countLogs, transferKey, type Claim } from './allocation.ts'
+import { conserved, countLogs, transferKey, type Claim, type Facts, type Party } from './allocation.ts'
 import type { Clock } from './clock.ts'
 import {
-  blockLogKey, deliversToken, deliveryKey, fullBlock, provenIncome, signedOutflow, total, transfersIn, type Flows, type FullBlock, type Transfer,
+  blockLogKey, deliversToken, deliveryKey, fullBlock, loggedClaims, provenIncome, signedOutflow, sum, total, transfersIn,
+  type Executed, type Flows, type FullBlock,
 } from './flows.ts'
 import type { Keystore } from './keystore.ts'
 import type { Policy } from './policy.ts'
@@ -285,61 +286,71 @@ export class Settler {
    * 核对这一笔交易本身让冷地址增加了多少、让充值地址减少了多少。
    * 外部 Multicall 可以把多份授权塞进同一笔交易，所以还要观测其他未决操作：
    * 凡是在这笔交易里被执行的，都计入冷地址应收，防止用别人的到账掩盖这一笔的短缺。
-   * 每份授权最多交付一个地址，但共用授权 nonce 的签名可能写着不同的冷地址；到底付给了谁由 #allocate 找出。
+   * 本区块执行过的其他交付同样要观测，连同它们各自的收款地址：挪用别人的到账来填补这一笔，短缺就出现在那边。
    */
   async #tokenDelivery(op: Operation, token: Address, sig: Signature, receipt: TransactionReceipt): Promise<Delivery | null> {
     const from = this.#from(op)
     const target = sig.destination
     const block = await fullBlock(this.#client, receipt.blockHash)
     const others = this.#store.liveOperations().filter((o) => o.id !== op.id && o.asset === token && o.method !== 'gas.topUp')
-    const logged = parseEventLogs({ abi: eip3009Abi, eventName: 'AuthorizationUsed', logs: receipt.logs })
+    const used = parseEventLogs({ abi: eip3009Abi, eventName: 'AuthorizationUsed', logs: receipt.logs })
       .filter((l) => sameAddress(l.address, token))
       .map((l): Auth => l.args)
     const siblings = this.#siblings(op, token, [
       ...others.flatMap((o): Auth[] => (o.authNonce ? [{ authorizer: this.#from(o), nonce: o.authNonce }] : [])),
-      ...logged,
+      ...used,
     ])
+    const usedKeys = new Set(used.map(authKey))
+    const ran = siblings.filter(({ auth }) => usedKeys.has(authKey(auth)))
+    const transfers = transfersIn(token, receipt.logs)
+    const logs = countLogs(transfers.map(transferKey))
+    const own: Claim = { from, to: target, value: sig.amount, log: transferKey({ from, to: target, value: sig.amount }) }
+    // 日志与任何签名都对不上的，按最大签名额计在 target 头上，不能当作没发生
+    const parties: Party[] = [[own], ...ran.map(({ auth: { authorizer }, signatures }): Claim[] => {
+      const claims = loggedClaims(authorizer, signatures, block.timestamp, logs, transferKey)
+      return claims.length > 0 ? claims : [{ from: authorizer, to: target, value: largest(signatures), log: null }]
+    })].map((claims) => ({ authorized: true, claims }))
 
+    const blockLogs = await this.#flows.logs(token, block)
+    const executed = await this.#flows.executed(token, block, blockLogs)
+    const payers = distinct([...others.map((o) => this.#from(o)), ...executed.map((e) => e.claims[0]!.from), ...ran.map((s) => s.auth.authorizer)])
+      .filter((payer) => !sameAddress(payer, from))
     const seen = await this.#observe(token, block, receipt, {
       sender: from,
-      owners: [...new Set([target, ...others.map((o) => this.#from(o)), ...siblings.flatMap((s) => s.signatures.map((x) => x.destination))])],
+      owners: distinct([target, ...payers, ...[...executed, ...parties].flatMap((e) => e.claims.map((c) => c.to))]),
       auths: siblings.map((s) => s.auth),
     })
     if (!seen) return null
-    const broken = await this.#unbalanced(token, block, seen, { key: deliveryKey(op, from, receipt.transactionHash), sig })
-    if (broken.some((owner) => !sameAddress(owner, from))) {
-      alert(`block-unbalanced:${receipt.transactionHash}`, '整块核对：有地址的实际增减与日志和签名对不上，按未到账处理', { token, block: block.number, owners: broken })
-      return null
-    }
-    const gained = (owner: Address) => seen.after.balances.get(lower(owner))! - seen.before.balances.get(lower(owner))!
-
-    const loggedKeys = new Set(logged.map(authKey))
-    const executed = siblings.filter(({ auth }) => loggedKeys.has(authKey(auth)))
     // 授权被执行却不发 AuthorizationUsed，只可能是代币在隐藏它
-    const flipped = (key: string) => !seen.before.used.get(key) && seen.after.used.get(key)
-    if (siblings.some((s) => !executed.includes(s) && flipped(authKey(s.auth)))) return null
+    if (siblings.some((s) => !ran.includes(s) && !seen.before.used.get(authKey(s.auth)) && seen.after.used.get(authKey(s.auth)))) return null
 
-    // 已执行的授权可能付给它签过的任一地址；都说不通时按最大签名额计在 target 头上，过期与否都不能当作没发生
-    const claims = executed.map(({ auth: { authorizer }, signatures }): Claim[] =>
-      [...claimsOf(authorizer, signatures), { from: authorizer, to: target, value: largest(signatures), log: null }])
-    return allocate(claims, {
-      own: claimsOf(from, [sig])[0]!,
-      logs: countLogs(transfersIn(token, receipt.logs).map(transferKey)),
-      gained,
-      accept: (authorized) => {
-        let covered = 0n
-        for (const owner of new Set(others.map((o) => this.#from(o)))) {
-          if (sameAddress(owner, from)) continue
-          const unexplained = -gained(owner) - (authorized.get(lower(owner)) ?? 0n)
-          if (unexplained <= 0n) continue
-          const signed = others.filter((o) => sameAddress(this.#from(o), owner))
-            .flatMap((o) => this.#store.signatures(o.id).filter((s) => deliversToken(o, s) && sameAddress(s.destination, target)))
-          covered += maxOf(unexplained, largest(signed))
-        }
-        const excess = broken.length > 0 || overdebited(seen.before.sender, seen.after.sender, authorized.get(lower(from))!)
-        return { extra: covered, delivery: { sig, receipt, overdebited: excess } }
+    const whole = await this.#balanced(token, block, seen, {
+      logs: blockLogs, payers, executed,
+      own: {
+        key: deliveryKey(op, from, receipt.transactionHash), authorized: op.authNonce !== null,
+        claims: [{ ...own, log: blockLogKey({ ...own, hash: receipt.transactionHash }) }],
       },
     })
+    if (whole === null) {
+      alert(`block-unbalanced:${receipt.transactionHash}`, '整块核对：有地址的实际增减与日志和签名对不上，按未到账处理', { token, block: block.number, target })
+      return null
+    }
+
+    const gained = (owner: string) => seen.after.balances.get(owner)! - seen.before.balances.get(owner)!
+    const owed = new Map<string, bigint>()
+    for (const payer of payers) {
+      const lost = -gained(lower(payer))
+      const signed = sum(parties.filter((p) => sameAddress(p.claims[0]!.from, payer)).map((p) => largestOf(p.claims)))
+      owed.set(lower(payer), minOf(lost, signed))
+      if (lost <= signed) continue
+      // 没有签名能解释的扣款，可能正被拿来填补这一笔：计在 target 头上
+      const claimable = others.filter((o) => sameAddress(this.#from(o), payer))
+        .flatMap((o) => this.#store.signatures(o.id).filter((s) => deliversToken(o, s) && sameAddress(s.destination, target)))
+      parties.push({ authorized: false, claims: [{ from: payer, to: target, value: maxOf(lost - signed, largest(claimable)), log: null }] })
+    }
+    const overdebited = explained(parties, { logs, owed, room: gained }, from, seen.before.sender, seen.after.sender)
+    if (overdebited === undefined) return null
+    return { sig, receipt, overdebited: whole.overdebited || overdebited }
   }
 
   /** 可能与 op 在同一笔交易里执行的其他授权，连同共用该授权 nonce 的全部可交付签名。 */
@@ -354,40 +365,50 @@ export class Settler {
   }
 
   /**
-   * 整块守恒，只看区块两端的真实余额：净增 + 本系统签出的转出 ≥ 有日志的入账。返回不满足的被观测地址。
+   * 整块守恒，只看区块两端的真实余额；说不通时为 null，overdebited 表示只有正在核对的充值地址自己被多扣。
    * 本系统的每笔交付都必须留下付给收款地址的日志，所以同一笔入账无论被谁拿来冒充第二笔交付都会露馅；
    * 充值地址同理，被多扣或被别的操作顺手盗走，都会少于它应有的余额。签过授权的地址也不例外：没有执行的授权解释不了任何减少。
    * 其余入账只认有余额佐证的部分（见 Flows），否则一条假日志就能让诚实归集误熔断。
-   * 别的授权究竟付给了哪个地址可能有歧义，存在一种去向说得通就采信；正在核对的这一笔 own 则固定为它所声称的去向。
+   * 收款地址只核对付给它的交付：旧冷地址恰好在同一区块被它的主人搬空，不是代币的错。
    */
-  async #unbalanced(token: Address, block: FullBlock, { start, end }: Observed, own: { key: string; sig: Signature }): Promise<Address[]> {
-    const logs = await this.#flows.logs(token, block)
+  async #balanced(token: Address, block: FullBlock, { start, end }: Observed, { logs, payers, executed, own }: {
+    logs: Log[]; payers: Address[]; executed: Executed[]; own: Executed
+  }): Promise<{ overdebited: boolean } | null> {
     const transfers = transfersIn(token, logs)
-    const executed = (await this.#flows.executed(token, block, logs)).map((e) => (e.key !== own.key ? e
-      : { ...e, claims: e.claims.filter((c) => sameAddress(c.to, own.sig.destination) && c.value === own.sig.amount) }))
     const changeOf = this.#flows.changes(token, block)
-    const owners = [...new Set([start.owner, ...start.balances.keys()])] as Address[]
-    const brokenUnder = async (deliveries: Transfer[]): Promise<Address[]> => {
-      const authorized = deliveries.filter((_, i) => executed[i]!.authorized)
-      const broken: Address[] = []
-      for (const owner of owners) {
-        const [was, now] = [balanceIn(start, owner), balanceIn(end, owner)]
-        // 被裁剪的历史改由签发基准核对，不可读的余额已按多扣处理
-        if (typeof was !== 'bigint' || typeof now !== 'bigint') continue
-        const gained = now - was + signedOutflow(token, owner, block, transfers, authorized)
-        if (gained < total(transfers.filter((t) => sameAddress(t.to, owner)))
-          && gained < (await provenIncome(owner, transfers, changeOf, deliveries))) broken.push(owner)
-      }
-      return broken
+    const from = start.owner as Address
+    // 正在核对的这一笔固定为它所声称的去向
+    const parties = [own, ...executed.filter((e) => e.key !== own.key)]
+    /** 余额变化加回本人直接签出的转出；被裁剪的历史改由签发基准核对，不可读的余额已按多扣处理。 */
+    const kept = (owner: Address): bigint | null => {
+      const [was, now] = [balanceIn(start, owner), balanceIn(end, owner)]
+      return typeof was === 'bigint' && typeof now === 'bigint' ? now - was + signedOutflow(token, owner, block, transfers, []) : null
     }
-    let best: Address[] | undefined
-    for (const deliveries of assignments(executed.map((e) => e.claims), countLogs(transfers.map(blockLogKey)))) {
-      const broken = await brokenUnder(deliveries)
-      if (broken.length === 0) return broken
-      // 都说不通时，优先留下只有充值地址自己被多扣的解释：那仍算到账，只是要熔断
-      if (!best || broken.every((o) => sameAddress(o, start.owner as Address))) best = broken
+    const incoming = (owner: Address) => total(transfers.filter((t) => sameAddress(t.to, owner)))
+
+    const owed = new Map<string, bigint>()
+    for (const payer of [from, ...payers]) {
+      const left = kept(payer)
+      if (left === null || left >= incoming(payer)) continue
+      owed.set(lower(payer), minOf(incoming(payer), sum([...(await provenIncome(payer, transfers, changeOf)).values()])) - left)
     }
-    return best ?? owners
+    const rooms = new Map<string, { room: bigint; proven: Map<string, bigint> }>()
+    for (const cold of distinct(parties.flatMap((p) => p.claims.map((c) => c.to)))) {
+      const left = kept(cold)!
+      const claimed = incoming(cold)
+      const proven = left >= claimed ? new Map<string, bigint>() : await provenIncome(cold, transfers, changeOf)
+      const room = minOf(left, claimed) - sum([...proven.values()])
+      // 连已证实的入账都没有收足，就不可能再收到任何交付
+      rooms.set(lower(cold), room < 0n ? { room: 0n, proven: new Map() } : { room, proven })
+    }
+    const facts = {
+      logs: countLogs(transfers.map(blockLogKey)), owed,
+      room: (to: string) => rooms.get(to)!.room,
+      backed: (payer: string, to: string) => rooms.get(to)!.proven.get(payer) ?? 0n,
+    }
+    if (conserved(parties, facts)) return { overdebited: false }
+    owed.delete(lower(from))
+    return conserved(parties, facts) ? { overdebited: true } : null
   }
 
   // ---- 单笔交易的状态变化 ----
@@ -795,27 +816,16 @@ function transferred(logs: TransactionReceipt['logs'], token: Address, from: Add
 }
 
 /**
- * 给每份已执行的授权选定一个去向，使每条日志至多被认领一次、每个目的地实收都不少于应收。
- * 但凡存在一种说得通的分配就采信，一种都没有才算未到账；充值地址没有被多扣的分配优先。应收只增不减，任何一处超出实收即可剪枝。
+ * 这笔交易前后的变化能否用这些交付解释，充值地址 from 又是否被多扣：不能解释时为 undefined，历史已被裁剪而无从判断时为 null。
+ * 能找到一种 from 没有被多扣的解释就采信；只有它自己被多扣，仍算到账，但要熔断。
  */
-function allocate(parties: Claim[][], { own, logs, gained, accept }: {
-  own: Claim
-  logs: Map<string, number>
-  gained: (owner: Address) => bigint
-  /** 所有去向选定后，按各充值地址的授权额核对其余扣款；extra 是还要计在 own.to 头上的应收。 */
-  accept: (authorized: Map<string, bigint>) => { extra: bigint; delivery: Delivery }
-}): Delivery | null {
-  const covers = (chosen: Claim[], to: Address, extra = 0n) => gained(to) >= total(chosen.filter((c) => sameAddress(c.to, to))) + extra
-  let fallback: Delivery | null = null
-  for (const chosen of assignments([[own], ...parties], logs, (prefix) => covers(prefix, prefix.at(-1)!.to))) {
-    const authorized = new Map<string, bigint>()
-    for (const c of chosen) add(authorized, lower(c.from), c.value)
-    const { extra, delivery } = accept(authorized)
-    if (!covers(chosen, own.to, extra)) continue
-    if (delivery.overdebited !== true) return delivery
-    fallback ??= delivery
-  }
-  return fallback
+function explained(
+  parties: Party[], facts: Facts & { owed: Map<string, bigint> }, from: Address, before: Snapshot['sender'], after: Snapshot['sender'],
+): boolean | null | undefined {
+  const known = typeof before === 'bigint' && typeof after === 'bigint'
+  if (known && conserved(parties, { ...facts, owed: new Map([...facts.owed, [lower(from), before - after]]) })) return false
+  if (!conserved(parties, facts)) return undefined
+  return known || before === 'fault' || after === 'fault' ? true : null
 }
 
 function add<K extends string>(counts: Map<K, bigint>, key: K, amount: bigint): void {
@@ -843,17 +853,15 @@ function sameLogs(a: readonly LogLike[], b: readonly LogLike[]): boolean {
   return a.length === b.length && a.every((l, i) => text(l) === text(b[i]!))
 }
 
-function overdebited(before: Snapshot['sender'], after: Snapshot['sender'], authorized: bigint): boolean | null {
-  if (before === 'fault' || after === 'fault') return true
-  if (before === 'pruned' || after === 'pruned') return null
-  return before - after > authorized
-}
-
 const balanceIn = (s: Snapshot, owner: Address): Snapshot['sender'] => s.balances.get(lower(owner)) ?? s.sender
 
 function sameSnapshot(a: Snapshot, b: Snapshot): boolean {
   return a.sender === b.sender && [...a.balances].every(([k, v]) => b.balances.get(k) === v) && [...a.used].every(([k, v]) => b.used.get(k) === v)
 }
+
+const largestOf = (claims: Claim[]): bigint => claims.reduce((m, c) => maxOf(m, c.value), 0n)
+
+const distinct = (list: Address[]): Address[] => [...new Map(list.map((a) => [lower(a), a])).values()]
 
 function largest(signatures: { amount: bigint }[]): bigint {
   return signatures.reduce((m, s) => maxOf(m, s.amount), 0n)

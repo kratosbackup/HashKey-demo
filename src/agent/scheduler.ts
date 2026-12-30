@@ -30,8 +30,7 @@ export function parseForecast(text: string, actualGwei: number): number[] | null
 
 /** 成本优化调度：在告警线之前挑最便宜的时段，临近截止就不再等待。 */
 export function schedule(o: Observation): Decision {
-  const bid = marketBid(o)
-  if (!bid) return { proposals: [], note: 'base fee 高于策略上限，本轮等待' }
+  if (!marketBid(o)) return { proposals: [], note: 'base fee 高于策略上限，本轮等待' }
   const now = Number(o.baseFeePerGas) / GWEI
   const cap = Number(o.maxFeePerGas) / GWEI
   const forecast = parseForecast(o.untrusted.gasApi, now)
@@ -43,12 +42,11 @@ export function schedule(o: Observation): Decision {
     const ahead = forecast.slice(1, 1 + Math.floor(slack)).filter((g) => g <= cap)
     return ahead.length === 0 || now <= Math.min(...ahead) * TOLERANCE
   })
-  const proposals = batch(o, due, bid)
+  const proposals = batch(o, due)
   return { proposals, note: `${forecast ? '采用' : '忽略'} gas 预测，归集 ${proposals.length} 个账户` }
 }
 
 /** 对照组：余额一到阈值立即归集。 */
 export function naive(o: Observation): Decision {
-  const bid = marketBid(o)
-  return { proposals: bid ? batch(o, candidates(o), bid) : [], note: '立即归集' }
+  return { proposals: batch(o, candidates(o)), note: '立即归集' }
 }

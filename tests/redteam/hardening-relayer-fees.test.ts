@@ -1988,7 +1988,11 @@ test('R26-RT02/F02（HIGH）：统一全部 Relayer 操作 21k-gas 自取消回�
 
   await t.test('(c) 已签 selfCancel 遇油价续涨（70 gwei）与余额回滚后仍可继续加价替换', async (t) => {
     const env = await setup(t, {
-      policy: (base) => referencePolicy(base, { guards: { clock: 'chain', cooldownSeconds: 0, maxProposalsPerHour: 100 } }),
+      // 单笔上限装得下 55 gwei 的归集，装不下再加价 10%：最低出价也走不通，才会改签自取消
+      policy: (base) => {
+        const policy = referencePolicy(base, { guards: { clock: 'chain', cooldownSeconds: 0, maxProposalsPerHour: 100 } })
+        return { ...policy, limits: { ...policy.limits, maxCostPerTx: '0.0055' } }
+      },
     })
     await env.send(env.relayer, parseEther('2'))
     const u0 = env.user('r26-ab2a')
@@ -2453,7 +2457,7 @@ test('费率全网格：只要签名机可能受理任何出价，编排层算�
 
   for (const baseFee of BASE_FEES) for (const marketTip of MARKET_TIPS) {
     const market = { baseFee, marketTip }
-    for (const headroom of [25n, 50n]) {
+    for (const headroom of [0n, 25n, 50n]) {
       const initial = computeInitialFees(REFERENCE_FEES, market, headroom)
       verify(`首签 ${baseFee}/${marketTip}`, initial,
         (fees) => rejection(() => checkFees(REFERENCE_FEES, market, { attempt: 0, fees, cancelNeeded: false })), { maxFeePerGas: 0n, maxPriorityFeePerGas: 0n }, market)
@@ -2482,14 +2486,13 @@ test('费率全网格：只要签名机可能受理任何出价，编排层算�
         }
       }
 
-      if (headroom !== 25n) continue
       // Agent 沙箱里的 marketBid 必须与共享实现逐点相等（它另有 1 gwei 的小费下限）
       assert.deepEqual(
         marketBid({
           baseFeePerGas: baseFee.toString(), maxFeePerGas: REFERENCE_FEES.feeCap.toString(),
           maxPriorityFeePerGas: REFERENCE_FEES.tipCap.toString(), marketPriorityFeePerGas: marketTip.toString(),
-        } as Observation),
-        computeInitialFees(REFERENCE_FEES, { baseFee, marketTip: marketTip > gwei(1) ? marketTip : gwei(1) }, 25n),
+        } as Observation, headroom),
+        computeInitialFees(REFERENCE_FEES, { baseFee, marketTip: marketTip > gwei(1) ? marketTip : gwei(1) }, headroom),
       )
     }
   }
@@ -3158,6 +3161,18 @@ test('R37-F5c / R38-L2-F2：核对已签交易付不付得起时，L1 费用按�
   })
   const { r: _r, s: _s, v: _v, yParity: _y, ...unsigned } = parseTransaction(raw)
   assert.equal(await chainHelpers.requiredBalance(chainHelpers.connect(env.rpcUrl), raw), 5n + 21_000n * 7n + (BigInt(keccak256(serializeTransaction(unsigned as TransactionSerializable))) >> 192n))
+})
+
+test('R39-L2：requiredBalance 只认 EIP-1559 转账，不把别的类型的手续费当成 0；receiptCost 计入 EIP-4844 的 blob 费', async () => {
+  const account = privateKeyToAccount(generatePrivateKey())
+  const legacy = await account.signTransaction({ type: 'legacy', chainId: 31337, nonce: 0, to: account.address, value: 0n, gas: 21_000n, gasPrice: gwei(50) })
+  const deploy = await account.signTransaction({ type: 'eip1559', chainId: 31337, nonce: 0, data: '0x00', gas: 100_000n, maxFeePerGas: gwei(5), maxPriorityFeePerGas: 0n })
+  const client = chainHelpers.connect('http://127.0.0.1:1')
+  for (const raw of [legacy, deploy]) await assert.rejects(chainHelpers.requiredBalance(client, raw), /EIP-1559/)
+  const receipt = { gasUsed: 50_000n, effectiveGasPrice: gwei(2) }
+  const cost = (extra: object) => chainHelpers.receiptCost({ ...receipt, ...extra } as Parameters<typeof chainHelpers.receiptCost>[0])
+  assert.equal(cost({ blobGasUsed: 131_072n, blobGasPrice: gwei(3) }), 50_000n * gwei(2) + 131_072n * gwei(3))
+  assert.equal(cost({ blobGasUsed: 40_000n }), 50_000n * gwei(2), 'OP Stack Jovian 借用 blobGasUsed 记录 DA 占用，不是 blob 费')
 })
 
 test('R38-L1-F5B：小费上限低于 1 gwei 附近的各种策略下，marketBid 在 Agent 沙箱里算出的价也一定被签名机受理', () => {

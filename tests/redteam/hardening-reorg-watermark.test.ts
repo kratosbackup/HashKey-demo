@@ -5,6 +5,7 @@ import type { AddressInfo } from 'node:net'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
 import { parseEther, parseGwei } from 'viem'
+import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
 import { Dispatcher } from '../../src/agent/dispatcher.ts'
 import { Journal } from '../../src/agent/journal.ts'
 import { Scanner } from '../../src/online/scanner.ts'
@@ -12,6 +13,7 @@ import { Sources } from '../../src/online/sources.ts'
 import { SignerUnavailable, type Proposal, type SignerClient } from '../../src/shared/protocol.ts'
 import { referencePolicy } from '../../src/sim/world.ts'
 import { CONFIRMATIONS, setup, type Env } from '../harness.ts'
+import { rpcProxy } from './hardening-helpers.ts'
 import { createWorld, USD } from './support.ts'
 
 const relay = (env: Env, index: number): Proposal => ({
@@ -62,7 +64,7 @@ test('R36-L3-04：游标一次追很多块、新结论所在的区块还没扫�
   await env.mine(CONFIRMATIONS + 2)
   await scan()
   assert.equal(await track(), true)
-  assert.equal(concluded().blockNumber, settledAt, '前提：账本还没扫到新结论所在的区块')
+  assert.equal(concluded().status, 'open', '前提：账本还没扫到新结论所在的区块，地址继续显示为占用')
   await scan()
   assert.ok(env.store.cursor()!.number > settledAt + 512, '前提：旧块高已落在游标 512 块之外')
   await track()
@@ -142,4 +144,37 @@ test('R36-L3-05：同一地址两种资产同时临近 SLA，诚实 LLM 先归�
   const second = await service.decide((await service.settle())!)
   assert.equal(second.accepted, 1)
   assert.equal(second.fallback?.reason, 'sla-approaching')
+})
+
+test('R39 基线：扫块失败时不发起新归集，但在途归集仍照常换签到轮换后的冷地址', async (t) => {
+  const env = await setup(t)
+  await env.send(env.relayer, parseEther('5'))
+  let failing = false
+  const second = await rpcProxy(t, env, async (method) => (failing && method === 'debug_traceBlockByHash' ? { error: { code: -32000, message: 'trace unavailable' } } : undefined))
+  const online = await env.online({ rpcUrls: [env.rpcUrl, second] })
+  await env.call(env.usd, 'mint', [env.user('pending').address, USD('200')])
+  await env.mine(CONFIRMATIONS)
+  await env.chain.setAutomine(false)
+  await online.tick()
+  const [op] = env.store.operations('open')
+  assert.ok(op)
+  await env.chain.request({ method: 'anvil_dropAllTransactions', params: [] } as never)
+  await env.chain.setAutomine(true)
+
+  const late = env.user('late')
+  await env.call(env.usd, 'mint', [late.address, USD('200')])
+  await env.mine(CONFIRMATIONS)
+  const cold = privateKeyToAccount(generatePrivateKey())
+  await env.signer.authorizeDestination(await env.authorization(cold))
+  failing = true
+  await online.tick()
+  assert.equal(env.store.attempts(op.id).at(-1)!.proposal.destination, cold.address)
+  assert.equal(env.store.operations().filter((o) => o.index === late.index).length, 0)
+
+  failing = false
+  for (let i = 0; i < 4; i++) {
+    await env.mine(CONFIRMATIONS)
+    await online.tick()
+  }
+  assert.equal(await env.tokenBalance(env.usd, cold.address), USD('400'), '恢复后两笔都归集到新冷地址')
 })

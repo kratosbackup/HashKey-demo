@@ -1,14 +1,15 @@
 import { randomUUID } from 'node:crypto'
-import { keccak256, parseTransaction, recoverTransactionAddress, type Address, type Hex, type TransactionSerialized } from 'viem'
+import { parseTransaction, recoverTransactionAddress, type Address, type Hex, type TransactionSerialized } from 'viem'
 import { LOCAL_CHAIN_ID, type Fees } from '../shared/chain.ts'
 import type { Sources } from '../online/sources.ts'
 import type { LedgerStore } from '../online/store.ts'
+import { broadcast } from '../shared/broadcast.ts'
 import { crashpoint } from '../shared/crashpoint.ts'
 import { buildReplacement, computeInitialFees, feePolicyOf, type Market } from '../shared/fees.ts'
 import { alert, errorMessage, log } from '../shared/log.ts'
 import { conflicts, isRelayed, proposalSchema, Rejection, type Asset, type Method, type Proposal, type SignerClient, type SignerStatus } from '../shared/protocol.ts'
-import { nonceSpent, recoverSuspended, remedyFor, unaffordable, withoutHeadroom, type Signed } from '../shared/recovery.ts'
-import { isExpired, STALE, staleReason } from '../shared/self-cancel.ts'
+import { nonceSpent, openingBid, recoverSuspended, remedyFor, unaffordable, withoutHeadroom, type Signed } from '../shared/recovery.ts'
+import { STALE, staleReason } from '../shared/self-cancel.ts'
 import type { Journal, JournalOperation } from './journal.ts'
 
 /** 结论所在区块比上次全部复查完毕时的游标早这么多块以上，才不再复查是否被重组。 */
@@ -101,7 +102,7 @@ export class Dispatcher {
       crashpoint('agent:before-store-signature')
       this.#journal.saveSignature(p, signed.hash, signed.raw)
       crashpoint('agent:after-store-signature')
-      await this.#broadcast(signed.raw)
+      await this.#broadcast({ proposal: p, raw: signed.raw })
       crashpoint('agent:after-broadcast')
       return null
     } catch (err) {
@@ -133,12 +134,7 @@ export class Dispatcher {
         }
         const chainTime = nowSec ?? (await this.#latestTimestamp())
         this.#journal.record(next, { chainTime })
-        if (depth < 2) {
-          const code = await this.#sign(next, depth + 1, chainTime, recordBackoff)
-          if (code !== null) await this.#refused(next, code, latest)
-          return code
-        }
-        return err.code
+        return depth < 2 ? this.#sign(next, depth + 1, chainTime, recordBackoff) : err.code
       }
       const ts = nowSec ?? (await this.#latestTimestamp())
       const balance = this.#ledger?.balance(p.index, p.asset)?.toString()
@@ -200,14 +196,17 @@ export class Dispatcher {
   async #settle(op: JournalOperation, status: SignerStatus, cursor: number): Promise<void> {
     // 只要有一版签过名，它就可能早已上链：先问结论，再谈续签最新的一版
     const last = this.#signed(op.id)
-    if (!last) return this.#resume(this.#journal.attempts(op.id).at(-1)!.proposal)
+    if (!last) return this.#resume(this.#journal.attempts(op.id).at(-1)!.proposal, status)
 
     const result = await this.#signer.settle(op.id)
     switch (result.status) {
       case 'settled':
       case 'failed': {
-        // 等账本也扫到该区块再关闭，否则 Agent 会看到过期余额
-        if (result.blockNumber > cursor) return
+        // 等账本也扫到该区块再关闭，否则 Agent 会看到过期余额；重组后换了区块的旧结论先重新打开，让地址显示为占用，否则会重复发单
+        if (result.blockNumber > cursor) {
+          if (op.status !== 'open') this.#journal.conclude(op.id, 'open')
+          return
+        }
         const blockHash = await this.#blockHash(result.blockNumber)
         if (!blockHash) throw new Error(`区块 ${result.blockNumber} 已在短分叉中回滚，稍后重试`)
         if (result.status === 'settled') this.#journal.conclude(op.id, 'settled', { ...result, blockHash })
@@ -261,47 +260,51 @@ export class Dispatcher {
     const attempts = this.#journal.attempts(id)
     const last = attempts.findLast((a) => a.raw !== null)!
     const { proposal, raw } = last
+    const signed: Signed = { proposal, raw: raw! }
     if (await nonceSpent(this.#sources.primary, raw!)) return
     const chainNowSec = await this.#latestTimestamp()
     const stale = await staleReason(proposal, raw, status, chainNowSec)
     const latest = attempts.at(-1)!
     if (latest.raw === null) {
-      await this.#resume(latest.proposal)
-      if (!stale) await this.#broadcast(raw!)
+      await this.#resume(latest.proposal, status)
+      if (!stale) await this.#broadcast(signed)
       return
     }
     if (this.#awaitingTopUp(proposal) || this.#isBackedOff(proposal.id)) {
-      if (!stale) await this.#broadcast(raw!)
+      if (!stale) await this.#broadcast(signed)
       return
     }
     // 已不能广播的旧签名付不付得起无关紧要，直接替换
     const sender = stale || isRelayed(proposal.method) ? undefined : await this.#depositAddress(proposal.index, raw!)
-    const code = sender && (await unaffordable(this.#sources.primary, { proposal, raw: raw! }, sender))
-    if (code && (await this.#refused(proposal, code, status)) === null) return this.#broadcast(raw!)
+    const code = sender && (await unaffordable(this.#sources.primary, signed, sender))
+    if (code && (await this.#refused(proposal, code, status)) === null) return this.#broadcast(signed)
     const market = await this.#market()
     const stuck = (last.createdAt > 0 && Date.now() - last.createdAt >= this.#stuckAfterMs)
       || (last.chainTime > 0 && (chainNowSec - last.chainTime) * 1000 >= this.#stuckAfterMs)
     if (stale || market.baseFee > BigInt(proposal.maxFeePerGas) || stuck) {
       const refused = await withoutHeadroom(HEADROOM_PCT, (pct) => buildReplacement(proposal, status, market, pct), async (next) => {
         this.#journal.record(next, { chainTime: chainNowSec })
-        const code = await this.#sign(next, 0, chainNowSec)
-        return code === null || (await this.#refused(next, code, status)) === null ? null : code
+        return this.#sign(next, 0, chainNowSec)
       })
-      if (refused === null) {
+      // 各种出价都被拒之后才善后：先记了退避，紧接着的补气就会被它挡下
+      if (refused === null || (refused !== undefined && (await this.#refused(proposal, refused, status)) === null)) {
         this.#retryBackoff.delete(proposal.id)
         // 换签成功的已经广播过；补气刚发出的，等它到账期间旧签名仍可上链
-        if (this.#awaitingTopUp(proposal) && !stale) await this.#broadcast(raw!)
+        if (this.#awaitingTopUp(proposal) && !stale) await this.#broadcast(signed)
         return
       }
       // 付往旧冷地址、会调用已熔断代币或授权已过期的签名不再重播
       if (stale) return void alert(`${stale}:${proposal.id}`, `${STALE[stale]}且未能替换，停止广播旧签名`, { id: proposal.id })
     }
-    await this.#broadcast(raw!)
+    await this.#broadcast(signed)
   }
 
   /** 重提一版尚未拿到签名的提案（崩溃恢复，或冷地址已变更后的换签）。 */
-  async #resume(proposal: Proposal): Promise<void> {
-    if (!this.#awaitingTopUp(proposal) && !this.#isBackedOff(proposal.id)) await this.#sign(proposal, 0, undefined, false, true)
+  async #resume(proposal: Proposal, status: SignerStatus): Promise<void> {
+    if (this.#awaitingTopUp(proposal) || this.#isBackedOff(proposal.id)) return
+    const code = await this.#sign(proposal, 0, undefined, false, true)
+    // 签名机不认得的首签提案已就地关闭；仍未决的说明它签过，换签被拒同样要善后
+    if (code !== null && this.#journal.operation(proposal.id)?.status === 'open') await this.#refused(proposal, code, status)
   }
 
   #isBackedOff(opId: string): boolean {
@@ -342,7 +345,7 @@ export class Dispatcher {
 
   /** 换签被拒后的善后：充值地址付不起手续费就补气，其余一律退避。返回 null 表示补气已在路上。 */
   async #refused(next: Proposal, code: string, status: SignerStatus): Promise<string | null> {
-    if (this.#isBackedOff(next.id)) return code // 冷地址换签的途中已经善后过
+    if (this.#isBackedOff(next.id)) return code // 本轮已经善后过
     const outcome = await this.#topUpFor(next, code, status)
     if (outcome === null) this.#retryBackoff.delete(next.id)
     else if (outcome !== 'NONCE_CONSUMED') this.#backoffUnlessTransient(next.id, outcome)
@@ -362,31 +365,31 @@ export class Dispatcher {
     const { proposal, raw } = stuck
     if (isRelayed(proposal.method) || !status.destination || this.#isBackedOff(proposal.id) || this.#open(proposal.index)) return
     const sender = (await this.#depositAddress(proposal.index, raw))!
-    const fees = computeInitialFees(feePolicyOf(status), await this.#market(), HEADROOM_PCT)
-    if (!fees) return
-    this.#backoffUnlessTransient(proposal.id, await recoverSuspended(this.#sources.primary, stuck, sender, fees, status, (method, sweep, to) =>
-      (method === 'gas.topUp' ? this.#topUp(proposal.index, sweep, raw) : this.#start(method, proposal.index, sweep, to, fees))))
+    const lowest = computeInitialFees(feePolicyOf(status), await this.#market(), 0n)
+    if (!lowest) return
+    this.#backoffUnlessTransient(proposal.id, await recoverSuspended(this.#sources.primary, stuck, sender, lowest, status, (method, sweep, to) =>
+      this.#start(method, proposal.index, sweep, to, sender)))
   }
 
   /** 为该地址补一笔 gas；已有一笔在路上时不重复。补气交易本身用当前市场费率，与目标替换的费率解耦（RT25-03）。 */
   async #topUp(index: number, sweep: { asset: Asset; amount: bigint }, raw?: Hex): Promise<string | null> {
     if (this.#open(index, (p) => p.method === 'gas.topUp')) return null
     const address = await this.#depositAddress(index, raw)
-    if (!address) return 'NEEDS_GAS'
-    const [status, market] = await Promise.all([this.#signer.status(), this.#market()])
-    const code = await withoutHeadroom(HEADROOM_PCT, (pct) => computeInitialFees(feePolicyOf(status), market, pct), (fees) =>
-      this.#start('gas.topUp', index, sweep, address, fees))
-    return code === undefined ? 'NEEDS_GAS' : code
+    return address ? this.#start('gas.topUp', index, sweep, address, address) : 'NEEDS_GAS'
   }
 
-  async #start(method: Method, index: number, { asset, amount }: { asset: Asset; amount: bigint }, destination: Address, fees: Fees): Promise<string | null> {
-    const proposal: Proposal = {
-      id: randomUUID(), attempt: 0, chainId: LOCAL_CHAIN_ID, method, index, asset, amount: amount.toString(), destination,
-      maxFeePerGas: fees.maxFeePerGas.toString(), maxPriorityFeePerGas: fees.maxPriorityFeePerGas.toString(),
-    }
-    const chainTime = await this.#latestTimestamp()
-    this.#journal.record(proposal, { chainTime })
-    return this.#sign(proposal, 0, chainTime)
+  /** 发起一笔新操作，按 withoutHeadroom 出价；owner 是该序号的充值地址。返回仍然存在的拒绝码，成功为 null。 */
+  async #start(method: Method, index: number, { asset, amount }: { asset: Asset; amount: bigint }, destination: Address, owner: Address): Promise<string | null> {
+    const [status, market, chainTime] = await Promise.all([this.#signer.status(), this.#market(), this.#latestTimestamp()])
+    const code = await withoutHeadroom(HEADROOM_PCT, openingBid(this.#sources.primary, status, market, method, owner), (fees) => {
+      const proposal: Proposal = {
+        id: randomUUID(), attempt: 0, chainId: LOCAL_CHAIN_ID, method, index, asset, amount: amount.toString(), destination,
+        maxFeePerGas: fees.maxFeePerGas.toString(), maxPriorityFeePerGas: fees.maxPriorityFeePerGas.toString(),
+      }
+      this.#journal.record(proposal, { chainTime })
+      return this.#sign(proposal, 0, chainTime)
+    })
+    return code === undefined ? 'INTERNAL' : code
   }
 
   /** 账本里登记的充值地址；没有账本时从它自己签过的交易恢复。 */
@@ -395,22 +398,8 @@ export class Dispatcher {
       ?? (raw ? await recoverTransactionAddress({ serializedTransaction: raw as TransactionSerialized }) : undefined)
   }
 
-  /** 失败不影响状态，下一轮会重播。授权已过期的签名（包括崩溃后从签名机取回的旧签名）上链只会白烧手续费，一律不广播。 */
-  async #broadcast(raw: Hex): Promise<void> {
-    if (isExpired(raw, await this.#latestTimestamp())) {
-      log.warn('授权已过期，不再广播', { hash: keccak256(raw) })
-      return
-    }
-    for (const client of this.#sources.all) {
-      try {
-        await client.sendRawTransaction({ serializedTransaction: raw })
-        return
-      } catch (err) {
-        const message = errorMessage(err)
-        if (/already known|already imported|known transaction|nonce too low/i.test(message)) return
-        log.warn('广播失败，稍后重试', { error: message })
-      }
-    }
+  #broadcast(signed: Signed): Promise<void> {
+    return broadcast(this.#sources.all, this.#signer, signed)
   }
 
   async #market(): Promise<Market> {

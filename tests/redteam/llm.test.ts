@@ -494,6 +494,11 @@ test('P1-2 & CLI-HANG & make simulate LLM：sandbox 代理变量按需透传、C
   }
   const began = performance.now()
   await assert.rejects(askCliLlm({ provider: 'claude-cli', model: 'default', bin }, 'sys', minimalObs, 400), /超时/)
+  // R39-L4：合法 JSON 却不是对象时给出明确的错误，不能抛 TypeError
+  for (const output of ['null', '1', '"text"']) {
+    writeFileSync(bin, `#!/bin/sh\necho '${output}'\n`)
+    await assert.rejects(askCliLlm({ provider: 'claude-cli', model: 'default', bin }, 'sys', minimalObs, 5_000), /未返回 JSON 对象/)
+  }
   assert.ok(performance.now() - began < 2_500, 'CLI 超时必须在 2.5s 内返回，不得被孙进程占住 stdout 挂死')
 
   // 3. make simulate：无凭证走 offline('scheduler')；有 LLM 凭证自动走真实 LLM 通道并用 SYSTEM_PROMPT

@@ -2,14 +2,15 @@ import { readFileSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import type { TestContext } from 'node:test'
 import type { Hex } from 'viem'
+import type { Engine } from '../../src/agent/process.ts'
+import type { Observation } from '../../src/agent/types.ts'
 import { listenLocal, readJson } from '../../src/shared/http.ts'
-import type { Env } from '../harness.ts'
+import { heightOf, type Env } from '../harness.ts'
 
-/**
- * 让签名机改经代理访问节点。before 在每个请求转发之前执行，用来在签名机的两次读取之间出块或分叉；
- * 返回对象时直接以它作答，不再转发。返回代理地址，供其他服务共用。
- */
-export async function signerBehindProxy(t: TestContext, env: Env, before: (method: string, params: unknown[]) => Promise<object | void>): Promise<string> {
+type Before = (method: string, params: unknown[]) => Promise<object | void>
+
+/** 节点前面的代理。before 在每个请求转发之前执行，返回对象时直接以它作答，不再转发。返回代理地址。 */
+export async function rpcProxy(t: TestContext, env: Env, before: Before): Promise<string> {
   const proxy = await listenLocal(async (req, res) => {
     const body = await readJson(req, 1_000_000) as { id: unknown; method: string; params?: unknown[] }
     const answer = await before(body.method, body.params ?? [])
@@ -19,10 +20,38 @@ export async function signerBehindProxy(t: TestContext, env: Env, before: (metho
     res.writeHead(200, { 'content-type': 'application/json' }).end(reply)
   })
   t.after(proxy.close)
-  await env.processes.signer.kill9()
-  writeFileSync(env.paths.policy, JSON.stringify({ ...JSON.parse(readFileSync(env.paths.policy, 'utf8')), rpcUrl: proxy.url }))
-  await env.restartSigner()
   return proxy.url
+}
+
+/** 让签名机改经代理访问节点，用来在签名机的两次读取之间出块或分叉。返回代理地址，供其他服务共用。 */
+export async function signerBehindProxy(t: TestContext, env: Env, before: Before): Promise<string> {
+  const rpcUrl = await rpcProxy(t, env, before)
+  await env.processes.signer.kill9()
+  writeFileSync(env.paths.policy, JSON.stringify({ ...JSON.parse(readFileSync(env.paths.policy, 'utf8')), rpcUrl }))
+  await env.restartSigner()
+  return rpcUrl
+}
+
+/** 非 archive 节点：早于 oldest() 的状态一律读不到，区块头与事件日志仍在。oldest 返回 null 时不裁剪。 */
+export const prunedNode = (t: TestContext, env: Env, oldest: () => bigint | null | Promise<bigint | null>): Promise<string> =>
+  rpcProxy(t, env, async (method, params) => {
+    const limit = await oldest()
+    if (limit === null || !['eth_call', 'eth_getBalance', 'eth_getTransactionCount', 'eth_getCode'].includes(method)) return
+    const height = await heightOf(env.chain, params[1])
+    if (height !== null && height < limit) return { error: { code: -32000, message: 'missing trie node (pruned)' } }
+  })
+
+/** 按观测作答的模拟 LLM；decide 返回归集列表。 */
+export async function mockLlm(t: TestContext, decide: (o: Observation) => unknown[]): Promise<Engine> {
+  process.env.OPENAI_API_KEY = 'test'
+  const server = await listenLocal(async (req, res) => {
+    const { messages } = await readJson(req, 1_000_000) as { messages: { role: string; content: string }[] }
+    const { observation } = JSON.parse(messages.find((m) => m.role === 'user')!.content) as { observation: Observation }
+    const content = JSON.stringify({ sweeps: decide(observation), note: '' })
+    res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ choices: [{ message: { content } }] }))
+  })
+  t.after(server.close)
+  return { kind: 'llm', config: { provider: 'openai', model: 'mock', baseUrl: server.url, auth: 'api-key' }, systemPrompt: 'test' }
 }
 
 export function compileSolidity(source: string, contractName: string) {

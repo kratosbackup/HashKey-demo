@@ -16,12 +16,20 @@ export function tokenOf(o: Observation, asset: string): TokenView {
   return token
 }
 
+/** 正常出价为 base fee 上涨预留的百分比。 */
+const HEADROOM_PCT = 25n
+
+/** 上次因价格被签名机拒绝；GAS_NOT_NEEDED 表示已有的原生币够付最低价，再按更高的价出就又会说不够。 */
+const PRICE_REJECTIONS: ReadonlySet<string | null> = new Set([
+  'COST_TOO_HIGH', 'TOPUP_TOO_LARGE', 'UNECONOMIC', 'BUDGET_EXCEEDED', 'RELAYER_UNDERFUNDED', 'BELOW_MINIMUM', 'GAS_NOT_NEEDED',
+])
+
 /**
  * 正常出价：预留 25% base fee 上涨空间，小费至少 1 gwei；策略不允许出价时返回 null。
  * 本文件运行在只能读取 src/agent 的沙箱里，不能引用 shared/fees.ts，所以单独写一份；
  * 它必须与 computeInitialFees 逐点相等，由费率网格测试锁定。
  */
-export function marketBid(o: Observation): Bid | null {
+export function marketBid(o: Observation, headroomPct = HEADROOM_PCT): Bid | null {
   const reserve = (cap: bigint) => (cap >= 11n ? (cap * 10n) / 11n : cap)
   const baseFee = BigInt(o.baseFeePerGas)
   const feeCap = BigInt(o.maxFeePerGas)
@@ -33,7 +41,7 @@ export function marketBid(o: Observation): Bid | null {
   const feeLimit = crowded ? feeCap : reserve(feeCap)
   const tipLimit = crowded && observedTip > reserve(tipCap) ? tipCap : reserve(tipCap)
   const tip = min(min(wantedTip, tipLimit), feeLimit - baseFee)
-  return { maxFeePerGas: min((baseFee * 125n) / 100n + tip, feeLimit), maxPriorityFeePerGas: tip }
+  return { maxFeePerGas: min((baseFee * (100n + headroomPct)) / 100n + tip, feeLimit), maxPriorityFeePerGas: tip }
 }
 
 export function capBid(o: Observation): Bid {
@@ -59,6 +67,9 @@ export function buildSweep(o: Observation, a: AccountView, bid: Bid, amount = Bi
     maxPriorityFeePerGas: bid.maxPriorityFeePerGas.toString(),
   }
 }
+
+/** 给这个账户的出价：上次因价格被拒的改按不留余量的市场价，余量只是为涨价预留的，不能因为它办不成事。 */
+export const bidFor = (o: Observation, a: AccountView): Bid | null => marketBid(o, PRICE_REJECTIONS.has(a.lastRejection) ? 0n : HEADROOM_PCT)
 
 /** 可以发起归集的账户，按滞留时间从长到短，代币优先于原生币，自动跳过退避期内的账户。同一地址可能有几个资产在列，由 batch 选定。 */
 export function candidates(o: Observation): AccountView[] {
@@ -90,9 +101,10 @@ export const backedOff = (o: Observation, a: AccountView): boolean => Boolean(a.
 /**
  * 按单代币在途敞口上限排出本轮的批次（同时计入签名机已锁定的 open / reorged / suspended 在途敞口）。
  * 同一地址每轮只归集一个资产；排在前面的代币敞口已满时让位给后面的资产，否则一种代币就能拖住整个地址。
- * 临近 SLA 却正忙（或这一轮轮不到）的账户，腾空后还要用的敞口先替它留着，不急的账户不得占用。
+ * 临近 SLA 却正忙、正在补 gas（或这一轮轮不到）的账户，腾空后还要用的敞口先替它留着，不急的账户不得占用。
+ * 各账户按 bidFor 出价；fixed 是提案方自己指定的价，原样采用。
  */
-export function batch(o: Observation, accounts: AccountView[], bid: Bid): RawProposal[] {
+export function batch(o: Observation, accounts: AccountView[], fixed?: Bid): RawProposal[] {
   const room = new Map(o.tokens.filter((t) => t.maxUnverified !== null).map((t) => {
     const pendingInFlight = sweepsInFlight(o).filter((p) => p.asset === t.asset).reduce((sum, p) => sum + p.amount, 0n)
     const signerUnverified = BigInt(t.unverified ?? '0')
@@ -107,6 +119,8 @@ export function batch(o: Observation, accounts: AccountView[], bid: Bid): RawPro
   const taken = new Set<number>()
   // accounts 按滞留时间从长到短排列，所以临近 SLA 的总在不急的前面
   for (const a of accounts) {
+    const bid = fixed ?? bidFor(o, a)
+    if (!bid) return []
     const near = nearSla(o, a)
     if (taken.has(a.index)) {
       if (near) reserve(a)
@@ -122,7 +136,7 @@ export function batch(o: Observation, accounts: AccountView[], bid: Bid): RawPro
       if (proposal.method !== 'gas.topUp') {
         proposal.amount = amount.toString()
         room.set(a.asset, all! - amount)
-      }
+      } else if (near) reserve(a) // 补完气下一轮就要归集
     }
     taken.add(a.index)
     out.push(proposal)
