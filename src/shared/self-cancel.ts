@@ -1,4 +1,5 @@
 import { parseTransaction, recoverTransactionAddress, type Address, type Hex, type TransactionSerialized } from 'viem'
+import { authorizationExpiry } from './chain.ts'
 import type { Proposal, RejectionCode, SignerStatus } from './protocol.ts'
 
 /**
@@ -32,11 +33,23 @@ export const CANCEL_FALLBACK_CODES: ReadonlySet<string> = new Set<RejectionCode>
 ])
 
 /** staleReason 各取值的说明，供告警使用。 */
-export const STALE = { moved: '冷地址已变更', paused: '代币已熔断' } as const
+export const STALE = { moved: '冷地址已变更', paused: '代币已熔断', expired: '授权已过期' } as const
 
-/** 这份签名为什么不能再广播，只能换签：付往旧冷地址，或会调用已熔断的代币。补 gas 与自取消两者都不沾。 */
-export async function staleReason({ method, asset, destination }: Proposal, raw: Hex | null | undefined, status: SignerStatus): Promise<keyof typeof STALE | null> {
+/**
+ * 这份签名为什么不能再广播，只能换签：付往旧冷地址，会调用已熔断的代币，或授权已过期、上链也只会白烧手续费。
+ * 补 gas 与自取消三者都不沾。chainTime 是最新区块的时间。
+ */
+export async function staleReason(
+  { method, asset, destination }: Proposal, raw: Hex | null | undefined, status: SignerStatus, chainTime: number,
+): Promise<keyof typeof STALE | null> {
   if (method === 'gas.topUp' || (await isSelfCancelRaw(raw))) return null
   if (destination.toLowerCase() !== status.destination?.address.toLowerCase()) return 'moved'
-  return status.tokens.some((t) => t.address === asset && t.paused) ? 'paused' : null
+  if (status.tokens.some((t) => t.address === asset && t.paused)) return 'paused'
+  return raw && isExpired(raw, chainTime) ? 'expired' : null
+}
+
+/** EIP-3009 授权只在区块时间早于 validBefore 时有效。 */
+export function isExpired(raw: Hex, chainTime: number): boolean {
+  const expiry = authorizationExpiry(raw)
+  return expiry !== null && BigInt(chainTime) >= expiry
 }

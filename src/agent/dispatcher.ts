@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { parseTransaction, recoverTransactionAddress, type Address, type Hex, type TransactionSerialized } from 'viem'
+import { keccak256, parseTransaction, recoverTransactionAddress, type Address, type Hex, type TransactionSerialized } from 'viem'
 import { LOCAL_CHAIN_ID, type Fees } from '../shared/chain.ts'
 import type { Sources } from '../online/sources.ts'
 import type { LedgerStore } from '../online/store.ts'
@@ -7,8 +7,8 @@ import { crashpoint } from '../shared/crashpoint.ts'
 import { buildReplacement, computeInitialFees, feePolicyOf, type Market } from '../shared/fees.ts'
 import { alert, errorMessage, log } from '../shared/log.ts'
 import { conflicts, isRelayed, proposalSchema, Rejection, type Asset, type Method, type Proposal, type SignerClient, type SignerStatus } from '../shared/protocol.ts'
-import { nonceSpent, recoverSuspended, remedyFor, unaffordable, type Signed } from '../shared/recovery.ts'
-import { STALE, staleReason } from '../shared/self-cancel.ts'
+import { nonceSpent, recoverSuspended, remedyFor, unaffordable, withoutHeadroom, type Signed } from '../shared/recovery.ts'
+import { isExpired, STALE, staleReason } from '../shared/self-cancel.ts'
 import type { Journal, JournalOperation } from './journal.ts'
 
 /** 结论所在区块比上次全部复查完毕时的游标早这么多块以上，才不再复查是否被重组。 */
@@ -262,7 +262,8 @@ export class Dispatcher {
     const last = attempts.findLast((a) => a.raw !== null)!
     const { proposal, raw } = last
     if (await nonceSpent(this.#sources.primary, raw!)) return
-    const stale = await staleReason(proposal, raw, status)
+    const chainNowSec = await this.#latestTimestamp()
+    const stale = await staleReason(proposal, raw, status, chainNowSec)
     const latest = attempts.at(-1)!
     if (latest.raw === null) {
       await this.#resume(latest.proposal)
@@ -277,24 +278,22 @@ export class Dispatcher {
     const sender = stale || isRelayed(proposal.method) ? undefined : await this.#depositAddress(proposal.index, raw!)
     const code = sender && (await unaffordable(this.#sources.primary, { proposal, raw: raw! }, sender))
     if (code && (await this.#refused(proposal, code, status)) === null) return this.#broadcast(raw!)
-    const [market, chainNowSec] = await Promise.all([this.#market(), this.#latestTimestamp()])
+    const market = await this.#market()
     const stuck = (last.createdAt > 0 && Date.now() - last.createdAt >= this.#stuckAfterMs)
       || (last.chainTime > 0 && (chainNowSec - last.chainTime) * 1000 >= this.#stuckAfterMs)
     if (stale || market.baseFee > BigInt(proposal.maxFeePerGas) || stuck) {
-      const next = buildReplacement(proposal, status, market, HEADROOM_PCT)
-      if (next) {
+      const refused = await withoutHeadroom(HEADROOM_PCT, (pct) => buildReplacement(proposal, status, market, pct), async (next) => {
         this.#journal.record(next, { chainTime: chainNowSec })
         const code = await this.#sign(next, 0, chainNowSec)
-        if (code === null) {
-          this.#retryBackoff.delete(proposal.id)
-          return
-        }
-        if ((await this.#refused(next, code, status)) === null) {
-          if (!stale) await this.#broadcast(raw!)
-          return
-        }
+        return code === null || (await this.#refused(next, code, status)) === null ? null : code
+      })
+      if (refused === null) {
+        this.#retryBackoff.delete(proposal.id)
+        // 换签成功的已经广播过；补气刚发出的，等它到账期间旧签名仍可上链
+        if (this.#awaitingTopUp(proposal) && !stale) await this.#broadcast(raw!)
+        return
       }
-      // 付往旧冷地址或会调用已熔断代币的签名不再重播
+      // 付往旧冷地址、会调用已熔断代币或授权已过期的签名不再重播
       if (stale) return void alert(`${stale}:${proposal.id}`, `${STALE[stale]}且未能替换，停止广播旧签名`, { id: proposal.id })
     }
     await this.#broadcast(raw!)
@@ -366,7 +365,7 @@ export class Dispatcher {
     const fees = computeInitialFees(feePolicyOf(status), await this.#market(), HEADROOM_PCT)
     if (!fees) return
     this.#backoffUnlessTransient(proposal.id, await recoverSuspended(this.#sources.primary, stuck, sender, fees, status, (method, sweep, to) =>
-      this.#start(method, proposal.index, sweep, to, fees)))
+      (method === 'gas.topUp' ? this.#topUp(proposal.index, sweep, raw) : this.#start(method, proposal.index, sweep, to, fees))))
   }
 
   /** 为该地址补一笔 gas；已有一笔在路上时不重复。补气交易本身用当前市场费率，与目标替换的费率解耦（RT25-03）。 */
@@ -375,8 +374,9 @@ export class Dispatcher {
     const address = await this.#depositAddress(index, raw)
     if (!address) return 'NEEDS_GAS'
     const [status, market] = await Promise.all([this.#signer.status(), this.#market()])
-    const fees = computeInitialFees(feePolicyOf(status), market, HEADROOM_PCT)
-    return fees ? this.#start('gas.topUp', index, sweep, address, fees) : 'NEEDS_GAS'
+    const code = await withoutHeadroom(HEADROOM_PCT, (pct) => computeInitialFees(feePolicyOf(status), market, pct), (fees) =>
+      this.#start('gas.topUp', index, sweep, address, fees))
+    return code === undefined ? 'NEEDS_GAS' : code
   }
 
   async #start(method: Method, index: number, { asset, amount }: { asset: Asset; amount: bigint }, destination: Address, fees: Fees): Promise<string | null> {
@@ -395,7 +395,12 @@ export class Dispatcher {
       ?? (raw ? await recoverTransactionAddress({ serializedTransaction: raw as TransactionSerialized }) : undefined)
   }
 
-  async #broadcast(raw: `0x${string}`): Promise<void> {
+  /** 失败不影响状态，下一轮会重播。授权已过期的签名（包括崩溃后从签名机取回的旧签名）上链只会白烧手续费，一律不广播。 */
+  async #broadcast(raw: Hex): Promise<void> {
+    if (isExpired(raw, await this.#latestTimestamp())) {
+      log.warn('授权已过期，不再广播', { hash: keccak256(raw) })
+      return
+    }
     for (const client of this.#sources.all) {
       try {
         await client.sendRawTransaction({ serializedTransaction: raw })

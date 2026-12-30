@@ -17,13 +17,15 @@ import { ContextBuilder } from '../../src/agent/context.ts'
 import { Dispatcher } from '../../src/agent/dispatcher.ts'
 import { Journal } from '../../src/agent/journal.ts'
 import { offline } from '../../src/agent/process.ts'
-import { batch } from '../../src/agent/proposals.ts'
+import { batch, candidates } from '../../src/agent/proposals.ts'
 import { AgentService } from '../../src/agent/service.ts'
 import type { Observation } from '../../src/agent/types.ts'
 import { SourceDisagreement, Sources } from '../../src/online/sources.ts'
 import { LedgerStore } from '../../src/online/store.ts'
 import { connect, eip3009Abi } from '../../src/shared/chain.ts'
+import { listenLocal } from '../../src/shared/http.ts'
 import { Rejection, SignerUnavailable, type Proposal, type SignerClient } from '../../src/shared/protocol.ts'
+import { encodeHeader, HEADERS, X402_VERSION } from '../../src/shared/x402.ts'
 import { referencePolicy } from '../../src/sim/world.ts'
 import { DEPOSIT_ACCOUNT_PATH, Keystore } from '../../src/signer/keystore.ts'
 import { policySchema } from '../../src/signer/policy.ts'
@@ -1862,4 +1864,142 @@ test('R37-L2-F4：重组后付款落在比签名时低得多的高度，查找�
   await m.preempt(payment)
   await env.mine(CONFIRMATIONS + 1)
   assert.equal((await env.signer.x402Settle(id)).status, 'settled')
+})
+
+// ---- R38：临近 SLA 的账户被占槽、占敞口 ----
+
+/** 由用例决定每轮回答的 Agent。 */
+async function scripted(t: TestContext, answer: (o: Observation) => unknown[]) {
+  const server = createServer((req, res) => {
+    let body = ''
+    req.on('data', (c) => (body += c)).on('end', () => {
+      const { messages } = JSON.parse(body) as { messages: { content: string }[] }
+      const { observation } = JSON.parse(messages[1]!.content) as { observation: Observation }
+      res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ proposals: answer(observation), note: 'scripted' }) } }] }))
+    })
+  })
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r))
+  const saved = { ...process.env }
+  Object.assign(process.env, { OPENAI_API_KEY: 'sk-test-r38', NO_PROXY: '127.0.0.1,localhost' })
+  t.after(() => { process.env = saved; server.closeAllConnections(); server.close() })
+  return {
+    kind: 'llm' as const, systemPrompt: 'test',
+    config: { provider: 'openai' as const, model: 'test', baseUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, auth: 'api-key' as const },
+  }
+}
+
+test('R38-L1-F7 / L3-3A：同一轮既零碎归集、又给同一地址补气，不能掩盖临近 SLA 的账户正被拖延', async (t) => {
+  const world = await createWorld(t, { users: 1, guards: { cooldownSeconds: 0 } })
+  const { env } = world
+  await world.jump(0, 2)
+  await world.deposit(0, env.plain, PLAIN('500'))
+  await world.deposit(0, 'native', parseEther('0.00038'))
+  await world.mine(CONFIRMATIONS + 1)
+  const engine = await scripted(t, () => {
+    const fragment = relay(world, 0, { method: 'erc20.transfer', asset: env.plain, amount: PLAIN('100').toString() })
+    return [fragment, { ...fragment, id: randomUUID(), method: 'gas.topUp', destination: world.users[0]!.address }]
+  })
+  const agent = await world.agent(engine, { fallback: 'scheduler', fallbackAfterRounds: 1 })
+  await world.jump(8.1, 2)
+  await world.mine(CONFIRMATIONS + 1)
+  const r = await agent.decide((await agent.settle())!)
+  assert.equal(r.accepted, 2, '前提：两笔都被签名机受理')
+  assert.equal(r.fallback?.reason, 'sla-approaching')
+})
+
+test('R38-L3-3B：不急的账户与临近 SLA 的账户轮流占住敞口，也会触发接管，在违约之前清完', async (t) => {
+  const world = await createWorld(t, { users: 8, guards: { cooldownSeconds: 1200 } })
+  const { env } = world
+  await world.jump(0, 2)
+  await world.deposit(0, env.usd, USD('2000'))
+  await world.mine(CONFIRMATIONS + 1)
+  await world.jump(7, 2)
+  for (let i = 1; i < 8; i++) await world.deposit(i, env.usd, USD('5000'))
+  await world.mine(CONFIRMATIONS + 1)
+  let decoy = 0
+  const engine = await scripted(t, (o) => {
+    const unverified = BigInt(o.tokens.find((x) => x.asset === env.usd)!.unverified!)
+    const urgent = o.accounts.find((a) => a.index === 0 && a.asset === env.usd)
+    if (urgent && !urgent.busy && (urgent.ageHours ?? 0) >= 8 && unverified >= USD('400')) return [relay(world, 0, { amount: USD('100').toString() })]
+    return unverified <= USD('100') ? [relay(world, 1 + (decoy++ % 7), { amount: USD('400').toString() })] : []
+  })
+  const agent = await world.agent(engine, { fallback: 'scheduler', fallbackAfterRounds: 1 })
+  await world.jump(7.95, 2)
+  await world.mine(CONFIRMATIONS)
+  assert.equal((await agent.decide((await agent.settle())!)).accepted, 1, '前提：诱饵先占 400')
+  await world.mine(1)
+  let fallbacks = 0
+  for (let i = 0; i < 12; i++) {
+    await world.jump(8 + i / 3, 2)
+    for (let half = 0; half < 2; half++) {
+      if ((await agent.decide((await agent.settle())!)).fallback) fallbacks++
+      await world.mine(2)
+      await agent.settle()
+    }
+  }
+  assert.ok(fallbacks > 0)
+  assert.equal(await env.tokenBalance(env.usd, world.users[0]!.address), 0n)
+  assert.deepEqual((await world.watchdog.check()).filter((a) => a.index === 0 && a.level === 'breach'), [])
+})
+
+test('R38 自我红队：临近 SLA 却仍在退避的账户不预留敞口，别人不必替它空等；退避一过立即优先', () => {
+  const now = '2026-12-30T00:00:00.000Z'
+  const account = (index: number, ageHours: number, over = {}) => ({
+    index, address: getAddress(`0x${String(index + 1).padStart(40, '0')}`), asset: 'usd', symbol: 'mUSD', balance: USD('500').toString(), nativeBalance: '0', ageHours, busy: false, ...over,
+  })
+  const observe = (accounts: object[], unverified = 0n) => ({
+    now, destination: '0x', baseFeePerGas: '1', maxFeePerGas: '100', maxPriorityFeePerGas: '10', sla: { maxHours: 12, warnHours: 9 }, pending: [], accounts,
+    tokens: [{ asset: 'usd', symbol: 'mUSD', mode: 'eip3009', threshold: USD('100').toString(), maxUnverified: USD('500').toString(), unverified: unverified.toString(), paused: false }],
+  }) as unknown as Observation
+  const fees = { maxFeePerGas: 5n, maxPriorityFeePerGas: 1n }
+  const picked = (o: Observation) => batch(o, candidates(o), fees).map((p) => [p.index, p.amount])
+  const later = new Date(Date.parse(now) + 60_000).toISOString()
+  assert.deepEqual(picked(observe([account(0, 8.5, { busy: true }), account(1, 1)])), [], '正忙的临近账户腾空后还要用这份敞口')
+  assert.deepEqual(picked(observe([account(0, 8.5, { retryAfter: later }), account(1, 1)])), [[1, USD('500').toString()]])
+  assert.deepEqual(picked(observe([account(0, 8.5), account(1, 1)])), [[0, USD('500').toString()]])
+  assert.deepEqual(picked(observe([account(0, 8.5, { busy: true, balance: USD('100').toString() }), account(1, 1)])), [[1, USD('400').toString()]], '只留它用得到的部分')
+})
+
+test('R38 基线：x402 商家跳转内网、灌超大响应、返回坏 JSON 或畸形挑战、只给响应头就停住，买方都有界退出', async (t) => {
+  let trapped = 0
+  const trap = await listenLocal((_req, res) => { trapped++; res.end('internal') })
+  const evil = await listenLocal(async (req, res) => {
+    if (req.url === '/redirect') return void res.writeHead(302, { location: `${trap.url}/secret` }).end()
+    if (req.url === '/huge') {
+      res.writeHead(200)
+      for (let i = 0; i < 80 && !res.destroyed; i++) {
+        res.write('B'.repeat(64 * 1024))
+        await sleep(1)
+      }
+      return void res.end()
+    }
+    if (req.url === '/bloat') return void res.writeHead(402, { [HEADERS.required]: encodeHeader({ x402Version: X402_VERSION, accepts: [{ bloat: 'Z'.repeat(20_000) }] }) }).end()
+    if (req.url === '/slow') return void res.writeHead(200).write('{"partial":')
+    res.end('{"hourlyBaseFeeGwei":[corrupt')
+  })
+  t.after(trap.close)
+  t.after(evil.close)
+  await assert.rejects(exchange(`${evil.url}/redirect`))
+  assert.equal(trapped, 0, '跳转绝不触达内网端点')
+  assert.equal((await exchange(`${evil.url}/huge`)).body.length, 16_000)
+  assert.equal((await exchange(`${evil.url}/bad`)).body, '{"hourlyBaseFeeGwei":[corrupt')
+  await assert.rejects(exchange(`${evil.url}/bloat`))
+  const start = Date.now()
+  await assert.rejects(exchange(`${evil.url}/slow`), /timeout|abort/i)
+  assert.ok(Date.now() - start < 20_000)
+})
+
+test('R38 基线：买方拿到授权签名后崩溃，重启后不重付；过期的授权仍计入预算，也不误锁诚实资源', async (t) => {
+  const m = await createMarket(t, { x402: { dailyBudget: '0.02', cooldownSeconds: 0, maxUndelivered: 2 } })
+  const lost = randomUUID()
+  await m.authorize(lost)
+  const feed = new PaidFeed(m.env.signer, m.gas)
+  assert.equal(await feed.read(), '', '前一份授权仍有效，不重付')
+  await m.pass(65)
+  assert.equal((await m.env.signer.x402Settle(lost)).status, 'expired')
+  const { charged, resources } = (await m.env.signer.status()).x402!
+  assert.deepEqual([charged, resources[0]!.suspended], ['10000', false])
+  assert.equal(await feed.read(), '{"resource":"/gas"}')
+  await m.pass(5)
+  await rejects(m.authorize(), 'BUDGET_EXCEEDED')
 })

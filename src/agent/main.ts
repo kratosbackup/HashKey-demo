@@ -7,6 +7,7 @@ import { localRpcUrl } from '../shared/chain.ts'
 import { checked } from '../shared/input.ts'
 import { alert, errorMessage, log } from '../shared/log.ts'
 import { SignerUnavailable } from '../shared/protocol.ts'
+import { stopOnSignal } from '../shared/shutdown.ts'
 import { acquireLock } from '../shared/sqlite.ts'
 import { Journal } from './journal.ts'
 import { SYSTEM_PROMPT } from './llm.ts'
@@ -31,26 +32,25 @@ async function main(): Promise<void> {
   // 两个数据库都要独占：共用同一份日志的另一个 Agent 会各自推进同一笔操作
   const releases = [...new Set([config.dbPath, env.AGENT_JOURNAL].map((p) => resolve(p)))].map(acquireLock)
   const [ledger, journal] = [new LedgerStore(config.dbPath), new Journal(env.AGENT_JOURNAL)]
-  const stop = new AbortController()
-  for (const signal of ['SIGINT', 'SIGTERM'] as const) process.once(signal, () => stop.abort())
+  const stop = stopOnSignal()
   const agent = {
     engine: llm ? { kind: 'llm' as const, config: llm, systemPrompt: SYSTEM_PROMPT } : offline('scheduler'),
     gasApiUrl: env.GAS_API_URL, gasApiPaid: env.GAS_API_PAID, ticketsUrl: env.TICKETS_URL,
     ...(env.AGENT_DETERMINISTIC_FALLBACK ? { fallback: 'scheduler' as const } : {}),
   }
   let service: AgentService | undefined
-  while (!stop.signal.aborted) {
+  while (!stop.aborted) {
     try {
       service ??= await AgentService.create(config, agent, ledger, journal)
-      const round = await service.tick(stop.signal)
+      const round = await service.tick(stop)
       if (round && round.decision.proposals.length > 0) {
         log.info('本轮决策', { note: round.decision.note, accepted: round.accepted, rejected: round.rejected })
       }
     } catch (err) {
-      if (stop.signal.aborted) break
+      if (stop.aborted) break
       alert('agent-service', err instanceof SignerUnavailable ? '签名机不可用，等待其启动' : '本轮执行失败，稍后重试', { error: errorMessage(err) })
     }
-    await sleep(config.pollIntervalMs, undefined, { signal: stop.signal }).catch(() => {})
+    await sleep(config.pollIntervalMs, undefined, { signal: stop }).catch(() => {})
   }
   journal.close()
   ledger.close()

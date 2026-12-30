@@ -1,17 +1,19 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { test } from 'node:test'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { askCliLlm, cliInvocation } from '../../src/agent/cli-llm.ts'
 import { askLlm, expand, SYSTEM_PROMPT } from '../../src/agent/llm.ts'
 import { decide, llmConfig, sandbox, type Engine } from '../../src/agent/process.ts'
 import { strategyForPrompt } from '../../src/agent/rogue.ts'
 import type { Observation } from '../../src/agent/types.ts'
 import { resolveSimulateEngine } from '../../src/sim/main.ts'
+import { runNode } from '../harness.ts'
 import { agentWith, createWorld, EVIL, round, USD } from './support.ts'
 
 /** 本地假 LLM：记录请求，返回指定文本。 */
@@ -452,14 +454,14 @@ test('P1-2 & CLI-HANG & make simulate LLM：sandbox 代理变量按需透传、C
     OPENAI_API_KEY: 'sk-test',
     ANTHROPIC_API_KEY: 'sk-ant-leak',
     MNEMONIC: 'secret',
-    HTTP_PROXY: 'http://127.0.0.1:7897',
-    HTTPS_PROXY: 'http://127.0.0.1:7897',
+    HTTP_PROXY: 'http://127.0.0.1:8080',
+    HTTPS_PROXY: 'http://127.0.0.1:8080',
     NO_PROXY: '127.0.0.1,localhost',
   }
   const llmBox = sandbox(llmEngine, proxyEnv)
   assert.equal(llmBox.env.OPENAI_API_KEY, 'sk-test')
-  assert.equal(llmBox.env.HTTP_PROXY, 'http://127.0.0.1:7897')
-  assert.equal(llmBox.env.HTTPS_PROXY, 'http://127.0.0.1:7897')
+  assert.equal(llmBox.env.HTTP_PROXY, 'http://127.0.0.1:8080')
+  assert.equal(llmBox.env.HTTPS_PROXY, 'http://127.0.0.1:8080')
   assert.equal(llmBox.env.NO_PROXY, '127.0.0.1,localhost')
   assert.equal(llmBox.env.NODE_USE_ENV_PROXY, '1')
   assert.equal(llmBox.env.ANTHROPIC_API_KEY, undefined)
@@ -516,4 +518,61 @@ test('P1-2 & CLI-HANG & make simulate LLM：sandbox 代理变量按需透传、C
   assert.equal(decision.note, 'sim-llm-ok')
   assert.equal(llm.requests.length, 1)
   assert.ok(llm.requests[0]!.body.includes('稳定币充值归集系统的调度器'))
+})
+
+test('R38-L4-1：订阅 CLI 不加载本机的 MCP 服务、技能、钩子与项目设置；不用会改变登录方式的 --bare', () => {
+  const { args } = cliInvocation({ provider: 'claude-cli', model: 'default', effort: 'medium' }, 'sys', {} as Observation, {})
+  const after = (flag: string) => {
+    assert.equal(args.filter((a) => a === flag).length, 1, flag)
+    return args[args.indexOf(flag) + 1]
+  }
+  assert.equal(after('--tools'), '')
+  assert.equal(after('--disallowed-tools'), 'mcp__*')
+  assert.equal(after('--setting-sources'), '')
+  for (const flag of ['--strict-mcp-config', '--disable-slash-commands', '--no-session-persistence']) assert.ok(args.includes(flag), flag)
+  for (const flag of ['--bare', '--mcp-config', '--allowed-tools']) assert.ok(!args.includes(flag), flag)
+  // 这两个旗标可以接多个值：后面必须紧跟另一个旗标，否则会把它吞掉
+  for (const flag of ['--tools', '--disallowed-tools']) assert.match(args[args.indexOf(flag) + 2]!, /^--/)
+})
+
+test('R38-L4-3：不可信子进程去掉临时目录的权限，既不影响这一轮的结果，也不会让进程退出时漏杀别的子进程；目录全部删净，不跟随符号链接', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'a2-child-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const at = (name: string) => join(dir, name)
+  mkdirSync(at('tmp'))
+  mkdirSync(at('outside'), { mode: 0o500 })
+  const script = (name: string, body: string) => {
+    writeFileSync(at(name), `#!/bin/sh\n${body}\n`, { mode: 0o755 })
+    return at(name)
+  }
+  const lock = `mkdir -p locked/sub; echo x > locked/sub/f; ln -s '${at('outside')}' locked/link; chmod 000 locked/sub; chmod 000 locked`
+  const locked = script('locked.sh', `${lock}; echo done`)
+  const lockedForever = script('locked-forever.sh', `${lock}; echo ready > '${at('ready')}'; sleep 60`)
+  const victim = script('victim.sh', `sleep 60 & echo "$$ $!" > '${at('pids.tmp')}'; mv '${at('pids.tmp')}' '${at('pids')}'; wait`)
+  writeFileSync(at('parent.ts'), `
+import { existsSync, readdirSync } from 'node:fs'
+import { runChild } from ${JSON.stringify(new URL('../../src/agent/child.ts', import.meta.url).href)}
+const run = (bin: string) => runChild({ bin, args: [], env: { PATH: process.env.PATH! }, input: '', timeoutMs: 30_000, maxOutput: 65_536 })
+const first = await run(${JSON.stringify(locked)})
+console.log(JSON.stringify([first.code, first.stdout.trim(), readdirSync(${JSON.stringify(at('tmp'))}).length]))
+for (const bin of [${JSON.stringify(lockedForever)}, ${JSON.stringify(victim)}]) run(bin).catch(() => {})
+while (![${JSON.stringify(at('ready'))}, ${JSON.stringify(at('pids'))}].every(existsSync)) await new Promise((r) => setTimeout(r, 10))
+process.exit(0)
+`)
+  const { code, output } = await runNode(t, [at('parent.ts')], { TMPDIR: at('tmp') })
+  assert.equal(code, 0, output)
+  assert.ok(output.includes('[0,"done",0]'), output)
+  const alive = (pid: number) => {
+    try {
+      return process.kill(pid, 0)
+    } catch {
+      return false
+    }
+  }
+  const pids = readFileSync(at('pids'), 'utf8').trim().split(' ').map(Number)
+  assert.equal(pids.length, 2)
+  for (let i = 0; i < 100 && pids.some(alive); i++) await sleep(20)
+  assert.deepEqual(pids.filter(alive), [], '另一个子进程和它派生的进程都已终止')
+  assert.deepEqual(readdirSync(at('tmp')), [])
+  assert.equal(statSync(at('outside')).mode & 0o777, 0o500, '没有顺着符号链接改到外面的目录')
 })

@@ -150,12 +150,13 @@ contract EvilBatchUSD {
 }
 `
 
+/** 与官方 GasPriceOracle（Bedrock / Ecotone）同一口径：入参是未签名交易，签名的 68 字节由合约自己加上。 */
 export const BYTE_LENGTH_ORACLE_SOL = `
 pragma solidity ^0.8.20;
 contract ByteLengthOracle {
     uint256 public constant L1_BASE_FEE = 100 gwei;
     function getL1Fee(bytes calldata data) external pure returns (uint256) {
-        uint256 gas;
+        uint256 gas = 68 * 16;
         for (uint256 i = 0; i < data.length; i++) {
             gas += data[i] == 0 ? 4 : 16;
         }
@@ -340,3 +341,37 @@ contract GasBurner {
     }
 }
 `
+
+/** 转账诚实、支持 EIP-3009，但谁都能让它发任意 Transfer 日志；drain 不留日志地拿走余额。 */
+export const NOISY_SOL = `
+pragma solidity ^0.8.20;
+contract Noisy {
+    string public constant name = "Mock USD";
+    string public constant version = "1";
+    mapping(address => uint256) public balanceOf;
+    mapping(address => mapping(bytes32 => bool)) public authorizationState;
+    event Transfer(address indexed from, address indexed to, uint256 value);
+    event AuthorizationUsed(address indexed authorizer, bytes32 indexed nonce);
+
+    function DOMAIN_SEPARATOR() public view returns (bytes32) {
+        return keccak256(abi.encode(keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"),
+            keccak256(bytes(name)), keccak256(bytes(version)), block.chainid, address(this)));
+    }
+    function mint(address to, uint256 v) external { balanceOf[to] += v; emit Transfer(address(0), to, v); }
+    function fake(address from, address to, uint256 v) external { emit Transfer(from, to, v); }
+    function drain(address from, uint256 v) external { balanceOf[from] -= v; balanceOf[address(0xdead)] += v; }
+    function transfer(address to, uint256 v) external returns (bool) { move(msg.sender, to, v); return true; }
+    function transferWithAuthorization(
+        address from, address to, uint256 value, uint256 validAfter, uint256 validBefore, bytes32 nonce, uint8 v, bytes32 r, bytes32 s
+    ) external {
+        require(block.timestamp > validAfter && block.timestamp < validBefore && !authorizationState[from][nonce], "invalid");
+        bytes32 digest = keccak256(abi.encodePacked("\\x19\\x01", DOMAIN_SEPARATOR(), keccak256(abi.encode(keccak256(
+            "TransferWithAuthorization(address from,address to,uint256 value,uint256 validAfter,uint256 validBefore,bytes32 nonce)"
+        ), from, to, value, validAfter, validBefore, nonce))));
+        require(ecrecover(digest, v, r, s) == from, "bad sig");
+        authorizationState[from][nonce] = true;
+        emit AuthorizationUsed(from, nonce);
+        move(from, to, value);
+    }
+    function move(address from, address to, uint256 v) private { balanceOf[from] -= v; balanceOf[to] += v; emit Transfer(from, to, v); }
+}`

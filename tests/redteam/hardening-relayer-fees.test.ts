@@ -6,7 +6,7 @@ import { type AddressInfo } from 'node:net'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { createWalletClient, encodeFunctionData, getAddress, http, keccak256, parseAbi, parseEther, parseGwei, parseTransaction, parseUnits, toHex, type Address, type Hex } from 'viem'
+import { createWalletClient, encodeFunctionData, getAddress, http, keccak256, parseAbi, parseEther, parseGwei, parseTransaction, parseUnits, serializeTransaction, toHex, type Address, type Hex, type TransactionSerializable } from 'viem'
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
 import { foundry } from 'viem/chains'
 import { bump, Dispatcher } from '../../src/agent/dispatcher.ts'
@@ -58,7 +58,7 @@ test('HIGH-2：Mempool 抢跑后发起 attempt=1 路由至 21k 自取消疏通 r
   assert.ok(signed3.hash)
 })
 
-test('HIGH-3：OP Stack rollupFee 包含 65 字节虚拟签名且 native.transfer 按最坏字节值估算，不低于真实已签交易 L1 费', async (t) => {
+test('HIGH-3：OP Stack rollupFee 计入签名的字节（由 oracle 自己加上），不低于真实已签交易的 L1 费', async (t) => {
   const env = await setup(t)
   const { abi, runtime } = compileSolidity(BYTE_LENGTH_ORACLE_SOL, 'ByteLengthOracle')
   await env.chain.setCode({ address: OP_GAS_PRICE_ORACLE, bytecode: runtime })
@@ -75,7 +75,8 @@ test('HIGH-3：OP Stack rollupFee 包含 65 字节虚拟签名且 native.transfe
   const estimated = await rollupFee(env.chain as never, {
     nonce: 0, to: env.cold.address, value: 1n, data: '0x', gas: 21_000n, maxFeePerGas: parseGwei('2'), maxPriorityFeePerGas: parseGwei('1'),
   })
-  const actualSignedL1 = await env.chain.readContract({ address: OP_GAS_PRICE_ORACLE, abi, functionName: 'getL1Fee', args: [signed.raw] }) as bigint
+  const feeOf = (raw: Hex) => env.chain.readContract({ address: OP_GAS_PRICE_ORACLE, abi, functionName: 'getL1Fee', args: [raw] }) as Promise<bigint>
+  const actualSignedL1 = (await feeOf(signed.raw)) - (await feeOf('0x'))
   assert.ok(estimated >= actualSignedL1, `rollupFee (${estimated}) 必须覆盖真实已签交易 L1 费 (${actualSignedL1})`)
 })
 
@@ -1661,7 +1662,7 @@ test('R24-02/03/05 / F-04：suspended erc20.transfer 统一三态自愈状态机
     const st = await env.signer.status()
     const cursor = Number(await env.chain.getBlockNumber())
     for (let i = 0; i < 62; i++) await dispatcher.track(st, cursor)
-    assert.equal(journal.operations('rejected').length, 1, '62 次快速轮询中仅允许尝试 1 次，随后严格进入退避不打爆 R19')
+    assert.equal(journal.operations('rejected').length, 2, '62 次快速轮询中只尝试 1 轮（带余量与不带余量各一次），随后严格进入退避不打爆 R19')
   })
 })
 
@@ -3147,7 +3148,7 @@ test('R37-F5（R8/R8b）：首签小费须留出一轮 +10%，只有贴近费用
   assert.doesNotThrow(first(market(1, 1), gwei(20), gwei(1), target({}, 0n)))
 })
 
-test('R37-F5c：核对已签交易付不付得起时，L1 费用按它真正的字节计算，不用替代签名估算', async (t) => {
+test('R37-F5c / R38-L2-F2：核对已签交易付不付得起时，L1 费用按它自己的未签名字节计算，不把签名算两遍', async (t) => {
   const env = await setup(t)
   const { runtime } = compileSolidity(
     'pragma solidity ^0.8.20; contract O { function getL1Fee(bytes calldata d) external pure returns (uint256) { return uint256(keccak256(d)) >> 192; } }', 'O')
@@ -3155,5 +3156,21 @@ test('R37-F5c：核对已签交易付不付得起时，L1 费用按它真正的�
   const raw = await privateKeyToAccount(generatePrivateKey()).signTransaction({
     type: 'eip1559', chainId: 31337, nonce: 3, to: env.relayer, value: 5n, gas: 21_000n, maxFeePerGas: 7n, maxPriorityFeePerGas: 1n,
   })
-  assert.equal(await chainHelpers.requiredBalance(chainHelpers.connect(env.rpcUrl), raw), 5n + 21_000n * 7n + (BigInt(keccak256(raw)) >> 192n))
+  const { r: _r, s: _s, v: _v, yParity: _y, ...unsigned } = parseTransaction(raw)
+  assert.equal(await chainHelpers.requiredBalance(chainHelpers.connect(env.rpcUrl), raw), 5n + 21_000n * 7n + (BigInt(keccak256(serializeTransaction(unsigned as TransactionSerializable))) >> 192n))
+})
+
+test('R38-L1-F5B：小费上限低于 1 gwei 附近的各种策略下，marketBid 在 Agent 沙箱里算出的价也一定被签名机受理', () => {
+  let accepted = 0
+  for (const tipCap of [0.1, 0.5, 0.95, 1, 1.05, 1.1, 1.5, 2, 5].map(gwei)) for (const baseFee of BASE_FEES) for (const marketTip of [...MARKET_TIPS, gwei(0.5), gwei(0.92)]) {
+    const caps = { ...REFERENCE_FEES, tipCap }
+    const bid = marketBid({
+      baseFeePerGas: baseFee.toString(), maxFeePerGas: caps.feeCap.toString(), maxPriorityFeePerGas: tipCap.toString(), marketPriorityFeePerGas: marketTip.toString(),
+    } as Observation)
+    if (!bid) continue
+    const code = rejection(() => checkFees(caps, { baseFee, marketTip }, { attempt: 0, fees: bid, cancelNeeded: false }))
+    assert.equal(code, null, `小费上限 ${tipCap}，市场 ${baseFee}/${marketTip}：${bid.maxFeePerGas}/${bid.maxPriorityFeePerGas} 被拒 ${code}`)
+    accepted++
+  }
+  assert.ok(accepted > 200)
 })

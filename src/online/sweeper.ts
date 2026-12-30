@@ -5,7 +5,7 @@ import { crashpoint } from '../shared/crashpoint.ts'
 import { buildReplacement, computeInitialFees, feePolicyOf, type Market } from '../shared/fees.ts'
 import { alert, errorMessage, log } from '../shared/log.ts'
 import { isRelayed, Rejection, type Asset, type Method, type Proposal, type SignerClient, type SignerStatus } from '../shared/protocol.ts'
-import { nonceSpent, recoverSuspended, remedyFor, unaffordable, type Signed } from '../shared/recovery.ts'
+import { nonceSpent, recoverSuspended, remedyFor, unaffordable, withoutHeadroom, type Signed } from '../shared/recovery.ts'
 import { STALE, staleReason } from '../shared/self-cancel.ts'
 import type { Config } from './config.ts'
 import type { Attempt, DepositAddress, LedgerStore, Operation } from './store.ts'
@@ -34,7 +34,8 @@ export class Sweeper {
     if (onBalanceMismatch) this.#onBalanceMismatch = onBalanceMismatch
   }
 
-  async run(): Promise<void> {
+  /** plan 为 false 时只推进已有操作，不发起新的归集：扫块失败后，账本余额可能属于已被重组掉的分叉。 */
+  async run(plan = true): Promise<void> {
     const status = await this.#signer.status()
     if (!status.destination) {
       alert('no-destination', '签名机尚未设置冷地址，归集暂停')
@@ -69,7 +70,7 @@ export class Sweeper {
         blockedRelayer, blockedIndices: [...blockedIndices],
       })
     }
-    await this.#plan(status, { blockedRelayer, blockedIndices })
+    if (plan) await this.#plan(status, { blockedRelayer, blockedIndices })
   }
 
   /** 单个操作出错不影响其他操作；返回本操作是否执行成功。 */
@@ -88,7 +89,8 @@ export class Sweeper {
   async #plan(status: SignerStatus, blocked: { blockedRelayer: boolean; blockedIndices: Set<number> } = { blockedRelayer: false, blockedIndices: new Set() }): Promise<void> {
     const accounts = this.#store.sweepable(Date.now())
     if (accounts.length === 0) return
-    const { market, fees } = await this.#initialFees(status)
+    const market = await this.#market()
+    const fees = this.#initialFees(status, market)
     if (!fees) {
       alert('network-fee', '网络费用高于策略上限，暂停归集', { ...market })
       return
@@ -120,7 +122,8 @@ export class Sweeper {
       if (blocked.blockedRelayer && method === 'erc3009.transferWithAuthorization') continue
       let { occupied, rejected } = await this.#start(method, index, asset, amount, status.destination!.address, fees, status)
       if (rejected === 'NEEDS_GAS' && !blocked.blockedRelayer) {
-        ({ occupied } = await this.#start('gas.topUp', index, asset, amount, this.#address(index).address, fees, status))
+        await this.#topUp(index, asset, amount, status, market)
+        occupied = this.#occupied(index)
       }
       if (occupied) {
         busy.add(index)
@@ -153,7 +156,21 @@ export class Sweeper {
     const op = this.#store.operations('open').find((o) => o.id === proposal.id)!
     let rejected: string | null = null
     await this.#isolated(op, async () => { rejected = await this.#sign(op, this.#store.attempts(op.id).at(-1)!, status) })
-    return { occupied: this.#store.operations('open').some((o) => o.index === index), rejected }
+    return { occupied: this.#occupied(index), rejected }
+  }
+
+  /** 为该地址补一笔 gas；返回仍然存在的拒绝码，已在路上为 null，策略不允许出价为 undefined。补气交易用当前市场费率，与目标替换的费率解耦（RT25-03）。 */
+  async #topUp(index: number, asset: Asset, amount: bigint, status: SignerStatus, market?: Market): Promise<string | null | undefined> {
+    const now = market ?? (await this.#market())
+    const code = await withoutHeadroom(HEADROOM_PCT, (pct) => this.#initialFees(status, now, pct), async (fees) =>
+      (await this.#start('gas.topUp', index, asset, amount, this.#address(index).address, fees, status)).rejected)
+    // 带余量的那次被拒已记了退避，补气既已发出就不必再等
+    if (code === null) this.#store.clearBackoff(index, asset)
+    return code
+  }
+
+  #occupied(index: number): boolean {
+    return this.#store.operations('open').some((o) => o.index === index)
   }
 
   /** 请求签名并广播，返回拒绝码；同一 attempt 可以安全地重复执行。 */
@@ -230,8 +247,7 @@ export class Sweeper {
     const remedy = await remedyFor(proposal, this.#signed(op)?.raw, code, suspended)
     if (!remedy) return false
     if (this.#awaitingTopUp(op) || this.#isBackedOff(op.id)) return true // 后者是本轮已经试过
-    const { fees } = await this.#initialFees(status)
-    if (fees) await this.#start('gas.topUp', op.index, remedy.asset, remedy.amount, this.#address(op.index).address, fees, status)
+    await this.#topUp(op.index, remedy.asset, remedy.amount, status)
     if (this.#awaitingTopUp(op)) this.#retryBackoff.delete(op.id)
     else this.#recordRetryBackoff(op.id)
     return true
@@ -293,7 +309,7 @@ export class Sweeper {
       await this.#resume(op, latest, status)
       return this.#broadcast(op, status)
     }
-    const stale = await staleReason(last.proposal, last.raw, status)
+    const stale = await staleReason(last.proposal, last.raw, status, await this.#chainTime())
     const ready = !this.#awaitingTopUp(op) && !this.#isBackedOff(op.id)
     // 已不能广播的旧签名付不付得起无关紧要，直接替换
     if (ready && !stale && !isRelayed(op.method)) {
@@ -304,17 +320,17 @@ export class Sweeper {
     if (ready && !this.#awaitingTopUp(op)) {
       const market = await this.#market()
       if (stale || market.baseFee > BigInt(last.proposal.maxFeePerGas) || Date.now() - last.createdAt >= this.#config.stuckAfterMs) {
-        const next = buildReplacement(last.proposal, status, market, HEADROOM_PCT)
-        if (next) {
+        const refused = await withoutHeadroom(HEADROOM_PCT, (pct) => buildReplacement(last.proposal, status, market, pct), async (next) => {
           this.#store.addAttempt(next)
-          await this.#sign(op, this.#store.attempts(op.id).at(-1)!, status)
-          if (this.#store.attempts(op.id).length > attempts.length) {
-            this.#retryBackoff.delete(op.id)
-            return
-          }
+          const code = await this.#sign(op, this.#store.attempts(op.id).at(-1)!, status)
+          return this.#awaitingTopUp(op) ? null : code
+        })
+        if (this.#store.attempts(op.id).length > attempts.length) {
+          this.#retryBackoff.delete(op.id)
+          return
         }
-        if ((stale || !next) && !this.#awaitingTopUp(op)) {
-          alert(`${stale ?? 'stuck'}:${op.id}`, `${stale ? `${STALE[stale]}，停止广播旧签名` : '交易卡住，继续等待'}：${next ? '替换交易未成功' : '加价会超过策略上限'}`, { id: op.id })
+        if ((stale || refused === undefined) && !this.#awaitingTopUp(op)) {
+          alert(`${stale ?? 'stuck'}:${op.id}`, `${stale ? `${STALE[stale]}，停止广播旧签名` : '交易卡住，继续等待'}：${refused === undefined ? '加价会超过策略上限' : '替换交易未成功'}`, { id: op.id })
         }
       }
     }
@@ -354,22 +370,27 @@ export class Sweeper {
   /** 挂起的自付归集仍占着敞口与预算；同地址空闲时按 recoverSuspended 的判断让它有个了结。 */
   async #recoverSuspended(op: Operation, status: SignerStatus): Promise<void> {
     const stuck = this.#signed(op)
-    if (!stuck || isRelayed(op.method) || this.#isBackedOff(op.id) || this.#store.operations('open').some((o) => o.index === op.index)) return
+    if (!stuck || isRelayed(op.method) || this.#isBackedOff(op.id) || this.#occupied(op.index)) return
     const { address } = this.#address(op.index)
-    const { fees } = await this.#initialFees(status)
+    const market = await this.#market()
+    const fees = this.#initialFees(status, market)
     if (!fees) return
     const code = await recoverSuspended(this.#sources.primary, stuck, address, fees, status, async (method, { asset, amount }, to) => {
+      if (method === 'gas.topUp') {
+        const refused = await this.#topUp(op.index, asset, amount, status, market)
+        return this.#occupied(op.index) ? null : refused ?? 'INTERNAL'
+      }
       const { occupied, rejected } = await this.#start(method, op.index, asset, amount, to, fees, status)
       return occupied ? null : rejected ?? 'INTERNAL'
     })
     if (code !== null) this.#recordRetryBackoff(op.id)
   }
 
-  /** 广播最新一份签名。付往旧冷地址或会调用已熔断代币的签名一律不广播；失败不影响状态，下一轮会重播。 */
+  /** 广播最新一份签名。付往旧冷地址、会调用已熔断代币或授权已过期的签名一律不广播；失败不影响状态，下一轮会重播。 */
   async #broadcast(op: Operation, status: SignerStatus): Promise<void> {
     const signed = this.#store.attempts(op.id).findLast((a) => a.raw !== null)
     if (!signed) return
-    const stale = await staleReason(signed.proposal, signed.raw, status)
+    const stale = await staleReason(signed.proposal, signed.raw, status, await this.#chainTime())
     if (stale) {
       alert(`stale-signature:${op.id}`, `${STALE[stale]}，禁止广播旧签名`, { id: op.id, asset: op.asset, destination: signed.proposal.destination })
       return
@@ -392,11 +413,13 @@ export class Sweeper {
     return { baseFee, marketTip: maxPriorityFeePerGas }
   }
 
-  /** 首签出价；网络费用已超出策略上限时 fees 为 null。 */
-  async #initialFees(status: SignerStatus): Promise<{ market: Market; fees: Fees | null }> {
-    const market = await this.#market()
-    const policy = feePolicyOf(status)
-    return { market, fees: market.marketTip > policy.tipCap ? null : computeInitialFees(policy, market, HEADROOM_PCT) }
+  /** 首签出价；网络费用已超出策略上限时为 null。 */
+  #initialFees(status: SignerStatus, market: Market, headroomPct = HEADROOM_PCT): Fees | null {
+    return computeInitialFees(feePolicyOf(status), market, headroomPct)
+  }
+
+  async #chainTime(): Promise<number> {
+    return Number((await this.#sources.primary.getBlock({ blockTag: 'latest' })).timestamp)
   }
 
   #address(index: number): DepositAddress {

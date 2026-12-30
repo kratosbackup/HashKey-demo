@@ -1,22 +1,29 @@
 import assert from 'node:assert/strict'
-import { chmodSync, lstatSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
-import type { Server } from 'node:net'
+import { chmodSync, lstatSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { connect as connectSocket, type Server } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { encodeFunctionData, parseAbi, parseEther, parseGwei, type Hex, type TransactionReceipt } from 'viem'
 import { generatePrivateKey, HDKey, privateKeyToAccount } from 'viem/accounts'
+import { Journal } from '../../src/agent/journal.ts'
+import { offline } from '../../src/agent/process.ts'
+import { AgentService } from '../../src/agent/service.ts'
 import { Scanner } from '../../src/online/scanner.ts'
+import { OnlineService } from '../../src/online/service.ts'
 import { SourceDisagreement, Sources } from '../../src/online/sources.ts'
+import { LedgerStore } from '../../src/online/store.ts'
 import { connect, isCanonical, OP_GAS_PRICE_ORACLE, receiptRollupFee, rollupFee } from '../../src/shared/chain.ts'
 import { listenLocal, readJson } from '../../src/shared/http.ts'
 import { isSelfCancelRaw } from '../../src/shared/self-cancel.ts'
+import { acquireLock } from '../../src/shared/sqlite.ts'
 import { referencePolicy } from '../../src/sim/world.ts'
 import { Keystore } from '../../src/signer/keystore.ts'
 import { serve } from '../../src/signer/server.ts'
 import { SignerStore } from '../../src/signer/store.ts'
 import { SlaWatchdog } from '../../src/watchdog/watchdog.ts'
-import { CONFIRMATIONS, runNode, setup, type Env } from '../harness.ts'
+import { CONFIRMATIONS, Process, runNode, setup, type Env } from '../harness.ts'
 import { compileSolidity } from './hardening-helpers.ts'
 import { USD } from './support.ts'
 
@@ -230,3 +237,110 @@ for (const clock of ['system', 'chain'] as const) {
     assert.equal((await env.signer.authorizeDestination(fresh)).address, cold.address)
   })
 }
+
+/** 只应答 status 的签名机。 */
+async function stubSigner(t: TestContext, dir: string, xpub: string): Promise<string> {
+  const socket = join(dir, 'stub.sock')
+  const server = await serve({
+    status: async () => ({
+      xpub, deployment: `0x${'11'.repeat(32)}`, relayer: '0x0000000000000000000000000000000000000001', destination: null, maxIndex: 10,
+      finality: { tag: 'latest', confirmations: 1 }, maxFeePerGas: '50000000000', maxPriorityFeePerGas: '2000000000', nativeMinSweep: '10000000000000000', tokens: [], x402: null,
+    }),
+  } as never, socket)
+  t.after(() => server.shutdown())
+  return socket
+}
+
+const scratch = (t: TestContext) => {
+  const dir = mkdtempSync(join(tmpdir(), 'a2-r38-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  return dir
+}
+
+test('R38-L4-5a：填错的 xpub 在与签名机核对之前不落盘，改对之后全新账本照常启动', async (t) => {
+  const env = await setup(t)
+  const wrong = Keystore.init(join(env.paths.dir, 'other-keys')).xpub
+  const store = new LedgerStore(join(env.paths.dir, 'fresh.db'))
+  const journal = new Journal(join(env.paths.dir, 'fresh-agent.db'))
+  t.after(() => { store.close(); journal.close() })
+  const agent = { engine: offline('scheduler'), gasApiUrl: undefined, gasApiPaid: false, ticketsUrl: undefined }
+  const start = [
+    (xpub: string) => OnlineService.create({ ...env.config, xpub }, store),
+    (xpub: string) => AgentService.create({ ...env.config, xpub }, agent, store, journal),
+  ]
+  for (const create of start) {
+    await assert.rejects(create(wrong), /与签名机不一致/)
+    assert.equal(store.get('SELECT value FROM meta WHERE key = ?', 'xpub'), undefined)
+  }
+  for (const create of start) await create(env.config.xpub)
+  for (const create of start) await assert.rejects(create(wrong), /不一致/)
+})
+
+test('R38-L4-5b：数据库放在已有的 0755 目录里，主文件、附属文件与锁文件仍只有本用户可读写；旧版本留下的宽权限也会收紧', (t) => {
+  const dir = scratch(t)
+  chmodSync(dir, 0o755)
+  const path = join(dir, 'signer.db')
+  for (const file of [path, `${path}-wal`]) writeFileSync(file, '', { mode: 0o644 })
+  const release = acquireLock(path)
+  const store = new SignerStore(path)
+  store.pin('probe', '1')
+  const modes = Object.fromEntries(readdirSync(dir).map((name) => [name, lstatSync(join(dir, name)).mode & 0o777]))
+  store.close()
+  release()
+  assert.ok(Object.keys(modes).includes('signer.db-wal') && Object.keys(modes).includes('signer.db.lock.db'), '前提')
+  assert.deepEqual([...new Set(Object.values(modes))], [0o600], JSON.stringify(modes))
+})
+
+for (const service of ['online', 'agent'] as const) {
+  test(`R38-L4-5c（${service}）：节点一直不应答时收到 SIGTERM，仍在限时内正常退出；再发一次则立即退出`, async (t) => {
+    const dir = scratch(t)
+    let asked = 0
+    const hung = await listenLocal(() => { asked++ })
+    t.after(hung.close)
+    const { xpub } = Keystore.init(join(dir, 'keys'))
+    const socket = await stubSigner(t, dir, xpub)
+    for (const signals of [1, 2]) {
+      asked = 0
+      const p = new Process(t, process.execPath, [new URL(`../../src/${service}/main.ts`, import.meta.url).pathname, 'start'], {
+        DEPOSIT_XPUB: xpub, RPC_URLS: hung.url, ALLOW_SINGLE_RPC: 'true', SIGNER_SOCKET: socket, MAX_USERS: '10', POLL_INTERVAL_MS: '100',
+        DB_PATH: join(dir, `ledger-${signals}.db`), AGENT_JOURNAL: join(dir, `agent-${signals}.db`), AGENT_OFFLINE: '1',
+      })
+      for (let i = 0; i < 500 && asked === 0; i++) await sleep(20)
+      assert.ok(asked > 0, `前提：正卡在节点上\n${p.output}`)
+      const start = Date.now()
+      for (let i = 0; i < signals; i++) {
+        p.child.kill('SIGTERM')
+        await sleep(200)
+      }
+      assert.deepEqual(await p.exit(), { code: 0, signal: null }, p.output)
+      assert.ok(Date.now() - start < (signals === 1 ? 8_000 : 2_000), `${Date.now() - start} ms`)
+    }
+  })
+}
+
+test('R38-L4-5d：请求上限按 UTF-8 字节计，不按字符计；恰好 64 KiB 的照常受理，分块与截断的多字节字符不影响计数', async (t) => {
+  const dir = scratch(t)
+  const socket = join(dir, 's.sock')
+  const server = await serve({ status: async () => ({ ok: true }) } as never, socket)
+  t.after(() => server.shutdown())
+  const ask = (bytes: Buffer, chunk = bytes.length) => new Promise<string>((resolve) => {
+    let reply = ''
+    const client = connectSocket(socket, async () => {
+      for (let i = 0; i < bytes.length && client.writable; i += chunk) {
+        client.write(bytes.subarray(i, i + chunk))
+        if (chunk < bytes.length) await sleep(1)
+      }
+    })
+    client.setEncoding('utf8').on('error', () => {}).on('data', (c) => { reply += c }).on('close', () => resolve(reply))
+  })
+  const LIMIT = 64 * 1024
+  /** 总长恰为 size 字节的合法 JSON；用空白补足，所以格式校验也会通过。 */
+  const sized = (size: number) => Buffer.from(`${'{"op":"status"}'.padEnd(size - 1)}\n`)
+  assert.equal(JSON.parse(await ask(sized(LIMIT))).ok, true)
+  assert.equal(await ask(sized(LIMIT + 1)), '')
+  const wide = Buffer.from(`{"op":"status","x":"${'中'.repeat(30_000)}"}\n`)
+  assert.ok(wide.toString().length < LIMIT && wide.length > LIMIT, '前提：字符数未超，字节数超了')
+  assert.equal(await ask(wide), '')
+  assert.equal(await ask(wide, 1_000), '')
+  assert.equal(JSON.parse(await ask(Buffer.from(`{"op":"status","x":"${'中'.repeat(20_000)}"}\n`), 1_000)).code, 'BAD_REQUEST', '未超上限的照常解析')
+})

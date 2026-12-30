@@ -9,6 +9,7 @@ import {
   ContractFunctionRevertedError,
   ContractFunctionZeroDataError,
   createPublicClient,
+  decodeFunctionData,
   defineChain,
   ExecutionRevertedError,
   http,
@@ -48,6 +49,18 @@ export const eip3009Abi = parseAbi([
   'function authorizationState(address authorizer, bytes32 nonce) view returns (bool)',
   'function transferWithAuthorization(address from, address to, uint256 value, uint256 validAfter, uint256 validBefore, bytes32 nonce, uint8 v, bytes32 r, bytes32 s)',
 ])
+
+/** 交易里 EIP-3009 授权的失效时间；不是该类交易时返回 null。区块时间到达它时授权就已失效。 */
+export function authorizationExpiry(raw: Hex): bigint | null {
+  const { data } = parseTransaction(raw)
+  if (!data || data === '0x') return null
+  try {
+    const { functionName, args } = decodeFunctionData({ abi: eip3009Abi, data })
+    return functionName === 'transferWithAuthorization' ? args[4] : null
+  } catch {
+    return null
+  }
+}
 
 export function connect(rpcUrl: string) {
   const chain = defineChain({
@@ -136,17 +149,14 @@ const opOracleAbi = parseAbi([
   'function getOperatorFee(uint256) view returns (uint256)',
 ])
 
-/** OP Stack getL1Fee 估算用的 65 字节非零虚拟签名，避免未签名序列化的字节长度被严重低估。 */
-const ROLLUP_DUMMY_SIGNATURE = {
-  yParity: 1,
-  r: '0x123456789abcdef0112233445566778899aabbccddeeff0123456789abcdef01',
-  s: '0x7fedcba987654321fedcba9876543210abcdef0123456789fedcba9876543210',
-} as const
-
 type Unsigned = { nonce: number; to: Address; value: bigint; data: Hex; gas: bigint } & Fees
 
-/** OP Stack 按当前价格在 gas * price 之外为这笔已序列化的交易收取的 L1 数据费与 operator fee；其他链为 0。 */
-async function rollupCharge(client: Client, raw: Hex, gas: bigint): Promise<bigint> {
+/**
+ * OP Stack 按当前价格在 gas * price 之外为这笔交易收取的 L1 数据费与 operator fee；其他链为 0。
+ * getL1Fee 要的是未签名交易的 RLP，签名的 68 字节由合约自己加上；把签过名的交易交给它就会重复计费。
+ */
+async function rollupCharge(client: Client, { nonce, to, value, data, gas, maxFeePerGas, maxPriorityFeePerGas }: Unsigned): Promise<bigint> {
+  const raw = serializeTransaction({ type: 'eip1559', chainId: LOCAL_CHAIN_ID, nonce, to, value, data, gas, maxFeePerGas, maxPriorityFeePerGas })
   const code = await client.getCode({ address: OP_GAS_PRICE_ORACLE })
   if (code === undefined || code === '0x') return 0n
   const oracle = { address: OP_GAS_PRICE_ORACLE, abi: opOracleAbi } as const
@@ -163,8 +173,7 @@ async function rollupCharge(client: Client, raw: Hex, gas: bigint): Promise<bigi
 
 /** 为一笔新交易预留的 rollup 费用：实际收费之外再留 50% 余量，等待上链期间还可能涨价。 */
 export async function rollupFee(client: Client, tx: Unsigned): Promise<bigint> {
-  const raw = serializeTransaction({ type: 'eip1559', chainId: LOCAL_CHAIN_ID, ...tx }, ROLLUP_DUMMY_SIGNATURE)
-  return ((await rollupCharge(client, raw, tx.gas)) * 3n) / 2n
+  return ((await rollupCharge(client, tx)) * 3n) / 2n
 }
 
 /**
@@ -172,8 +181,8 @@ export async function rollupFee(client: Client, tx: Unsigned): Promise<bigint> {
  * 原生币归集签的是「余额 − 含余量的手续费」，若连余量也要求，费用稍涨就会把付得起的交易误判为付不起。
  */
 export async function requiredBalance(client: Client, raw: Hex): Promise<bigint> {
-  const { value = 0n, gas = 0n, maxFeePerGas = 0n } = parseTransaction(raw)
-  return value + gas * maxFeePerGas + (await rollupCharge(client, raw, gas))
+  const { nonce = 0, to, value = 0n, data = '0x', gas = 0n, maxFeePerGas = 0n, maxPriorityFeePerGas = 0n } = parseTransaction(raw)
+  return value + gas * maxFeePerGas + (await rollupCharge(client, { nonce, to: to!, value, data, gas, maxFeePerGas, maxPriorityFeePerGas }))
 }
 
 /**
@@ -190,6 +199,11 @@ export function receiptRollupFee(receipt: TransactionReceipt): bigint {
   if (operatorFee !== null) return l1Fee + operatorFee
   const scaled = receipt.gasUsed * (read(r.operatorFeeScalar) ?? 0n)
   return l1Fee + ((read(r.daFootprintGasScalar) ?? 0n) > 0n ? scaled * 100n : scaled / 1_000_000n) + (read(r.operatorFeeConstant) ?? 0n)
+}
+
+/** 发送者为这笔交易付出的全部手续费：执行、L1 数据与 operator fee，以及 blob。 */
+export function receiptCost(receipt: TransactionReceipt): bigint {
+  return receipt.gasUsed * receipt.effectiveGasPrice + receiptRollupFee(receipt) + (receipt.blobGasUsed ?? 0n) * (receipt.blobGasPrice ?? 0n)
 }
 
 /** 与 n 等字节长度的全 0xff 上界值，确保 native.transfer 的 L1 数据费预估不低于最终实际发送值的编码成本。 */

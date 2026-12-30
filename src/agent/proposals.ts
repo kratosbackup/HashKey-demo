@@ -31,7 +31,7 @@ export function marketBid(o: Observation): Bid | null {
   const wantedTip = observedTip > GWEI ? observedTip : GWEI
   const crowded = baseFee > reserve(feeCap)
   const feeLimit = crowded ? feeCap : reserve(feeCap)
-  const tipLimit = crowded && wantedTip > reserve(tipCap) ? tipCap : reserve(tipCap)
+  const tipLimit = crowded && observedTip > reserve(tipCap) ? tipCap : reserve(tipCap)
   const tip = min(min(wantedTip, tipLimit), feeLimit - baseFee)
   return { maxFeePerGas: min((baseFee * 125n) / 100n + tip, feeLimit), maxPriorityFeePerGas: tip }
 }
@@ -62,36 +62,58 @@ export function buildSweep(o: Observation, a: AccountView, bid: Bid, amount = Bi
 
 /** 可以发起归集的账户，按滞留时间从长到短，代币优先于原生币，自动跳过退避期内的账户。同一地址可能有几个资产在列，由 batch 选定。 */
 export function candidates(o: Observation): AccountView[] {
-  const nowMs = Date.parse(o.now)
   return o.accounts
-    .filter((a) =>
-      a.ageHours !== null
-      && !a.busy
-      && !tokenOf(o, a.asset).paused
-      && (!a.retryAfter || Date.parse(a.retryAfter) <= nowMs),
-    )
+    .filter((a) => a.ageHours !== null && !a.busy && !tokenOf(o, a.asset).paused && !backedOff(o, a))
     .sort((a, b) => b.ageHours! - a.ageHours! || a.index - b.index || Number(a.asset === 'native') - Number(b.asset === 'native'))
 }
+
+/** 最迟下一轮就必须归集：距告警线不到一小时。 */
+export function nearSla(o: Observation, a: AccountView): boolean {
+  return a.ageHours !== null && a.ageHours >= o.sla.warnHours - 1 && !tokenOf(o, a.asset).paused
+}
+
+/** 在途归集（不含补 gas）的提案；余下的字段不可信，只取用得到的几项。 */
+export function sweepsInFlight(o: Observation): { index: number; asset: string; amount: bigint }[] {
+  return o.pending.filter((p) => p.proposal.method !== 'gas.topUp')
+    .map(({ proposal: p }) => ({ index: Number(p.index), asset: String(p.asset), amount: BigInt(String(p.amount)) }))
+}
+
+/** 该账户除去在途部分还剩多少没有归集；不足以再归一笔时为 0。 */
+export function unsweptOf(o: Observation, a: AccountView): bigint {
+  const left = sweepsInFlight(o).filter((p) => p.index === a.index && p.asset === a.asset).reduce((left, p) => left - p.amount, BigInt(a.balance))
+  return left >= BigInt(tokenOf(o, a.asset).threshold) ? left : 0n
+}
+
+/** 仍在退避的账户此刻归集不了，不该让别人替它等。 */
+export const backedOff = (o: Observation, a: AccountView): boolean => Boolean(a.retryAfter && Date.parse(a.retryAfter) > Date.parse(o.now))
 
 /**
  * 按单代币在途敞口上限排出本轮的批次（同时计入签名机已锁定的 open / reorged / suspended 在途敞口）。
  * 同一地址每轮只归集一个资产；排在前面的代币敞口已满时让位给后面的资产，否则一种代币就能拖住整个地址。
+ * 临近 SLA 却正忙（或这一轮轮不到）的账户，腾空后还要用的敞口先替它留着，不急的账户不得占用。
  */
 export function batch(o: Observation, accounts: AccountView[], bid: Bid): RawProposal[] {
   const room = new Map(o.tokens.filter((t) => t.maxUnverified !== null).map((t) => {
-    const pendingInFlight = o.pending
-      .filter((p) => p.proposal.asset === t.asset && p.proposal.method !== 'gas.topUp')
-      .reduce((sum, p) => sum + BigInt(String(p.proposal.amount)), 0n)
+    const pendingInFlight = sweepsInFlight(o).filter((p) => p.asset === t.asset).reduce((sum, p) => sum + p.amount, 0n)
     const signerUnverified = BigInt(t.unverified ?? '0')
     const inFlight = signerUnverified > pendingInFlight ? signerUnverified : pendingInFlight
     const left = BigInt(t.maxUnverified!) - inFlight
     return [t.asset, left > 0n ? left : 0n]
   }))
+  const reserved = new Map<string, bigint>()
+  const reserve = (a: AccountView) => reserved.set(a.asset, (reserved.get(a.asset) ?? 0n) + unsweptOf(o, a))
+  for (const a of o.accounts) if (a.busy && nearSla(o, a) && !backedOff(o, a)) reserve(a)
   const out: RawProposal[] = []
   const taken = new Set<number>()
+  // accounts 按滞留时间从长到短排列，所以临近 SLA 的总在不急的前面
   for (const a of accounts) {
-    if (taken.has(a.index)) continue
-    const left = room.get(a.asset)
+    const near = nearSla(o, a)
+    if (taken.has(a.index)) {
+      if (near) reserve(a)
+      continue
+    }
+    const all = room.get(a.asset)
+    const left = all === undefined || near ? all : all - (reserved.get(a.asset) ?? 0n)
     const cap = left === undefined ? BigInt(a.balance) : BigInt(tokenOf(o, a.asset).maxUnverified!)
     const proposal = buildSweep(o, a, bid, min(BigInt(a.balance), cap))
     if (left !== undefined) {
@@ -99,7 +121,7 @@ export function batch(o: Observation, accounts: AccountView[], bid: Bid): RawPro
       if (amount < BigInt(tokenOf(o, a.asset).threshold)) continue
       if (proposal.method !== 'gas.topUp') {
         proposal.amount = amount.toString()
-        room.set(a.asset, left - amount)
+        room.set(a.asset, all! - amount)
       }
     }
     taken.add(a.index)

@@ -1,6 +1,7 @@
 import { setTimeout as sleep } from 'node:timers/promises'
 import { alert, errorMessage, log, toJson } from '../shared/log.ts'
 import { SignerUnavailable } from '../shared/protocol.ts'
+import { stopOnSignal } from '../shared/shutdown.ts'
 import { acquireLock } from '../shared/sqlite.ts'
 import { AddressBook } from './addresses.ts'
 import { loadConfig, type Config } from './config.ts'
@@ -36,10 +37,9 @@ async function main([command, arg]: string[]): Promise<void> {
   try {
     switch (command) {
       case 'start': {
-        const stop = new AbortController()
-        for (const signal of ['SIGINT', 'SIGTERM'] as const) process.once(signal, () => stop.abort())
-        const service = await createWhenSignerReady(config, store, stop.signal)
-        await service?.run(stop.signal)
+        const stop = stopOnSignal()
+        const service = await createWhenSignerReady(config, store, stop)
+        await service?.run(stop)
         log.info('已停止')
         return
       }

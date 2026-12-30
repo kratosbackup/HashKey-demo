@@ -83,6 +83,7 @@ export async function serve(engine: SignerEngine, socketPath: string, options?: 
   const server = createServer((socket: Socket) => {
     connections.set(socket, false)
     let buffer = ''
+    let received = 0
     let done = false
     let closed = false
     const deadline = setTimeout(() => {
@@ -107,7 +108,8 @@ export async function serve(engine: SignerEngine, socketPath: string, options?: 
     socket.on('data', (chunk: string) => {
       if (done || closed) return // 一问一答，多余的数据读出即弃，否则收不到对端断开的通知
       buffer += chunk
-      if (buffer.length > MAX_REQUEST_BYTES) return markClosed()
+      received += Buffer.byteLength(chunk)
+      if (received > MAX_REQUEST_BYTES) return markClosed()
       const end = buffer.indexOf('\n')
       if (end < 0) return
       done = true

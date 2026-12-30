@@ -4,12 +4,13 @@ import { readFileSync, writeFileSync } from 'node:fs'
 import { createServer, request as httpRequest } from 'node:http'
 import { type AddressInfo } from 'node:net'
 import { test } from 'node:test'
-import { getAddress, parseAbi, parseEther, parseGwei } from 'viem'
+import { getAddress, numberToHex, parseAbi, parseEther, parseGwei } from 'viem'
 import { Scanner } from '../../src/online/scanner.ts'
 import { Sources } from '../../src/online/sources.ts'
+import { listenLocal, readJson } from '../../src/shared/http.ts'
 import { type Proposal } from '../../src/shared/protocol.ts'
-import { CONFIRMATIONS, Mode, setup, tokenAbi } from '../harness.ts'
-import { createWorld, PLAIN } from './support.ts'
+import { CONFIRMATIONS, Mode, setup, tokenAbi, type Env } from '../harness.ts'
+import { agentWith, createWorld, PLAIN, round, USD } from './support.ts'
 import { compileSolidity, REBASE_FAKE_SOL } from './hardening-helpers.ts'
 
 test('MED-2：正向 rebase 抬高链上余额时，先前确证为 deficit 的 fakeTransfer 不得被 releaseHeld 放行为 final', async (t) => {
@@ -847,4 +848,83 @@ test('R26-F01（HIGH）：Scanner.releaseHeld() 盲窗边界包含 firstReadable
   assert.equal(fakeRow.status, 'held', '盲窗尾块假事件不得劫持首个可读块真充值升格为 final')
   assert.notEqual(realRow.holdReason, 'deficit', '真实充值不得被假事件反转为 deficit')
   assert.equal(env.store.balance(u0.index, env.plain), 0n)
+})
+
+// ---- R38：重组后的新分叉比账本游标还短 ----
+
+const rollback = (env: Env, blocks: number) => env.chain.request({ method: 'anvil_rollback', params: [blocks] } as never)
+
+test('R38-L3-1（Agent 服务）：新分叉比游标短时也立即回滚账本并重开操作，不必等它长过旧高度', async (t) => {
+  const world = await createWorld(t, { users: 2, guards: { cooldownSeconds: 0 } })
+  const { env, journal } = world
+  for (const i of [0, 1]) await world.deposit(i, env.usd, USD('200'))
+  await world.jump(0, 5)
+  await world.mine(CONFIRMATIONS)
+  const agent = await agentWith(world, 'scheduler')
+  await round(world, agent)
+  await world.mine(CONFIRMATIONS + 1)
+  await agent.settle()
+  const mined = journal.operations('settled').map((o) => o.blockNumber!)
+  assert.equal(mined.length, 2, '前提：两笔都已结算')
+  const cursor = env.store.cursor()!.number
+  await rollback(env, Number(await env.chain.getBlockNumber()) - Math.max(...mined) + 2)
+  const head = Number(await env.chain.getBlockNumber())
+  assert.ok(head < cursor && head >= CONFIRMATIONS, '前提：新链头低于游标')
+  await agent.settle()
+  assert.ok(env.store.cursor()!.number <= head)
+  assert.deepEqual([journal.operations('settled').length, journal.operations('open').length], [0, 2])
+})
+
+for (const { label, keep } of [{ label: '仍有终结区块', keep: 4 }, { label: '短到一个终结区块都没有', keep: CONFIRMATIONS - 1 }]) {
+  test(`R38-L3-1（在线服务）：新分叉比游标短（${label}），账本回滚、归集重新核实，之后照常归集`, async (t) => {
+    const env = await setup(t)
+    await env.send(env.relayer, parseEther('5'))
+    const [first, second] = [env.user('first'), env.user('second')]
+    const service = await env.online()
+    await env.call(env.usd, 'mint', [first.address, USD('200')])
+    const minted = Number(await env.chain.getBlockNumber())
+    for (let i = 0; i < 10 && env.store.operations('settled').length === 0; i++) {
+      await env.mine(1)
+      await service.tick()
+    }
+    const { blockNumber } = env.store.operations('settled')[0]!
+    await env.call(env.usd, 'mint', [second.address, USD('300')])
+    await env.mine(CONFIRMATIONS + 1)
+    await service.tick()
+    const head = Number(await env.chain.getBlockNumber())
+    const target = keep < CONFIRMATIONS ? keep : Math.max(minted, blockNumber! - 1)
+    await rollback(env, head - target)
+    assert.ok(env.store.cursor()!.number > target, '前提：新链头低于游标')
+    await service.tick()
+    assert.ok((env.store.cursor()?.number ?? -1) <= target)
+    assert.equal(env.store.operations('settled').length, 0)
+    assert.equal(env.store.balance(second.index, env.usd), 0n, '被孤立的充值不留在账上')
+  })
+}
+
+test('R38-L3-1 基线：双节点里只有一个落后时，绝不误当成短分叉而回滚', async (t) => {
+  const env = await setup(t)
+  let behind = 0n
+  const lagging = await listenLocal(async (req, res) => {
+    const body = await readJson(req, 1_000_000) as { id: unknown; method: string; params?: unknown[] }
+    const head = (await env.chain.getBlockNumber()) - behind
+    const asked = body.method === 'eth_getBlockByNumber' && String(body.params?.[0]).startsWith('0x') ? BigInt(body.params![0] as string) : null
+    const own = body.method === 'eth_blockNumber' ? { result: numberToHex(head) } : asked !== null && asked > head ? { result: null } : null
+    const reply = own ? JSON.stringify({ jsonrpc: '2.0', id: body.id, ...own })
+      : await (await fetch(env.rpcUrl, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })).text()
+    res.writeHead(200, { 'content-type': 'application/json' }).end(reply)
+  })
+  t.after(lagging.close)
+  const service = await env.online({ rpcUrls: [env.rpcUrl, lagging.url] })
+  await env.mine(10)
+  await service.tick()
+  const before = env.store.cursor()!.number
+  assert.ok(before >= 6)
+  behind = 8n
+  await service.tick()
+  assert.equal(env.store.cursor()!.number, before)
+  behind = 0n
+  await env.mine(2)
+  await service.tick()
+  assert.ok(env.store.cursor()!.number > before)
 })

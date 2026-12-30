@@ -1,4 +1,4 @@
-import { mkdirSync } from 'node:fs'
+import { chmodSync, closeSync, existsSync, mkdirSync, openSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 
@@ -9,8 +9,7 @@ export class Database {
   readonly #db: DatabaseSync
 
   constructor(path: string, schema: string) {
-    mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
-    this.#db = new DatabaseSync(path)
+    this.#db = openPrivate(path)
     // FULL：提交返回即落盘，签名必须先落盘才能离开进程
     this.#db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000')
     this.#db.exec(schema)
@@ -53,12 +52,19 @@ export class Database {
   }
 }
 
+/** 打开数据库文件，并确保只有本用户可读写。SQLite 新建的附属文件沿用主文件的权限，旧版本留下的则在这里收紧。 */
+function openPrivate(path: string): DatabaseSync {
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
+  closeSync(openSync(path, 'a', 0o600))
+  for (const file of ['', '-wal', '-shm', '-journal'].map((suffix) => path + suffix)) if (existsSync(file)) chmodSync(file, 0o600)
+  return new DatabaseSync(path)
+}
+
 export const META_SCHEMA = 'CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;'
 
 /** 进程互斥锁：由操作系统文件锁实现，kill -9 后自动释放。 */
 export function acquireLock(dbPath: string): () => void {
-  mkdirSync(dirname(dbPath), { recursive: true, mode: 0o700 })
-  const lock = new DatabaseSync(`${dbPath}.lock.db`)
+  const lock = openPrivate(`${dbPath}.lock.db`)
   try {
     lock.exec('BEGIN EXCLUSIVE')
   } catch {

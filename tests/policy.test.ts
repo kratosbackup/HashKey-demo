@@ -178,8 +178,14 @@ test('status 暴露 maxPriorityFeePerGas 上限，Sweeper 发起提案时遵守�
   await env.mine(5)
   const service = await env.online()
   await service.tick()
-  assert.equal(env.store.deposits().length, 1)
-  assert.equal(env.store.operations().length, 0, '网络小费超过策略 maxPriorityFeePerGas 上限时应暂停发起')
+  const [op] = env.store.operations('open')
+  const { maxPriorityFeePerGas } = parseTransaction(env.store.attempts(op!.id)[0]!.raw!)
+  assert.ok(maxPriorityFeePerGas! > 0n && maxPriorityFeePerGas! <= parseGwei('0.000001'), '市场小费高于策略上限时按上限出价：不越权，也不因此停摆')
+  for (let i = 0; i < 5; i++) {
+    await env.mine(1)
+    await service.tick()
+  }
+  assert.ok((await env.balance(env.cold.address)) > parseEther('0.99'))
 })
 
 test('relayer 日预算是硬顶，kill -9 重启后依然有效', async (t) => {

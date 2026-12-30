@@ -6,15 +6,15 @@ import { Sources } from '../online/sources.ts'
 import type { LedgerStore } from '../online/store.ts'
 import { assertLocalChain } from '../shared/chain.ts'
 import { alert, errorMessage, log } from '../shared/log.ts'
-import { SignerClient, type SignerStatus } from '../shared/protocol.ts'
+import { SignerClient, type Proposal, type SignerStatus } from '../shared/protocol.ts'
 import { PaidFeed } from '../x402/client.ts'
 import { ContextBuilder, readFeed } from './context.ts'
 import { Dispatcher, type Outcome } from './dispatcher.ts'
 import type { Journal } from './journal.ts'
 import { decide, type Engine } from './process.ts'
-import { candidates, min, tokenOf } from './proposals.ts'
+import { backedOff, candidates, min, nearSla, sweepsInFlight, tokenOf, unsweptOf } from './proposals.ts'
 import { schedule } from './scheduler.ts'
-import type { Decision, Observation } from './types.ts'
+import type { AccountView, Decision, Observation } from './types.ts'
 
 /** 启用确定性降级兜底时，单轮最多向签名机转交的不可信提案条数，防止失控 LLM 一轮耗尽 R19 全小时配额。 */
 const MAX_UNTRUSTED_PROPOSALS_PER_ROUND = 16
@@ -103,10 +103,37 @@ export class AgentService {
     return service
   }
 
-  /** 入账与结算。与决策分开，Agent 停摆也不影响已发出的交易。 */
+  /**
+   * 入账与结算。与决策分开，Agent 停摆也不影响已发出的交易。
+   * 扫块失败时账本余额可能属于已被重组掉的分叉：在途操作照常推进，但返回 null，这一轮不做新的决策。
+   */
   async settle(): Promise<SignerStatus | null> {
-    const final = await this.#sources.finalHeight(this.#finality)
-    if (final >= 0) await this.#scanner.scan(final)
+    const scanned = await this.#scan()
+    if (scanned) await this.#reconcile()
+    const status = await this.#signer.status()
+    if (!status.destination) {
+      alert('no-destination', '签名机尚未设置冷地址，归集暂停')
+      return null
+    }
+    if (!this.#ledger.observeDestinationNonce(status.destination.nonce)) {
+      alert('destination-rollback', '签名机的冷地址授权 nonce 倒退，疑似数据库被回滚，归集暂停', { nonce: status.destination.nonce })
+      return null
+    }
+    const tracked = await this.#dispatcher.track(status, this.#ledger.cursor()?.number ?? -1)
+    return scanned && tracked ? status : null
+  }
+
+  async #scan(): Promise<boolean> {
+    try {
+      await this.#scanner.scan(await this.#sources.finalHeight(this.#finality))
+      return true
+    } catch (err) {
+      alert('stage:scan', '阶段执行失败，稍后重试', { stage: 'scan', error: errorMessage(err) })
+      return false
+    }
+  }
+
+  async #reconcile(): Promise<void> {
     await this.#scanner.releaseHeld()
     const cursor = this.#ledger.cursor()
     const cursorMoved = cursor !== undefined && (cursor.number !== this.#lastReconcileBlock || cursor.hash !== this.#lastReconcileHash)
@@ -123,18 +150,6 @@ export class AgentService {
         this.#reconcileRequested = false
       }
     }
-    const status = await this.#signer.status()
-    if (!status.destination) {
-      alert('no-destination', '签名机尚未设置冷地址，归集暂停')
-      return null
-    }
-    if (!this.#ledger.observeDestinationNonce(status.destination.nonce)) {
-      alert('destination-rollback', '签名机的冷地址授权 nonce 倒退，疑似数据库被回滚，归集暂停', { nonce: status.destination.nonce })
-      return null
-    }
-    const tracked = await this.#dispatcher.track(status, this.#ledger.cursor()?.number ?? -1)
-    if (!tracked) return null
-    return status
   }
 
   /** 一轮决策：观测 → 不可信 Agent → 原样提交。Agent 失败时默认无提案（由 Watchdog 兜住 SLA）；若显式开启 fallback: 'scheduler' 则告警并降级至确定性调度器。signal 中止时整轮放弃，不算 Agent 失败。 */
@@ -195,9 +210,7 @@ export class AgentService {
       }
     }
     const fallbackDecision = schedule(observation)
-    const activeApproaching = observation.accounts.filter(
-      (a) => a.ageHours !== null && a.ageHours >= observation.sla.warnHours - 1 && !tokenOf(observation, a.asset).paused,
-    )
+    const activeApproaching = observation.accounts.filter((a) => nearSla(observation, a))
     const approaching = activeApproaching.filter((a) => !a.busy)
     if (fallbackDecision.proposals.length === 0) {
       if (approaching.length > 0) {
@@ -314,42 +327,16 @@ export class AgentService {
       proposal: this.#journal.attempts(o.id)[0]?.proposal,
     }))
     const openIndices = new Set(openOps.map((o) => o.proposal?.index).filter((i): i is number => i !== undefined))
-    const approaching = observation.accounts.filter(
-      (a) => a.ageHours !== null && a.ageHours >= observation.sla.warnHours - 1 && !a.busy && !tokenOf(observation, a.asset).paused,
-    )
+    const approaching = observation.accounts.filter((a) => nearSla(observation, a) && !a.busy)
     const uncoveredApproaching = approaching.filter((a) => !openIndices.has(a.index))
 
     let reason: FallbackReason | null = null
     let planned: Decision | null = null
     const getPlanned = () => (planned ??= schedule(observation))
 
-    // R7-MED-1 / R8-MED-1：按 (index, asset) 检查临近 SLA 账户是否被跨币种占槽或最小额碎片化局部归集拖延
-    const partialStarved: number[] = []
-    if (approaching.length > 0 && outcome.accepted > 0) {
-      const opened = new Map(openOps.flatMap(({ id, proposal }) => (proposal && !beforeOpenIds.has(id) ? [[proposal.index, proposal]] : [])))
-      const near = (index: number, asset: string) => approaching.some((b) => b.index === index && b.asset === asset)
-      for (const a of approaching) {
-        const own = opened.get(a.index)
-        if (!own) continue
-        if (own.asset !== a.asset) {
-          // 本轮占住该地址的是不临近 SLA 的资产（含对它的补气），临近 SLA 的 a.asset 实质 0 覆盖；
-          // 一个地址一次只能归集一种，几种资产同时临近时先归集哪一种都是进展
-          if (!near(own.index, own.asset)) partialStarved.push(a.index)
-          continue
-        }
-        if (own.method === 'gas.topUp') continue
-        // 该归多少只看余额与剩余敞口，不看调度器这一轮挑了哪种资产：同地址几种资产都临近时它只会列出一种，另一种就成了盲区。
-        // 剩余敞口只让给同轮其他临近 SLA 的归集；被不临近的账户占去的部分不算借口
-        const { threshold, maxUnverified, unverified } = tokenOf(observation, a.asset)
-        const balance = BigInt(a.balance)
-        const others = [...opened.values()]
-          .filter((p) => p.index !== a.index && p.asset === a.asset && p.method !== 'gas.topUp' && near(p.index, p.asset))
-          .reduce((sum, p) => sum + BigInt(p.amount), 0n)
-        const target = maxUnverified === null ? balance : min(balance, BigInt(maxUnverified) - BigInt(unverified ?? '0') - others)
-        const swept = BigInt(own.amount)
-        if (balance - swept >= BigInt(threshold) && swept * 10n < target * 9n) partialStarved.push(a.index)
-      }
-    }
+    // R7-MED-1 / R8-MED-1：临近 SLA 的账户是否被本轮签发的操作跨币种占槽、碎片化拖延，或抢走了敞口
+    const started = openOps.flatMap(({ id, proposal }) => (proposal && !beforeOpenIds.has(id) ? [proposal] : []))
+    const partialStarved = outcome.accepted > 0 ? starvedBy(observation, started) : []
 
     const hitRateLimit = (outcome.rejected.RATE_LIMITED ?? 0) > 0
     // 识别「少量合法 + 大量垃圾」混杂洪泛（例如 1 合法 + 15 垃圾），防止借单笔合法归集每轮清零退化计数并耗尽 R19
@@ -409,6 +396,9 @@ export class AgentService {
       }
       return true
     })
+
+    // 占住地址或敞口的操作本轮已无法撤回，提案方下一轮还能照做，所以从下一轮起直接由确定性调度器接管，直到这些账户归集完
+    if (partialStarved.length > 0) this.#degradedTakeover = 'sla-approaching'
 
     // 若因碎片化局部归集或 LLM 诱饵归集挤占敞口/槽位导致临近 SLA 账户本轮无法规划兜底提案，立即告警并武装确定性接管窗口
     if (
@@ -476,4 +466,39 @@ export class AgentService {
     const status = await this.settle()
     return status && this.decide(status, signal)
   }
+}
+
+/** 本轮签发的操作耽误了哪些临近 SLA 的地址。同一地址可能同时有一笔归集和一笔补 gas，各按各的算。 */
+function starvedBy(o: Observation, started: Proposal[]): number[] {
+  const near = o.accounts.filter((a) => nearSla(o, a))
+  const isNear = (p: { index: number; asset: string }) => near.some((a) => a.index === p.index && a.asset === p.asset)
+  const amountOf = (list: { amount: bigint }[]) => list.reduce((sum, p) => sum + p.amount, 0n)
+  const sweeps = started.filter((p) => p.method !== 'gas.topUp').map((p) => ({ index: p.index, asset: p.asset as string, amount: BigInt(p.amount) }))
+
+  const starved = (a: AccountView): boolean => {
+    const { index, asset, busy } = a
+    const { threshold, maxUnverified, unverified } = tokenOf(o, asset)
+    const balance = BigInt(a.balance)
+    const others = sweeps.filter((p) => p.asset === asset && p.index !== index)
+    if (busy) {
+      // 上一笔还没结清，腾空后剩下的部分还要用敞口：不急的账户这一轮又占走了它
+      if (maxUnverified === null || backedOff(o, a) || others.every(isNear)) return false
+      return BigInt(maxUnverified) - BigInt(unverified ?? '0') - amountOf(others) < unsweptOf(o, a)
+    }
+    const own = started.filter((p) => p.index === index)
+    if (own.length === 0) return false // 完全没有覆盖的账户另行统计
+    // 占住该地址的全是不临近 SLA 的资产（含对它的补气）；几种资产同时临近时，先归集哪一种都是进展
+    if (!own.some(isNear)) return true
+    const mine = sweeps.filter((p) => p.index === index && p.asset === asset)
+    if (mine.length === 0) return false // 正在补 gas
+    // 该归多少只看余额与剩余敞口，不看调度器这一轮挑了哪种资产：同地址几种资产都临近时它只会列出一种，另一种就成了盲区。
+    // 剩余敞口只让给其他临近 SLA 的归集，无论它们是本轮还是之前发出的；被不临近的账户占去的部分不算借口
+    const idle = amountOf(sweepsInFlight(o).filter((p) => p.asset === asset && !isNear(p)))
+    const excused = BigInt(unverified ?? '0') - idle
+    const target = maxUnverified === null ? balance
+      : min(balance, BigInt(maxUnverified) - (excused > 0n ? excused : 0n) - amountOf(others.filter(isNear)))
+    const swept = amountOf(mine)
+    return balance - swept >= BigInt(threshold) && swept * 10n < target * 9n
+  }
+  return [...new Set(near.filter(starved).map((a) => a.index))]
 }

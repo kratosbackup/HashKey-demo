@@ -37,7 +37,12 @@ export function cliInvocation(
       '-p',
       `--system-prompt=${systemPrompt}`,
       '--output-format', 'json',
+      // 提示词里混有外部文本：除内置工具外，本机配置的 MCP 服务、技能、钩子与项目设置也一律不加载
       '--tools', '',
+      '--strict-mcp-config',
+      '--disallowed-tools', 'mcp__*',
+      '--setting-sources', '',
+      '--disable-slash-commands',
       '--no-session-persistence',
       ...(config.model && config.model !== 'default' ? [`--model=${config.model}`] : []),
       '--effort', config.effort ?? 'medium',
@@ -49,7 +54,7 @@ export function cliInvocation(
 
 /**
  * 通过官方订阅 CLI（claude-cli）执行一轮决策：
- * 在全新的空临时目录里运行，禁用全部工具，通过 stdin 传递观测 JSON（避免大上下文触发 OS E2BIG），
+ * 在全新的空临时目录里运行，禁用全部工具、MCP 服务与本机设置，通过 stdin 传递观测 JSON（避免大上下文触发 OS E2BIG），
  * 仅传递最小环境变量白名单，输出原样交给零信任 expand() 展开。
  */
 export async function askCliLlm(

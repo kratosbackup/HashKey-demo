@@ -3,14 +3,17 @@ import { randomUUID } from 'node:crypto'
 import { createServer, request as httpRequest } from 'node:http'
 import { type AddressInfo } from 'node:net'
 import { join } from 'node:path'
-import { test } from 'node:test'
-import { encodeFunctionData, parseEther, parseGwei, type Hex } from 'viem'
+import { DatabaseSync } from 'node:sqlite'
+import { test, type TestContext } from 'node:test'
+import { encodeFunctionData, numberToHex, parseAbi, parseEther, parseGwei, type Hex } from 'viem'
 import { connect } from '../../src/shared/chain.ts'
+import { listenLocal, readJson } from '../../src/shared/http.ts'
 import { type Proposal } from '../../src/shared/protocol.ts'
 import { audit, missedAlerts } from '../../src/sim/audit.ts'
 import { SlaWatchdog, type SlaAlert } from '../../src/watchdog/watchdog.ts'
-import { CONFIRMATIONS, setup, tokenAbi } from '../harness.ts'
-import { broadcast, createWorld, PLAIN, relay, USD } from './support.ts'
+import { CONFIRMATIONS, heightOf, setup, tokenAbi } from '../harness.ts'
+import { compileSolidity, NOISY_SOL } from './hardening-helpers.ts'
+import { broadcast, createWorld, nativeSweep, PLAIN, relay, USD } from './support.ts'
 
 test('MED-3：SlaWatchdog 边界二分精确定位消除 9h 阈值漏报，且 Watchdog / audit.ts 覆盖完整 0..maxIndex 范围', async (t) => {
   // A：跨 9h 边界被清扫时仍不漏报
@@ -544,4 +547,227 @@ for (const { label, error, blind } of [
     if (!blind) return
     assert.equal((await watchdog.check()).some((a) => a.level === 'breach'), false, '恢复后查明资金早已离开')
   })
+}
+
+// ---- R38：每个账户各自推进进度，逐段切分滞留 ----
+
+type World = Awaited<ReturnType<typeof createWorld>>
+type Held = 'usd' | 'native'
+const HELD: Held[] = ['usd', 'native']
+const watching = (t: TestContext, { env, users }: World, held: Held, file = 'wd-r38.db', url = env.rpcUrl) => {
+  const wd = new SlaWatchdog(connect(url), {
+    addresses: users,
+    assets: [held === 'usd' ? { asset: env.usd, symbol: 'mUSD', threshold: USD('100') } : { asset: 'native', symbol: 'ETH', threshold: parseEther('0.1') }],
+  }, join(env.paths.dir, file))
+  t.after(() => wd.close())
+  return wd
+}
+const fund = (world: World, held: Held, index = 0) =>
+  held === 'usd' ? world.deposit(index, world.env.usd, USD('200')) : world.deposit(index, 'native', parseEther('0.2'))
+/** 归集该地址的全部余额，由下一次出块打包。 */
+async function clear(world: World, held: Held, index = 0) {
+  const p = held === 'usd' ? relay(world, index, { amount: USD('200').toString() }) : nativeSweep(world, index, { amount: parseEther('0.2').toString() })
+  await broadcast(world, (await world.env.signer.propose(p)).raw)
+}
+const levels = (alerts: SlaAlert[]) => alerts.map((a) => [a.index, a.level])
+
+for (const held of HELD) {
+  test(`R38-L3-2（${held}）：两次轮询之间「归集清零后又充值」重新计时，不把前后两段滞留连成一段误报违约`, async (t) => {
+    const world = await createWorld(t, { users: 1, guards: { cooldownSeconds: 0 } })
+    const wd = watching(t, world, held)
+    await world.jump(0, 2)
+    await fund(world, held)
+    await world.mine(CONFIRMATIONS + 1)
+    assert.deepEqual(await wd.check(), [])
+    await world.jump(8.9, 2)
+    await clear(world, held)
+    await world.mine(1)
+    await world.env.chain.increaseTime({ seconds: 5 })
+    await fund(world, held)
+    await world.mine(1)
+    assert.deepEqual(await wd.check(), [])
+    await world.jump(12.1, 2)
+    assert.deepEqual(await wd.check(), [], '第二段只滞留了 3.2 小时')
+    await world.jump(18, 2)
+    assert.deepEqual(levels(await wd.check()), [[0, 'at-risk']])
+    await world.jump(21, 2)
+    assert.deepEqual(levels(await wd.check()), [[0, 'breach']])
+  })
+
+  test(`R38-L3-2（${held}）：Watchdog 停机或读不到节点期间，资金早已归集、又有新充值，恢复后不误报；停机期间真实违约过的则补报`, async (t) => {
+    const world = await createWorld(t, { users: 2, guards: { cooldownSeconds: 0 } })
+    const wd = watching(t, world, held)
+    await world.jump(0, 2)
+    await fund(world, held, 0)
+    await world.mine(CONFIRMATIONS + 1)
+    assert.deepEqual(await wd.check(), [])
+    // 停机：0 号一小时后就归集；1 号全程滞留 12.5 小时后才离开
+    await fund(world, held, 1)
+    await world.jump(1, 2)
+    await clear(world, held, 0)
+    await world.mine(40)
+    await world.jump(13.6, 2)
+    await clear(world, held, 1)
+    await fund(world, held, 0)
+    await world.mine(40)
+    const alerts = await wd.check()
+    assert.deepEqual(levels(alerts), [[1, 'breach']])
+    assert.ok(alerts[0]!.hours > 12 && alerts[0]!.hours < 13)
+    assert.deepEqual(await wd.check(), [], '同一段只报一次')
+  })
+
+  test(`R38 自我红队（${held}）：归集所在的区块被重组，归集在 9 小时线之后才重新上链，两次轮询之间余额已清零，仍要补报`, async (t) => {
+    const world = await createWorld(t, { users: 1, guards: { cooldownSeconds: 0 } })
+    const { env } = world
+    const wd = watching(t, world, held)
+    await world.jump(0, 2)
+    await fund(world, held)
+    await world.mine(CONFIRMATIONS + 1)
+    assert.deepEqual(await wd.check(), [])
+    await world.jump(8.9, 2)
+    const before = await env.chain.snapshot()
+    await clear(world, held)
+    await world.mine(1)
+    assert.deepEqual(await wd.check(), [], '归集赶在告警线之前上链')
+    await env.chain.request({ method: 'anvil_dropAllTransactions', params: [] } as never)
+    await env.chain.revert({ id: before })
+    await world.jump(9.1, 2)
+    await env.chain.request({ method: 'anvil_impersonateAccount', params: [world.users[0]!.address] } as never)
+    if (held === 'usd') {
+      await env.chain.setBalance({ address: world.users[0]!.address, value: parseEther('0.01') })
+      await env.chain.request({ method: 'eth_sendTransaction', params: [{
+        from: world.users[0]!.address, to: env.usd, gas: '0x30000', maxFeePerGas: '0x2540be400', maxPriorityFeePerGas: '0x3b9aca00',
+        data: encodeFunctionData({ abi: parseAbi(['function transfer(address,uint256) returns (bool)']), functionName: 'transfer', args: [env.cold.address, USD('200')] }),
+      }] } as never)
+    } else {
+      await env.chain.request({ method: 'eth_sendTransaction', params: [{
+        from: world.users[0]!.address, to: env.cold.address, value: numberToHex(parseEther('0.19')), gas: '0x5208', maxFeePerGas: '0x2540be400', maxPriorityFeePerGas: '0x3b9aca00',
+      }] } as never)
+    }
+    await world.mine(3)
+    assert.deepEqual(levels(await wd.check()), [[0, 'at-risk']])
+  })
+}
+
+test('R38-L3-2：深重组孤立旧充值后，新分叉上刚到的充值不沿用旧计时', async (t) => {
+  const world = await createWorld(t, { users: 1, guards: { cooldownSeconds: 0 } })
+  const { env } = world
+  const wd = watching(t, world, 'usd')
+  await world.jump(0, 2)
+  await world.mine(2)
+  const empty = await env.chain.snapshot()
+  await fund(world, 'usd')
+  await world.mine(5)
+  assert.deepEqual(await wd.check(), [])
+  await env.chain.revert({ id: empty })
+  await world.jump(12.5, 2)
+  await fund(world, 'usd')
+  await world.mine(1)
+  assert.deepEqual(await wd.check(), [])
+  await world.jump(22, 2)
+  assert.deepEqual(levels(await wd.check()), [[0, 'at-risk']], '从新充值起算')
+})
+
+test('R38-L3-2：一个账户一直读不出来，不影响其他账户逐块推进，滞留 13 小时后离开的照样报违约', async (t) => {
+  const world = await createWorld(t, { users: 2, guards: { cooldownSeconds: 0 } })
+  const { env } = world
+  let down = false
+  const dead = world.users[0]!.address.toLowerCase().slice(2)
+  const proxy = createServer((req, res) => {
+    const chunks: Buffer[] = []
+    req.on('data', (c: Buffer) => chunks.push(c)).on('end', () => {
+      const raw = Buffer.concat(chunks)
+      if (down && raw.toString().toLowerCase().includes(dead)) return void res.writeHead(503).end()
+      httpRequest(env.rpcUrl, { method: 'POST', headers: req.headers }, (r) => r.pipe(res.writeHead(r.statusCode!, r.headers))).on('error', () => res.destroy()).end(raw)
+    })
+  })
+  await new Promise<void>((r) => proxy.listen(0, '127.0.0.1', r))
+  t.after(() => { proxy.closeAllConnections(); proxy.close() })
+  for (const held of HELD) {
+    down = false
+    const wd = watching(t, world, held, `wd-blind-${held}.db`, `http://127.0.0.1:${(proxy.address() as AddressInfo).port}`)
+    const from = held === 'usd' ? 0 : 20
+    await world.jump(from, 2)
+    await wd.check()
+    down = true
+    await fund(world, held, 1)
+    await world.mine(CONFIRMATIONS + 1)
+    assert.deepEqual(await wd.check(), [])
+    const p = held === 'usd' ? relay(world, 1, { amount: USD('200').toString() }) : nativeSweep(world, 1, { amount: parseEther('0.2').toString() })
+    // 授权只有一小时有效：先跳到离开之前再签。原生币没有这个限制，从充值到离开之间一个区块都没有
+    if (held === 'usd') await world.jump(from + 12.9, 2)
+    const { raw } = await env.signer.propose(p)
+    await env.chain.setNextBlockTimestamp({ timestamp: BigInt(world.start + (from + 13) * 3600) })
+    await broadcast(world, raw)
+    await world.mine(1)
+    const alerts = await wd.check()
+    assert.deepEqual(levels(alerts), [[1, 'breach']], held)
+    await world.mine(CONFIRMATIONS)
+    await env.signer.settle(p.id)
+  }
+})
+
+test('R38 自我红队：非 archive 节点读不到旧起点时，浅重组沿用原计时，不提前误报也不清零', async (t) => {
+  const world = await createWorld(t, { users: 1, guards: { cooldownSeconds: 0 } })
+  const { env } = world
+  let kept: bigint | null = null
+  const url = await proxied(t, env, async (body) => {
+    const at = kept !== null && ['eth_call', 'eth_getCode', 'eth_getBalance', 'eth_getTransactionCount'].includes(body.method)
+      ? await heightOf(env.chain, body.params?.[1]) : null
+    return at !== null && at < (await env.chain.getBlockNumber()) - kept! ? { error: { code: -32000, message: 'missing trie node' } } : undefined
+  })
+  const wd = watching(t, world, 'usd', 'wd-pruned.db', url)
+  await world.jump(0, 2)
+  await fund(world, 'usd')
+  await world.mine(CONFIRMATIONS)
+  assert.deepEqual(await wd.check(), [])
+  await world.jump(5, 2)
+  await world.mine(60)
+  kept = 32n
+  assert.deepEqual(await wd.check(), [])
+  const tip = await env.chain.snapshot()
+  await world.mine(1)
+  assert.deepEqual(await wd.check(), [])
+  await env.chain.revert({ id: tip })
+  await world.jump(5.1, 2)
+  await world.mine(1)
+  assert.deepEqual(await wd.check(), [], '起点早已裁剪，一次浅重组不是告警的理由')
+  await world.jump(9.1, 2)
+  assert.deepEqual(levels(await wd.check()), [[0, 'at-risk']], '仍从最初的充值起算')
+})
+
+test('R38 自我红队：外人冒充充值地址发假的转出日志，不能把滞留计时清零；旧版状态库没有进度表也能接着计时', async (t) => {
+  const world = await createWorld(t, { users: 1, guards: { cooldownSeconds: 0 } })
+  const { env } = world
+  const { abi, runtime } = compileSolidity(NOISY_SOL, 'Noisy')
+  await env.chain.setCode({ address: env.usd, bytecode: runtime })
+  await world.jump(0, 2)
+  await fund(world, 'usd')
+  await world.mine(CONFIRMATIONS)
+  const since = Number((await env.chain.getBlock({ blockNumber: (await env.chain.getBlockNumber()) - 2n })).timestamp)
+  const legacy = new DatabaseSync(join(env.paths.dir, 'wd-r38.db'))
+  legacy.exec('CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT; CREATE TABLE watch (idx INTEGER NOT NULL, asset TEXT NOT NULL, since INTEGER NOT NULL, level INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (idx, asset)) STRICT;')
+  legacy.prepare('INSERT INTO watch (idx, asset, since) VALUES (?, ?, ?)').run(0, env.usd, since)
+  legacy.close()
+  const wd = watching(t, world, 'usd')
+  for (const hour of [3, 6, 9.1]) {
+    await env.chain.writeContract({
+      address: env.usd, abi, functionName: 'fake', args: [world.users[0]!.address, env.cold.address, USD('200')], gas: 100_000n, maxFeePerGas: parseGwei('10'), maxPriorityFeePerGas: parseGwei('1'),
+    } as never)
+    await world.jump(hour, 2)
+    assert.deepEqual(levels(await wd.check()), hour > 9 ? [[0, 'at-risk']] : [])
+  }
+})
+
+/** 转发到真实节点的代理；answer 返回对象时直接以它作答。 */
+async function proxied(t: TestContext, env: World['env'], answer: (body: { method: string; params?: unknown[] }) => Promise<object | undefined>): Promise<string> {
+  const node = await listenLocal(async (req, res) => {
+    const body = await readJson(req, 1_000_000) as { id: unknown; method: string; params?: unknown[] }
+    const own = await answer(body)
+    const reply = own ? JSON.stringify({ jsonrpc: '2.0', id: body.id, ...own })
+      : await (await fetch(env.rpcUrl, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })).text()
+    res.writeHead(200, { 'content-type': 'application/json' }).end(reply)
+  })
+  t.after(node.close)
+  return node.url
 }

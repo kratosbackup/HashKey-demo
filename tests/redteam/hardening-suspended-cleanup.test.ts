@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { test, type TestContext } from 'node:test'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { parseEther, parseGwei, parseTransaction, type Hex } from 'viem'
+import { numberToHex, parseEther, parseGwei, parseTransaction, serializeTransaction, type Hex, type TransactionSerializable } from 'viem'
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
 import { Dispatcher } from '../../src/agent/dispatcher.ts'
 import { Journal } from '../../src/agent/journal.ts'
@@ -15,7 +15,7 @@ import { recoverSuspended } from '../../src/shared/recovery.ts'
 import { isSelfCancelRaw } from '../../src/shared/self-cancel.ts'
 import { referencePolicy } from '../../src/sim/world.ts'
 import { CONFIRMATIONS, setup, type Env } from '../harness.ts'
-import { BYTE_LENGTH_ORACLE_SOL, compileSolidity } from './hardening-helpers.ts'
+import { BYTE_LENGTH_ORACLE_SOL, compileSolidity, signerBehindProxy } from './hardening-helpers.ts'
 import { PLAIN, rejects } from './support.ts'
 
 type User = ReturnType<Env['user']>
@@ -98,16 +98,27 @@ async function pausePlain(env: Env) {
   await env.restartSigner()
 }
 
-async function drive(t: TestContext, env: Env, driver: Driver) {
+async function drive(t: TestContext, env: Env, driver: Driver, rpcUrl = env.rpcUrl) {
   const journal = new Journal(join(env.paths.dir, 'journal.db'))
   t.after(() => journal.close())
-  const service = driver === 'Sweeper' ? await env.online({ stuckAfterMs: 50 }) : null
-  const dispatcher = new Dispatcher(new Sources([env.rpcUrl]), journal, env.signer, env.store, 50)
+  const service = driver === 'Sweeper' ? await env.online({ rpcUrls: [rpcUrl], stuckAfterMs: 50 }) : null
+  const dispatcher = new Dispatcher(new Sources([rpcUrl]), journal, env.signer, env.store, 50)
   return {
     raw: (id: string) => (service ? env.store.attempts(id) : journal.attempts(id)).findLast((a) => a.raw !== null)!.raw!,
     step: async () => {
       if (service) await service.tick()
       else await dispatcher.track(await env.signer.status(), Number(await env.chain.getBlockNumber()))
+    },
+    /** 再签一版更贵的，同样不让它上链。 */
+    async replace(id: string, fees: ReturnType<typeof bid>): Promise<Hex> {
+      const last = (service ? env.store.attempts(id) : journal.attempts(id)).at(-1)!.proposal
+      const next = { ...last, attempt: last.attempt + 1, ...fees }
+      const { hash, raw } = await env.signer.propose(next)
+      if (service) env.store.addAttempt(next)
+      else journal.record(next)
+      if (service) env.store.saveSignature(id, next.attempt, hash, raw)
+      else journal.saveSignature(next, hash, raw)
+      return raw
     },
     /** 签出但不让它上链。 */
     async sign(user: User, method: Method, amount: bigint, fees = bid('5')): Promise<string> {
@@ -314,10 +325,10 @@ test('R36-L2-F1：原生币也只签已终结的本金，浅重组不会再留�
 // ---- R37：足额补气走不通时，绝不能一直等一笔来不了的钱 ----
 
 for (const driver of DRIVERS) {
-  for (const { label, relayer } of [{ label: '该地址当日补气额度已用掉大半', relayer: '5' }, { label: 'relayer 只够付自取消的那一份', relayer: '0.0018' }]) {
+  for (const { label, relayer } of [{ label: '该地址当日补气额度连最低合法出价也不够', relayer: '5' }, { label: 'relayer 只够付自取消的那一份', relayer: '0.0018' }]) {
     test(`R37-L1-F1（${driver}）：挂起的归集补不起足额的气（${label}），退而自取消，敞口释放，其他用户照常归集`, async (t) => {
       const spent = relayer === '5'
-      const env = await setup(t, { policy: policy(spent ? { maxTopUpPerAddressDaily: '0.0025' } : {}) })
+      const env = await setup(t, { policy: policy(spent ? { maxTopUpPerAddressDaily: '0.0012' } : {}) })
       await env.send(env.relayer, parseEther(relayer))
       const [user, honest] = [env.user('stuck'), env.user('honest')]
       await env.call(env.plain, 'mint', [user.address, PLAIN('500')])
@@ -445,4 +456,129 @@ test('R37-L1-F3：代币已熔断时，补气只能补给自取消，不能退�
   await env.chain.setBalance({ address: user.address, value: parseEther('0.004') })
   await mineAt(env, '5')
   await rejects(env.signer.propose(propose(env, user, 'gas.topUp', bid('10'))), 'COST_TOO_HIGH')
+})
+
+// ---- R38：补气与自取消必须用同一个价判断，否则两边都不肯动 ----
+
+/** 签名机与驱动都看到指定的市场小费。 */
+async function withTip(t: TestContext, env: Env, tip: string) {
+  return signerBehindProxy(t, env, async (method) => {
+    if (method === 'eth_maxPriorityFeePerGas') return { result: numberToHex(parseGwei(tip)) }
+  })
+}
+
+for (const driver of DRIVERS) {
+  test(`R38-L1-F2（${driver}）：小费已触顶、base fee 又涨到上限附近，余额恰好落在费率上限与紧急价之间，仍能补气并完成归集`, async (t) => {
+    const env = await setup(t, { policy: policy({ maxCostPerTx: '0.006' }) })
+    await env.send(env.relayer, parseEther('5'))
+    const user = env.user('gap')
+    await env.call(env.plain, 'mint', [user.address, PLAIN('200')])
+    await env.send(user.address, parseEther('0.02'))
+    await mineAt(env, '5')
+    const rpcUrl = await withTip(t, env, '2')
+    const d = await drive(t, env, driver, rpcUrl)
+    const id = await d.sign(user, 'erc20.transfer', PLAIN('200'), bid('10', '1.8'))
+    const signed = await d.replace(id, bid('12', '2'))
+    const gas = parseTransaction(signed).gas!
+    await env.chain.setBalance({ address: user.address, value: (gas * parseGwei('505')) / 10n })
+    await mineAt(env, '49')
+    for (let i = 0; i < 8 && (await nonceOf(env, user)) === 0; i++) {
+      await d.step()
+      await mineAt(env, '49')
+      await sleep(60)
+    }
+    assert.equal((await env.signer.settle(id)).status, 'settled')
+    assert.equal(await env.tokenBalance(env.plain, env.cold.address), PLAIN('200'))
+  })
+
+  test(`R38-L1-F5A（${driver}）：市场小费高于策略上限时照样能补气，冷地址轮换后的归集不会停在旧签名上`, async (t) => {
+    const env = await setup(t, { policy: policy() })
+    await env.send(env.relayer, parseEther('5'))
+    const user = env.user('tip')
+    await env.call(env.plain, 'mint', [user.address, PLAIN('200')])
+    await env.send(user.address, parseEther('0.0004'))
+    await mineAt(env, '2')
+    const rpcUrl = await withTip(t, env, '3')
+    const d = await drive(t, env, driver, rpcUrl)
+    const id = await d.sign(user, 'erc20.transfer', PLAIN('200'))
+    const cold = await rotate(env)
+    await mineAt(env, '10')
+    for (let i = 0; i < 8 && (await nonceOf(env, user)) === 0; i++) {
+      await d.step()
+      await mineAt(env, '10')
+      await sleep(60)
+    }
+    assert.equal((await env.signer.settle(id)).status, 'settled')
+    assert.equal(await env.tokenBalance(env.plain, cold), PLAIN('200'))
+  })
+
+  test(`R38-L1-F6（${driver}）：base fee 恰好顶到费率上限、任何补气都签不出来时，够付自取消就立即作废付往旧冷地址的签名`, async (t) => {
+    const env = await setup(t, { policy: policy({ maxCostPerTx: '0.008' }) })
+    await env.send(env.relayer, parseEther('5'))
+    const user = env.user('ceiling')
+    await env.call(env.plain, 'mint', [user.address, PLAIN('200')])
+    await env.send(user.address, parseEther('0.01'))
+    await mineAt(env, '46')
+    const rpcUrl = await withTip(t, env, '2')
+    const d = await drive(t, env, driver, rpcUrl)
+    const id = await d.sign(user, 'erc20.transfer', PLAIN('200'), bid('49', '2'))
+    const old = d.raw(id)
+    await rotate(env)
+    await env.chain.setBalance({ address: user.address, value: parseTransaction(old).gas! * parseTransaction(old).maxFeePerGas! })
+    await mineAt(env, '50')
+    await rejects(env.signer.propose(propose(env, user, 'gas.topUp', bid('50', '1.8'))), 'FEE_TOO_LOW', '前提：补气签不出来')
+    for (let i = 0; i < 6 && (await nonceOf(env, user)) === 0; i++) {
+      await d.step()
+      await mineAt(env, '50')
+      await sleep(60)
+    }
+    assert.equal((await env.signer.settle(id)).status, 'failed')
+    await assert.rejects(env.chain.sendRawTransaction({ serializedTransaction: old }), /nonce/i)
+    assert.equal(await env.tokenBalance(env.plain, env.cold.address), 0n, '一分钱也没有流向已退役的冷地址')
+  })
+}
+
+test('R38-L1-F4：补得起与否只看市场价，Agent 单方面抬价不能把补得起的归集变成自取消；余量装不下时缩减，不拒绝必需的部分', async (t) => {
+  const env = await setup(t, { policy: policy({ maxTopUp: '0.0003' }) })
+  await env.send(env.relayer, parseEther('5'))
+  const user = env.user('lure')
+  await env.call(env.plain, 'mint', [user.address, PLAIN('200')])
+  await env.send(user.address, parseEther('0.01'))
+  await mineAt(env, '5')
+  const p = propose(env, user, 'erc20.transfer', bid('8'))
+  const gas = parseTransaction((await env.signer.propose(p)).raw).gas!
+  await withTip(t, env, '1')
+  await mineAt(env, '20')
+  // 按市场价 21 gwei 补得起，按 1.5 倍价 31 gwei 则超过单次补气上限；而余额够付 31 gwei 的自取消
+  const balance = gas * parseGwei('21') - parseEther('0.00015')
+  assert.ok(gas * parseGwei('31') - balance > parseEther('0.0003') && balance > 21_000n * parseGwei('31'), '前提')
+  await env.chain.setBalance({ address: user.address, value: balance })
+  await rejects(env.signer.propose({ ...p, attempt: 1, ...bid('31', '1.2') }), 'NEEDS_GAS', '不得签出自取消')
+  const topUp = await env.signer.propose(propose(env, user, 'gas.topUp', bid('31')))
+  assert.equal(BigInt(topUp.amount), parseEther('0.0003'), '想补的余量超过单次上限，缩到上限为止')
+  await env.wait(await env.chain.sendRawTransaction({ serializedTransaction: topUp.raw }))
+  await env.wait(await env.chain.sendRawTransaction({ serializedTransaction: (await env.signer.propose({ ...p, attempt: 1, ...bid('21.1', '1.1') })).raw }))
+  assert.equal(await env.tokenBalance(env.plain, env.cold.address), PLAIN('200'))
+})
+
+test('R38-L2-F2：OP Stack 上余额恰好够付真实的 L1 费用时，在途签名仍是未决；少 1 wei 才挂起', async (t) => {
+  const env = await setup(t, { policy: policy() })
+  const { abi, runtime } = compileSolidity(BYTE_LENGTH_ORACLE_SOL, 'ByteLengthOracle')
+  await env.chain.setCode({ address: OP_GAS_PRICE_ORACLE, bytecode: runtime })
+  const user = env.user('exact')
+  await env.call(env.plain, 'mint', [user.address, PLAIN('200')])
+  await env.send(user.address, parseEther('0.01'))
+  await mineAt(env, '2')
+  const p = propose(env, user, 'erc20.transfer')
+  const { raw } = await env.signer.propose(p)
+  const { r: _r, s: _s, v: _v, yParity: _y, ...unsigned } = parseTransaction(raw)
+  const l1Fee = await env.chain.readContract({
+    address: OP_GAS_PRICE_ORACLE, abi, functionName: 'getL1Fee', args: [serializeTransaction(unsigned as TransactionSerializable)],
+  }) as bigint
+  const exact = unsigned.gas! * unsigned.maxFeePerGas! + l1Fee
+  for (const [value, status] of [[exact, 'pending'], [exact - 1n, 'suspended']] as const) {
+    await env.chain.setBalance({ address: user.address, value })
+    await env.mine(1)
+    assert.equal((await env.signer.settle(p.id)).status, status)
+  }
 })

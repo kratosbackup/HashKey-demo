@@ -1,6 +1,6 @@
 import { parseTransaction, recoverTransactionAddress, type Address, type Hex, type TransactionSerialized } from 'viem'
 import { erc20Abi, isContractFault, plainTransferCost, requiredBalance, type Client, type Fees } from './chain.ts'
-import { isRelayed, type Asset, type Method, type Proposal, type SignerStatus } from './protocol.ts'
+import { isRelayed, type Asset, type Method, type Proposal, type RejectionCode, type SignerStatus } from './protocol.ts'
 import { CANCEL_FALLBACK_CODES, isSelfCancelRaw, staleReason } from './self-cancel.ts'
 
 /** 充值地址自付操作卡住时怎样自愈。Sweeper 与 Dispatcher 共用这里的判断，两条链路各自只负责执行。 */
@@ -54,6 +54,27 @@ export async function remedyFor(
   return blocked ? named(blocked.proposal) : null
 }
 
+/** 与出价高低有关的拒绝：手续费、补气额或预算装不下，或地址上的原生币不够付。 */
+const PRICE_CODES: ReadonlySet<string> = new Set<RejectionCode>([
+  'COST_TOO_HIGH', 'TOPUP_TOO_LARGE', 'UNECONOMIC', 'BUDGET_EXCEEDED', 'RELAYER_UNDERFUNDED', 'NEEDS_GAS', 'INSUFFICIENT_BALANCE',
+])
+
+/**
+ * 先按带余量的价提交；若因付不起被拒，再按不留余量的市场价提交一次。余量只是为 base fee 上涨预留的，不能因为它办不成事。
+ * 签名机判断补气是否还走得通时，用的正是不留余量的价：驱动若不退到这个价，签名机认为该补气、驱动却补不出去，就会一直僵持。
+ * submit 返回仍然存在的拒绝码，成功为 null；策略根本不允许出价时返回 undefined。
+ */
+export async function withoutHeadroom<T extends { maxFeePerGas: bigint | string }>(
+  headroomPct: bigint, bid: (headroomPct: bigint) => T | null, submit: (bid: T) => Promise<string | null>,
+): Promise<string | null | undefined> {
+  const usual = bid(headroomPct)
+  if (!usual) return undefined
+  const code = await submit(usual)
+  if (code === null || !PRICE_CODES.has(code)) return code
+  const lowest = bid(0n)
+  return lowest && BigInt(lowest.maxFeePerGas) < BigInt(usual.maxFeePerGas) ? submit(lowest) : code
+}
+
 /** 发起一笔新提案；返回拒绝码，成功或已有同类操作在途则为 null。 */
 export type Start = (method: Method, sweep: { asset: Asset; amount: bigint }, destination: Address) => Promise<string | null>
 
@@ -90,7 +111,7 @@ export async function recoverSuspended(
     // 余额够常规归集时，它会用同一个 nonce 覆盖旧签名，不必多花一笔清理；旧签名若付往已轮换的冷地址，则要抢在下一笔充值之前作废。
     // 带金额的转账比清理多几个字节的 L1 费用：按清理的费用判断，余额恰好落在两者之间时会一直等一笔发不出去的归集
     const minimum = BigInt(status.nativeMinSweep) + (await plainTransferCost(client, cold, mined, fees, native))
-    return native >= minimum && !(await staleReason(proposal, raw, status)) ? null : cleanup()
+    return native >= minimum && !(await staleReason(proposal, raw, status, 0)) ? null : cleanup()
   }
   // 前面留有空洞，或代币已不能再碰：只剩清理一途
   if (nonce > mined || paused(status, asset) || (await held(client, asset, sender)) < own.amount) return cleanup()

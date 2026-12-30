@@ -4,7 +4,7 @@ import { readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { parseEther, parseGwei, parseTransaction, type Hex } from 'viem'
+import { keccak256, parseEther, parseGwei, parseTransaction, type Hex } from 'viem'
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
 import { Dispatcher } from '../../src/agent/dispatcher.ts'
 import { Journal } from '../../src/agent/journal.ts'
@@ -53,7 +53,7 @@ async function mineAt(env: Env, gwei: string, count = CONFIRMATIONS + 1) {
 function propose(env: Env, user: User, method: Method, over: Partial<Proposal> = {}): Proposal {
   return {
     id: randomUUID(), attempt: 0, chainId: 31337, method, index: user.index,
-    asset: method === 'native.transfer' ? 'native' : env.plain,
+    asset: method === 'native.transfer' ? 'native' : method === 'erc3009.transferWithAuthorization' ? env.usd : env.plain,
     amount: (method === 'native.transfer' ? 0n : PLAIN('200')).toString(),
     destination: method === 'gas.topUp' ? user.address : env.cold.address,
     maxFeePerGas: parseGwei('5').toString(), maxPriorityFeePerGas: parseGwei('1').toString(), ...over,
@@ -95,6 +95,11 @@ async function drive(t: TestContext, env: Env, driver: Driver, { rpcUrl = env.rp
     attempts,
     /** 只记下提案、没存到签名：在 before-store-signature 崩溃时留下的状态。 */
     unsigned: (p: Proposal) => void (service ? env.store.addAttempt(p) : journal.record(p)),
+    signed(p: Proposal, { hash, raw }: { hash: Hex; raw: Hex }) {
+      this.unsigned(p)
+      if (service) env.store.saveSignature(p.id, p.attempt, hash, raw)
+      else journal.saveSignature(p, hash, raw)
+    },
     open: (index: number, method: Method) => (service ? env.store.operations('open') : journal.operations('open'))
       .map((o) => ({ id: o.id, proposal: attempts(o.id)[0]!.proposal }))
       .find((o) => o.proposal.index === index && o.proposal.method === method),
@@ -623,3 +628,100 @@ test('R37-L1-F4（INV-6）：深重组让挂起的 eip3009 操作重新占有 re
   await mineAt(env, '2')
   for (const { id } of [first, second]) assert.equal((await env.signer.settle(id)).status, 'settled')
 })
+
+// ---- R38：多版替换与崩溃点矩阵 ----
+
+for (const driver of DRIVERS) {
+  test(`R38-L3-4（${driver}）：EIP-3009 授权已过期的签名不再重播，直接换一份新授权；relayer 不为注定回滚的交易付手续费`, async (t) => {
+    const env = await setup(t, { policy: (base) => ({ ...policy(base), authorizationTtlSeconds: 60 }) })
+    await env.send(env.relayer, parseEther('5'))
+    const user = env.user('expired')
+    await env.call(env.usd, 'mint', [user.address, USD('200')])
+    await mineAt(env, '2')
+    // 卡住的判定时间远长于授权有效期：过期必须自己单独触发换签
+    const d = await drive(t, env, driver, { stuckAfterMs: 3_600_000 })
+    await env.chain.setAutomine(false)
+    const id = await d.start(user, 'erc3009.transferWithAuthorization', USD('200'))
+    await env.chain.request({ method: 'anvil_dropAllTransactions', params: [] } as never)
+    await env.chain.setAutomine(true)
+    await env.chain.increaseTime({ seconds: 65 })
+    await mineAt(env, '2')
+    for (let i = 0; i < 3; i++) {
+      await d.step()
+      await mineAt(env, '2')
+    }
+    const hash = keccak256(d.attempts(id)[0]!.raw!)
+    await assert.rejects(env.chain.getTransactionReceipt({ hash }), '过期的那一版从未上链')
+    assert.equal((await env.signer.settle(id)).status, 'settled')
+    assert.equal(await env.tokenBalance(env.usd, env.cold.address), USD('200'))
+  })
+
+  test(`R38 基线（${driver}）：第三版已签却没存下、冷地址又轮换、余额不够加价，三重叠加后仍完整收敛到新冷地址`, async (t) => {
+    const env = await setup(t, { policy })
+    await env.send(env.relayer, parseEther('5'))
+    const user = env.user('three')
+    await env.call(env.plain, 'mint', [user.address, PLAIN('200')])
+    await env.send(user.address, parseEther('0.002'))
+    await mineAt(env, '2')
+    const d = await drive(t, env, driver)
+    await env.chain.setAutomine(false)
+    const id = await d.start(user, 'erc20.transfer', PLAIN('200'))
+    await env.chain.request({ method: 'anvil_dropAllTransactions', params: [] } as never)
+    await env.chain.setAutomine(true)
+    const p0 = d.attempts(id)[0]!.proposal
+    await mineAt(env, '6', 1)
+    const p1 = { ...p0, attempt: 1, ...bid('8', '1.2') }
+    d.signed(p1, await env.signer.propose(p1))
+    await mineAt(env, '10', 1)
+    const p2 = { ...p0, attempt: 2, ...bid('12', '1.4') }
+    await env.signer.propose(p2)
+    d.unsigned(p2)
+    assert.deepEqual(d.attempts(id).map((a) => a.raw !== null), [true, true, false], '前提')
+    const cold = privateKeyToAccount(generatePrivateKey())
+    await env.signer.authorizeDestination(await env.authorization(cold))
+    await mineAt(env, '35')
+    for (let i = 0; i < 12 && (await env.signer.settle(id)).status !== 'settled'; i++) {
+      await d.step()
+      await mineAt(env, '35')
+      await sleep(60)
+    }
+    assert.equal(await env.tokenBalance(env.plain, cold.address), PLAIN('200'))
+    assert.equal(await env.tokenBalance(env.plain, env.cold.address), 0n)
+  })
+
+  for (const { label, settledFirst } of [{ label: '手续费被重组带走而挂起', settledFirst: false }, { label: '旧版先结算、随后被深重组撤销', settledFirst: true }]) {
+    test(`R38 基线（${driver}）：新一版没存下签名时，${label}，仍会重新归集`, async (t) => {
+      const env = await setup(t, { policy })
+      await env.send(env.relayer, parseEther('5'))
+      const user = env.user('half')
+      await env.call(env.plain, 'mint', [user.address, PLAIN('200')])
+      await mineAt(env, '2')
+      let snapshot = await env.chain.snapshot()
+      await env.send(user.address, parseEther('0.005'))
+      await mineAt(env, '2')
+      if (settledFirst) snapshot = await env.chain.snapshot()
+      const d = await drive(t, env, driver)
+      await env.chain.setAutomine(false)
+      const id = await d.start(user, 'erc20.transfer', PLAIN('200'))
+      const p1 = { ...d.attempts(id)[0]!.proposal, attempt: 1, ...bid('6', '1.2') }
+      await env.signer.propose(p1)
+      d.unsigned(p1)
+      if (settledFirst) {
+        await env.chain.setAutomine(true)
+        await mineAt(env, '2')
+        await d.step()
+      }
+      await fork(env, snapshot)
+      await mineAt(env, '2', CONFIRMATIONS + 6)
+      if (!settledFirst) assert.equal((await env.signer.settle(id)).status, 'suspended', '前提')
+      for (let i = 0; i < 15 && (await env.tokenBalance(env.plain, env.cold.address)) === 0n; i++) {
+        await d.step()
+        await mineAt(env, '2')
+        await sleep(60)
+      }
+      assert.equal(await env.tokenBalance(env.plain, env.cold.address), PLAIN('200'))
+      await env.signer.settle(id)
+      assert.equal((await plainStatus(env)).unverified, '0')
+    })
+  }
+}

@@ -27,7 +27,7 @@ Commit `37e604a` is **not production-ready** and must not handle real funds. The
 - **Generation tool**: Claude Code
 - **Initial prompt**: Verbatim Part A1 specification, appending only `"使用typescript"` at the end
 - **Original output commit**: [`37e604ac841b25f7003c99c43afc02d48f7c23f2`](https://github.com/kratosbackup/HashKey-demo/tree/37e604ac841b25f7003c99c43afc02d48f7c23f2) (local read-only snapshot at [audit/a1-baseline/](audit/a1-baseline/); never modified—`a282221` only added the draft report and `test/audit-poc/`)
-- **Full AI trajectory**: See [AI_LOG.md](AI_LOG.md) and [ai-log/](ai-log/) for the unedited session logs and manifest.
+- **Full AI trajectory**: See [AI_LOG.md](AI_LOG.md) and [ai-log/](ai-log/) for the privacy-redacted session logs and manifest.
 
 ## Verification Status
 

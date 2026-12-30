@@ -1,28 +1,14 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { test } from 'node:test'
-import { createWalletClient, http, parseEther, parseGwei, zeroAddress, type Address, type Hex } from 'viem'
+import { createWalletClient, encodeFunctionData, http, parseEther, parseGwei, parseTransaction, zeroAddress, type Address, type Hex } from 'viem'
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
 import { foundry } from 'viem/chains'
 import type { Proposal } from '../../src/shared/protocol.ts'
 import { referencePolicy } from '../../src/sim/world.ts'
 import { CONFIRMATIONS, setup, type Env } from '../harness.ts'
-import { compileSolidity } from './hardening-helpers.ts'
+import { compileSolidity, MULTICALL_SOL, NOISY_SOL } from './hardening-helpers.ts'
 import { PLAIN, USD } from './support.ts'
-
-/** 转账诚实，但谁都能让它发任意 Transfer 日志；drain 不留日志地拿走余额。 */
-const NOISY_SOL = `
-pragma solidity ^0.8.20;
-contract Noisy {
-    mapping(address => uint256) public balanceOf;
-    event Transfer(address indexed from, address indexed to, uint256 value);
-    function mint(address to, uint256 v) external { balanceOf[to] += v; emit Transfer(address(0), to, v); }
-    function fake(address from, address to, uint256 v) external { emit Transfer(from, to, v); }
-    function drain(address from, uint256 v) external { balanceOf[from] -= v; balanceOf[address(0xdead)] += v; }
-    function transfer(address to, uint256 v) external returns (bool) {
-        balanceOf[msg.sender] -= v; balanceOf[to] += v; emit Transfer(msg.sender, to, v); return true;
-    }
-}`
 
 type User = ReturnType<Env['user']>
 const isPaused = async (env: Env, token: Address) => (await env.signer.status()).tokens.find((x) => x.address === token)!.paused
@@ -30,18 +16,20 @@ const isPaused = async (env: Env, token: Address) => (await env.signer.status())
 async function scene(t: Parameters<typeof setup>[0]) {
   const env = await setup(t, { policy: (base) => referencePolicy(base, { guards: { cooldownSeconds: 0 } }) })
   const { abi, runtime } = compileSolidity(NOISY_SOL, 'Noisy')
-  await env.chain.setCode({ address: env.plain, bytecode: runtime })
+  for (const address of [env.usd, env.plain]) await env.chain.setCode({ address, bytecode: runtime })
   const payer = createWalletClient({ account: privateKeyToAccount(generatePrivateKey()), chain: foundry, transport: http(env.rpcUrl) })
   await env.send(payer.account.address, parseEther('1'))
+  await env.send(env.relayer, parseEther('5'))
   const user = env.user('honest')
   await env.call(env.plain, 'mint', [user.address, PLAIN('200')], 0n, abi)
   await env.send(user.address, parseEther('0.05'))
   await env.call(env.plain, 'mint', [payer.account.address, PLAIN('50')], 0n, abi)
+  await env.call(env.usd, 'mint', [payer.account.address, USD('50')], 0n, abi)
   await env.mine(CONFIRMATIONS + 1)
-  const by = (functionName: string, ...args: unknown[]) => () => payer.writeContract({
-    address: env.plain, abi, functionName, args, gas: 200_000n, maxFeePerGas: parseGwei('20'), maxPriorityFeePerGas: parseGwei('5'),
+  const on = (address: Address) => (functionName: string, ...args: unknown[]) => () => payer.writeContract({
+    address, abi, functionName, args, gas: 200_000n, maxFeePerGas: parseGwei('20'), maxPriorityFeePerGas: parseGwei('5'),
   } as never)
-  return { env, user, bystander: env.user('bystander').address, payer: payer.account.address, by }
+  return { env, abi, user, bystander: env.user('bystander').address, payer: payer.account.address, by: on(env.plain), byUsd: on(env.usd) }
 }
 
 const sweep = (env: Env, user: User, over: Partial<Proposal> = {}): Proposal => ({
@@ -70,6 +58,7 @@ for (const { label, attack: build } of [
   { label: '冒充付款地址多付给冷地址', attack: ({ env, user, by }: Scene) => [by('fake', user.address, env.cold.address, 1n)] },
   { label: '冒充另一个充值地址付给冷地址', attack: ({ env, bystander, by }: Scene) => [by('fake', bystander, env.cold.address, 1n)] },
   { label: '冒充另一个充值地址付给付款地址', attack: ({ user, bystander, by }: Scene) => [by('fake', bystander, user.address, 1n)] },
+  { label: '成对的假入账与假出账', attack: ({ env, user, payer, by }: Scene) => [by('fake', payer, user.address, 1n), by('fake', user.address, payer, 1n)] },
   { label: '冒充付款地址付给外人', attack: ({ user, by }: Scene) => [by('fake', user.address, other, PLAIN('5'))] },
 ]) {
   test(`R36-L1-01：归集同块里的假入账日志（${label}）不能熔断诚实代币`, async (t) => {
@@ -90,7 +79,9 @@ for (const { label, attack: build } of [
 for (const { label, paused, sends } of [
   { label: '假日志不能熔断诚实代币', paused: false, sends: (s: Scene) => [s.by('fake', s.payer, s.user.address, 1n), s.by('fake', zeroAddress, s.user.address, 1n)] },
   { label: '冒充冷地址或另一个充值地址也不能熔断', paused: false, sends: (s: Scene) => [s.by('fake', s.env.cold.address, s.user.address, 1n), s.by('fake', s.bystander, s.user.address, 1n)] },
+  { label: '成对的假入账与假出账也不能熔断', paused: false, sends: (s: Scene) => [s.by('fake', s.payer, s.user.address, PLAIN('200')), s.by('fake', s.user.address, s.payer, PLAIN('200'))] },
   { label: '外人真付的入账被同块静默盗走，仍要熔断', paused: true, sends: (s: Scene) => [s.by('transfer', s.user.address, PLAIN('50')), s.by('drain', s.user.address, PLAIN('50'))] },
+  { label: '盗走之外再补一条假出账日志打掩护，仍要熔断', paused: true, sends: (s: Scene) => [s.by('transfer', s.user.address, PLAIN('50')), s.by('drain', s.user.address, PLAIN('50')), s.by('fake', s.user.address, s.payer, PLAIN('50'))] },
 ]) {
   test(`R36-L1-01（区间守恒）：签发之后付给充值地址的入账，${label}`, async (t) => {
     const s = await scene(t)
@@ -152,3 +143,72 @@ test('R36-L2-F4：与父区块同秒的区块里，无关交易读 block.timesta
   assert.equal((await env.signer.settle(p.id)).status, 'settled')
   assert.equal(await isPaused(env, env.usd), false)
 })
+
+/** 把提案的授权交给外人提交：任何人都能抢先执行一份 EIP-3009 授权。 */
+const authorized = (raw: Hex): Hex => parseTransaction(raw).data!
+const relayed = (env: Env, user: User, amount: bigint, over: Partial<Proposal> = {}): Proposal =>
+  sweep(env, user, { method: 'erc3009.transferWithAuthorization', asset: env.usd, amount: amount.toString(), ...over })
+
+for (const { label, paused, extra } of [
+  { label: '成对的 1 个最小单位假日志不能熔断诚实代币', paused: false, extra: (s: Scene) => [s.byUsd('fake', s.payer, s.user.address, 1n), s.byUsd('fake', s.user.address, s.payer, 1n)] },
+  { label: '真实入账被同块静默盗走，再用假出账日志掩护，仍要熔断', paused: true, extra: (s: Scene) => [s.byUsd('transfer', s.user.address, USD('50')), s.byUsd('drain', s.user.address, USD('50')), s.byUsd('fake', s.user.address, s.payer, USD('50'))] },
+]) {
+  test(`R38-L1-F1/L2-F1（EIP-3009）：归集上链之后、结算之前的区块里，${label}`, async (t) => {
+    const s = await scene(t)
+    const { env, user } = s
+    await env.call(env.usd, 'mint', [user.address, USD('200')])
+    await env.mine(CONFIRMATIONS + 1)
+    const p = relayed(env, user, USD('200'))
+    await env.wait(await env.chain.sendRawTransaction({ serializedTransaction: (await env.signer.propose(p)).raw }))
+    await together(env, ...extra(s))
+    await env.mine(CONFIRMATIONS + 1)
+    assert.equal(await env.tokenBalance(env.usd, env.cold.address), USD('200'), '前提：冷地址全额到账')
+    assert.equal((await env.signer.settle(p.id)).status, 'settled')
+    assert.equal(await isPaused(env, env.usd), paused)
+  })
+}
+
+test('R38-L1-F1（签发侧）：成对的假入账与假出账不能挡住已终结的本金；外部真付又被同块盗走的，仍然不算本金', async (t) => {
+  const { env, user, payer, by } = await scene(t)
+  await together(env, by('fake', payer, user.address, PLAIN('200')), by('fake', user.address, payer, PLAIN('200')))
+  await env.signer.propose(sweep(env, user))
+  const victim = env.user('masked')
+  await env.call(env.plain, 'mint', [victim.address, PLAIN('150')])
+  await env.send(victim.address, parseEther('0.05'))
+  await env.mine(CONFIRMATIONS + 1)
+  await together(env, by('transfer', victim.address, PLAIN('50')), by('fake', victim.address, payer, PLAIN('50')))
+  await assert.rejects(env.signer.propose(sweep(env, victim)), { code: 'INSUFFICIENT_BALANCE' })
+  await env.signer.propose(sweep(env, victim, { amount: PLAIN('150').toString() }))
+})
+
+for (const fakeFirst of [true, false]) {
+  test(`R38-L1-F3：冷地址轮换后，外人把旧冷地址的假日志与真授权打包进同一笔交易（假日志在${fakeFirst ? '前' : '后'}），不能认错去向而熔断诚实代币`, async (t) => {
+    const { env, abi } = await scene(t)
+    const batcher = compileSolidity(MULTICALL_SOL, 'Batcher')
+    const at = (await env.wait(await env.chain.deployContract({ abi: batcher.abi, bytecode: batcher.bytecode, args: [] } as never))).contractAddress!
+    const [u1, u2] = [env.user('rotated'), env.user('sibling')]
+    for (const u of [u1, u2]) await env.call(env.usd, 'mint', [u.address, USD('100')])
+    await env.mine(CONFIRMATIONS + 1)
+    const p1 = relayed(env, u1, USD('100'))
+    await env.signer.propose(p1)
+    const next = privateKeyToAccount(generatePrivateKey())
+    await env.signer.authorizeDestination(await env.authorization(next))
+    const moved = { ...p1, attempt: 1, destination: next.address, maxFeePerGas: parseGwei('6').toString(), maxPriorityFeePerGas: parseGwei('1.2').toString() }
+    const first = authorized((await env.signer.propose(moved)).raw)
+    const p2 = relayed(env, u2, USD('100'), { destination: next.address })
+    const second = authorized((await env.signer.propose(p2)).raw)
+    const fake = encodeFunctionData({ abi, functionName: 'fake', args: [u1.address, env.cold.address, USD('100')] })
+    const courier = createWalletClient({ account: privateKeyToAccount(generatePrivateKey()), chain: foundry, transport: http(env.rpcUrl) })
+    await env.send(courier.account.address, parseEther('1'))
+    const fees = { gas: 500_000n, maxFeePerGas: parseGwei('20'), maxPriorityFeePerGas: parseGwei('5') }
+    await together(env,
+      () => courier.writeContract({ address: at, abi: batcher.abi, functionName: 'run', args: [env.usd, fakeFirst ? [fake, first] : [first, fake]], ...fees } as never),
+      () => env.chain.sendTransaction({ to: env.usd, data: second, ...fees }),
+    )
+    await env.mine(CONFIRMATIONS + 1)
+    assert.equal(await env.tokenBalance(env.usd, next.address), USD('200'), '前提：两笔都全额到达新冷地址')
+    await env.signer.settle(p2.id)
+    await env.signer.settle(p1.id)
+    assert.equal(await isPaused(env, env.usd), false)
+  })
+}

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { test } from 'node:test'
-import { createWalletClient, encodeFunctionData, getAddress, http, parseEther, parseGwei, parseTransaction, zeroAddress, type Address, type Hex } from 'viem'
+import { createWalletClient, encodeFunctionData, getAddress, http, numberToHex, parseEther, parseGwei, parseTransaction, zeroAddress, type Address, type Hex } from 'viem'
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
 import { foundry } from 'viem/chains'
 import type { Proposal } from '../../src/shared/protocol.ts'
@@ -536,8 +536,8 @@ test('R37-L2-F3：重放区块与随后的探针块都沿用原区块的 blob ba
     () => env.chain.sendRawTransaction({ serializedTransaction: raw }),
     () => env.chain.sendTransaction({ to: user.address, value: 1n, maxFeePerGas: parseGwei('4'), maxPriorityFeePerGas: parseGwei('0.5') }))
   const overrides: { blobBaseFee?: Hex }[] = []
-  await signerBehindProxy(t, env, async (method, [body]) => {
-    if (method === 'eth_feeHistory') return { result: { oldestBlock: '0x1', baseFeePerGas: ['0x1', '0x1'], gasUsedRatio: [0], baseFeePerBlobGas: ['0x7b', '0x7b'], blobGasUsedRatio: [0] } }
+  await signerBehindProxy(t, env, async (method, [body, at]) => {
+    if (method === 'eth_feeHistory') return { result: { oldestBlock: at, baseFeePerGas: ['0x1', '0x1'], gasUsedRatio: [0], baseFeePerBlobGas: ['0x7b', '0x7b'], blobGasUsedRatio: [0] } }
     if (method !== 'eth_simulateV1') return
     overrides.push(...(body as { blockStateCalls: { blockOverrides?: object }[] }).blockStateCalls.map((b) => b.blockOverrides ?? {}))
   })
@@ -545,4 +545,59 @@ test('R37-L2-F3：重放区块与随后的探针块都沿用原区块的 blob ba
   const replays = overrides.filter((o) => 'prevRandao' in o || 'time' in o || 'number' in o)
   assert.ok(replays.length >= 2, '前提：确实做过重放')
   assert.deepEqual([...new Set(replays.map((o) => o.blobBaseFee))], ['0x7b'])
+})
+
+for (const { label, answer } of [
+  { label: '答 0', answer: (at: Hex) => ({ oldestBlock: at, baseFeePerBlobGas: ['0x0', '0x0'] }) },
+  { label: '答的是别的区块', answer: () => ({ oldestBlock: '0x1', baseFeePerBlobGas: ['0x7b', '0x7b'] }) },
+]) {
+  test(`R38-L2-F3：节点对历史区块的 blob base fee ${label}时不采用，读 BLOBBASEFEE 的无关交易不会因此让诚实代币误熔断`, async (t) => {
+    const env = await setup(t, { policy })
+    await env.send(env.relayer, parseEther('5'))
+    const { abi, bytecode } = compileSolidity(
+      'pragma solidity ^0.8.24; contract Observer { event Val(uint256 v); function blobFee() external { emit Val(block.blobbasefee); } }', 'Observer')
+    const observer = (await env.wait(await env.chain.deployContract({ abi, bytecode, args: [] } as never))).contractAddress!
+    const user = env.user('blob-zero')
+    await env.call(env.usd, 'mint', [user.address, USD('100')])
+    await env.mine(CONFIRMATIONS + 1)
+    const p = sweep(env, user, env.usd, USD('100'))
+    const { raw } = await env.signer.propose(p)
+    await together(env,
+      () => env.chain.sendRawTransaction({ serializedTransaction: raw }),
+      () => env.chain.writeContract({ address: observer, abi, functionName: 'blobFee', args: [], maxFeePerGas: parseGwei('4'), maxPriorityFeePerGas: parseGwei('0.5') } as never))
+    await signerBehindProxy(t, env, async (method, [, at]) => {
+      if (method === 'eth_feeHistory') return { result: { baseFeePerGas: ['0x1', '0x1'], gasUsedRatio: [0], blobGasUsedRatio: [0], ...answer(at as Hex) } }
+    })
+    assert.equal((await env.signer.settle(p.id)).status, 'settled')
+    assert.equal(await isPaused(env, env.usd), false)
+  })
+}
+
+test('R38-L2 基线：拥堵的 blob 区块（blob base fee > 1）里混有 Type-3 交易，重放仍与真实结果一致', async (t) => {
+  const env = await setup(t, { policy })
+  await env.send(env.relayer, parseEther('5'))
+  const sender = outsider(env).account.address
+  await env.send(sender, parseEther('10'))
+  await env.chain.request({ method: 'anvil_impersonateAccount', params: [sender] } as never)
+  const user = env.user('pectra')
+  await env.call(env.usd, 'mint', [user.address, USD('100')])
+  const blobs = (fill: string) => Array.from({ length: 6 }, (_, i) => `0x01${String(i + 1).padStart(62, fill)}`)
+  const blobTx = (fill: string, tip = '0x3b9aca00') => () => env.chain.request({
+    method: 'eth_sendTransaction',
+    params: [{ from: sender, to: sender, gas: '0x30000', maxFeePerGas: '0x2540be400', maxPriorityFeePerGas: tip, maxFeePerBlobGas: '0x3b9aca00', blobVersionedHashes: blobs(fill) }],
+  } as never)
+  await env.chain.setAutomine(false)
+  for (let i = 0; i < 15; i++) {
+    for (const fill of ['a', 'b']) await blobTx(fill)()
+    await env.mine(1)
+  }
+  const p = sweep(env, user, env.usd, USD('100'))
+  const { raw, hash } = await env.signer.propose(p)
+  await together(env, blobTx('a', '0x77359400'), () => env.chain.sendRawTransaction({ serializedTransaction: raw }))
+  const { blockHash, blockNumber } = await env.chain.getTransactionReceipt({ hash })
+  const block = await env.chain.getBlock({ blockHash })
+  const { baseFeePerBlobGas } = await env.chain.request({ method: 'eth_feeHistory', params: ['0x1', numberToHex(blockNumber), []] } as never) as { baseFeePerBlobGas: Hex[] }
+  assert.ok(block.transactions.length === 2 && BigInt(baseFeePerBlobGas[0]!) > 1n, '前提：同块且 blob 拥堵')
+  assert.equal((await env.signer.settle(p.id)).status, 'settled')
+  assert.equal(await isPaused(env, env.usd), false)
 })

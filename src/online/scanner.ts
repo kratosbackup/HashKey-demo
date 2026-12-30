@@ -1,5 +1,5 @@
 import { getAddress, zeroAddress, type Address, type Hash, type Hex, type TransactionReceipt } from 'viem'
-import { erc20Abi, isTransportError, mapLimit, receiptRollupFee, type Client } from '../shared/chain.ts'
+import { erc20Abi, isTransportError, mapLimit, receiptCost, type Client } from '../shared/chain.ts'
 import { alert, errorMessage, log } from '../shared/log.ts'
 import type { Asset, SignerStatus } from '../shared/protocol.ts'
 import type { Config } from './config.ts'
@@ -46,11 +46,12 @@ export class Scanner {
     this.#relayer = signer.relayer.toLowerCase()
   }
 
-  /** 从游标扫到 final（含）。 */
+  /** 从游标扫到 final（含）；链太短、还没有终结区块时 final 为负。 */
   async scan(final: number): Promise<void> {
-    // 重组后新分叉可能还没长过游标，此时没有新块可扫，也必须先发现并回滚，否则会拿旧账本去比新分叉的余额
+    // 重组后新分叉可能还没长过游标，甚至短到没有终结区块，此时没有新块可扫，也必须先发现并回滚，否则会拿旧账本去比新分叉的余额
     const known = this.#store.cursor()
-    if (known && (await this.#hashAt(known.number)) !== known.hash) await this.#rollback()
+    if (known && !(await this.#onChain(known))) await this.#rollback()
+    if (final < 0) return
     let cursor = this.#store.cursor() ?? (await this.#initCursor(final))
     for (let batch = 0; batch < MAX_BATCHES && cursor.number < final; batch++) {
       const first = cursor.number + 1
@@ -525,14 +526,15 @@ export class Scanner {
     return true
   }
 
-  /** 区块不存在时抛错：可能只是节点落后，等它追上，不能当作重组。 */
-  #hashAt(number: number): Promise<Hash> {
-    return this.#sources.agree(`区块 ${number}`, async (c) => (await c.getBlock({ blockNumber: BigInt(number) })).hash)
+  /** 该区块是否仍在主链上。只有部分节点落后时抛错等它追上；全部节点的链头都低于它，才算新分叉更短。 */
+  async #onChain({ number, hash }: BlockRef): Promise<boolean> {
+    return (await this.#sources.blockHash(number)) === hash
   }
 
   async #initCursor(final: number): Promise<BlockRef> {
     const number = this.#config.startBlock === undefined ? final : Math.min(final, Math.max(this.#config.startBlock - 1, 0))
-    const hash = await this.#hashAt(number)
+    const hash = await this.#sources.blockHash(number)
+    if (!hash) throw new Error('初始化游标期间发生重组，稍后重试')
     this.#store.commit([{ number, hash }], [], new Set())
     log.info('初始化扫块游标', { block: number })
     return { number, hash }
@@ -540,7 +542,7 @@ export class Scanner {
 
   async #rollback(): Promise<void> {
     for (const known of this.#store.recentBlocks()) {
-      if ((await this.#hashAt(known.number)) !== known.hash) continue
+      if (!(await this.#onChain(known))) continue
       const orphaned = this.#store.rollbackTo(known.number)
       alert('reorg', '重组越过了最终性边界，已回滚', { ancestor: known.number, orphanedDeposits: orphaned })
       return
@@ -580,10 +582,8 @@ export class Scanner {
       for (const t of nativeTransfers(traces[i]!)) record(tx.hash, t.position, 'native', t.from, t.to, t.value)
       const sender = targets.get(tx.from.toLowerCase())
       if (sender !== undefined) {
-        const receipt = await receiptOf(tx.hash)
-        const fee = receipt.gasUsed * receipt.effectiveGasPrice + receiptRollupFee(receipt)
         movements.push({
-          txHash: tx.hash, position: 'fee', index: sender, asset: 'native', kind: 'fee', delta: -fee,
+          txHash: tx.hash, position: 'fee', index: sender, asset: 'native', kind: 'fee', delta: -receiptCost(await receiptOf(tx.hash)),
           counterparty: zeroAddress, blockNumber: number, blockHash: block.hash,
         })
       }

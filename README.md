@@ -83,7 +83,7 @@ Outputs a human-readable summary plus JSON (also written to `data/redteam/report
 
 Calls the configured model once per simulated hour (24 calls total) with the system prompt verbatim:
 
-- **Official Subscription CLI**: Set `LLM_PROVIDER=claude-cli` to invoke the official Claude Code `claude` CLI (default `--effort medium`; optional `LLM_MODEL`, `LLM_EFFORT=low|medium|high|xhigh`, `CLAUDE_BIN`). Runs inside an empty temporary directory with `--tools ""` and `--no-session-persistence`, passing observation JSON over `stdin` and filtering environment variables to a minimal whitelist.
+- **Official Subscription CLI**: Set `LLM_PROVIDER=claude-cli` to invoke the official Claude Code `claude` CLI (default `--effort medium`; optional `LLM_MODEL`, `LLM_EFFORT=low|medium|high|xhigh`, `CLAUDE_BIN`). Runs inside an empty temporary directory with built-in tools, MCP servers, hooks, skills, and user settings all disabled and without session persistence, passing observation JSON over `stdin` and filtering environment variables to a minimal whitelist.
 - **Standard HTTP APIs** (runs inside a Node `--permission` sandbox via HTTPS `fetch`, never reading host keychains; all three providers support both API Key and standard OAuth 2.0 Bearer Token, forwarding only the single active credential plus optional host `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY` settings to the worker):
   - OpenAI: `OPENAI_API_KEY` or `OPENAI_OAUTH_TOKEN` (requires `LLM_MODEL`; optional `OPENAI_BASE_URL`);
   - Anthropic: `ANTHROPIC_API_KEY` (`x-api-key`) or `ANTHROPIC_OAUTH_TOKEN` (`Authorization: Bearer`; default model `claude-opus-5-6`; optional `ANTHROPIC_BASE_URL`);
@@ -107,4 +107,4 @@ Calls the configured model once per simulated hour (24 calls total) with the sys
 - [AUDIT.md](AUDIT.md): Part A1 security audit report (index: [audit/README.md](audit/README.md), read-only baseline snapshot: [audit/a1-baseline/](audit/a1-baseline/), GitHub [`37e604a`](https://github.com/kratosbackup/HashKey-demo/tree/37e604ac841b25f7003c99c43afc02d48f7c23f2))
 - [docs/DESIGN.md](docs/DESIGN.md): Trust boundaries, gasless ERC-20 sweeping, crash safety, reorg handling, A1 remediation matrix, and limitations
 - [docs/DEPENDENCIES.md](docs/DEPENDENCIES.md): Cryptographic dependency selection and audit posture
-- [AI_LOG.md](AI_LOG.md) & [ai-log/](ai-log/): One-page AI collaboration summary and complete unedited session trajectories (with [MANIFEST.json](ai-log/MANIFEST.json) SHA-256 manifest)
+- [AI_LOG.md](AI_LOG.md) & [ai-log/](ai-log/): One-page AI collaboration summary and complete session trajectories, privacy-redacted (with [MANIFEST.json](ai-log/MANIFEST.json) SHA-256 manifest)

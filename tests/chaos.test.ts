@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { test, type TestContext } from 'node:test'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { parseEther, parseGwei, parseTransaction, parseUnits, type Address } from 'viem'
+import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
 import { listenLocal, readJson } from '../src/shared/http.ts'
 import { Rejection, SignerClient, type Proposal } from '../src/shared/protocol.ts'
 import { exchange } from '../src/x402/client.ts'
@@ -129,4 +130,68 @@ test('两个资源同时争抢最后一份 x402 预算，只签出一笔，链�
   await m.pass(15)
   assert.equal(await m.settled(), 3)
   assert.ok((await signer.status()).x402!.resources.every((r) => !r.suspended))
+})
+
+test('生产级叠加混沌：冷地址轮换、费用先超限再回落、第二节点先断线后撒谎、签名机被杀、充值被深重组，最后全部归到新冷地址', async (t) => {
+  const env = await setup(t, {
+    policy: (base) => ({
+      ...base,
+      limits: { ...base.limits, maxPriorityFeePerGasGwei: '2', maxFeeBaseMultiplier: 3, maxFeeBaseBufferGwei: '20' },
+      guards: { ...base.guards, clock: 'chain' },
+    }),
+  })
+  await env.send(env.relayer, parseEther('5'))
+  let fault: 'none' | 'down' | 'lying' = 'none'
+  const second = await listenLocal(async (req, res) => {
+    const body = await readJson(req, 1_000_000) as { method: string }
+    if (fault === 'down') return void res.writeHead(503).end()
+    const reply = await (await fetch(env.rpcUrl, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })).json() as { result?: unknown }
+    if (fault === 'lying' && body.method === 'eth_getBalance') reply.result = '0xdeadbeef'
+    res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(reply))
+  })
+  t.after(second.close)
+  const mineAt = async (gwei: string, blocks: number) => {
+    for (let i = 0; i < blocks; i++) {
+      await env.chain.setNextBlockBaseFeePerGas({ baseFeePerGas: parseGwei(gwei) })
+      await env.mine(1)
+    }
+  }
+  const service = await env.online({ rpcUrls: [env.rpcUrl, second.url], stuckAfterMs: 50 })
+  const [a, b, c] = [env.user('usd'), env.user('plain'), env.user('eth')]
+  await env.call(env.usd, 'mint', [a.address, usd('300')])
+  await env.call(env.plain, 'mint', [b.address, parseEther('300')])
+  await env.send(b.address, parseEther('0.005'))
+  await env.send(c.address, parseEther('0.5'))
+  await mineAt('2', CONFIRMATIONS + 1)
+  const funded = await env.chain.snapshot()
+  await env.chain.setAutomine(false)
+  await service.tick()
+  assert.equal(env.store.operations('open').length, 3, '前提：三种资产都已签出')
+  await env.chain.request({ method: 'anvil_dropAllTransactions', params: [] } as never)
+  await env.chain.setAutomine(true)
+
+  const cold = privateKeyToAccount(generatePrivateKey())
+  await env.signer.authorizeDestination(await env.authorization(cold))
+  await mineAt('65', 2)
+  for (fault of ['down', 'lying'] as const) await service.tick()
+  await env.processes.signer.kill9()
+  await service.tick()
+  await env.restartSigner()
+  await env.chain.revert({ id: funded })
+  await mineAt('65', 2)
+  await service.tick()
+  fault = 'none'
+  await env.call(env.usd, 'mint', [a.address, usd('200')])
+  await mineAt('2', CONFIRMATIONS + 2)
+  const done = async () => env.store.operations().every((o) => o.status === 'settled' || o.status === 'failed')
+    && (await env.tokenBalance(env.usd, cold.address)) === usd('500') && (await env.tokenBalance(env.plain, cold.address)) === parseEther('300')
+  for (let i = 0; i < 30 && !(await done()); i++) {
+    await service.tick()
+    await mineAt('2', 1)
+    await sleep(60)
+  }
+  assert.ok(await done(), JSON.stringify(env.store.operations().map((o) => [o.method, o.index, o.status])))
+  assert.ok((await env.balance(cold.address)) > parseEther('0.49'))
+  const retired = env.cold.address
+  assert.deepEqual([await env.tokenBalance(env.usd, retired), await env.tokenBalance(env.plain, retired), await env.balance(retired)], [0n, 0n, 0n])
 })
