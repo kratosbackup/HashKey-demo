@@ -17,6 +17,7 @@ import {
   isContractFault,
   isTransportError,
   LOCAL_CHAIN_ID,
+  nonceCleanupCost,
   pinnedTo,
   rollupFee,
   type Client,
@@ -40,7 +41,7 @@ import { transferTypedData } from '../shared/x402.ts'
 import { Clock } from './clock.ts'
 import type { Keystore } from './keystore.ts'
 import { tokenValue, type Policy, type TokenPolicy } from './policy.ts'
-import { authorizationExpiry, authorizationUsed, sameAddress, Settler } from './settlement.ts'
+import { authorizationExpiry, authorizationUsed, loggedDeposits, sameAddress, Settler, undeployed } from './settlement.ts'
 import type { FaultKind, Operation, Signature, SignerStore } from './store.ts'
 import { X402Guard } from './x402-guard.ts'
 
@@ -546,14 +547,15 @@ export class SignerEngine {
   }
 
   /** 核对链上余额并构造交易；calldata 只可能来自这里的几个分支。 */
-  async #draft({ snap, p, method, token, existing, source, recipient, amount, fees, nonceCleanup, cleanupTopUp }: Admitted): Promise<Draft> {
+  async #draft({ snap, p, method, token, existing, source, recipient, nonce, amount, fees, nonceCleanup, cleanupTopUp }: Admitted): Promise<Draft> {
     const { gas } = this.#policy.limits
     const { chain } = snap
     const basis = { authNonce: null, startBlock: Number(snap.number), startBlockHash: snap.hash, startFinalBlock: null, finalBalance: null }
     if (method === 'native.transfer') {
       const sourceBalance = await chain.getBalance({ address: source.address })
       // 清理交易连最低手续费都付不起时，必须在预演之前就报余额不足：提案方据此改走补气
-      if (sourceBalance < (nonceCleanup ? CANCEL_GAS * fees.maxFeePerGas : amount)) throw new Rejection('INSUFFICIENT_BALANCE', '原生币余额不足')
+      const needed = nonceCleanup ? await nonceCleanupCost(chain, recipient, nonce, fees) : amount
+      if (sourceBalance < needed) throw new Rejection('INSUFFICIENT_BALANCE', '原生币余额不足')
       // 手续费从余额里扣，估算阶段用 1 wei
       return { basis: { ...basis, sourceBalance }, account: source, call: { to: recipient, value: amount === 0n ? 0n : 1n, data: '0x' }, gasCap: gas.native }
     }
@@ -565,7 +567,7 @@ export class SignerEngine {
     if (method === 'gas.topUp') {
       return { basis: { ...basis, sourceBalance }, account: this.#keys.relayer, call: { to: recipient, value: 0n, data: '0x' }, gasCap: gas.topUp }
     }
-    const final = existing ? null : await this.#finalBasis(snap, token!, source.address)
+    const final = existing ? null : await this.#finalBasis(snap, token!, source.address, sourceBalance)
     if (method === 'erc20.transfer') {
       return { basis: { ...basis, ...final, sourceBalance }, account: source, call: transferCall(token!, recipient, amount), gasCap: gas.erc20 }
     }
@@ -593,15 +595,20 @@ export class SignerEngine {
   /**
    * 已终结区块上的余额。签发所在的区块若被重组，结算时的守恒核对只能从这里起算；
    * 而到那时标准全节点往往已裁剪这段状态，所以签发时就读出来一并落盘。
+   * 当前余额必须能由它加上有日志的入账解释：否则那部分余额在结算时不可见，被静默盗走也查不出来。
    */
-  async #finalBasis(snap: Snapshot, token: TokenPolicy, owner: Address): Promise<Pick<Basis, 'startFinalBlock' | 'finalBalance'>> {
+  async #finalBasis(snap: Snapshot, token: TokenPolicy, owner: Address, balance: bigint): Promise<Pick<Basis, 'startFinalBlock' | 'finalBalance'>> {
     const startFinalBlock = Math.max(0, Math.min(Number(snap.number), await finalHeight(this.#client, this.#policy.finality)))
-    const finalBalance = await this.#client.readContract({
-      address: token.address, abi: erc20Abi, functionName: 'balanceOf', args: [owner], blockNumber: BigInt(startFinalBlock),
+    const blockNumber = BigInt(startFinalBlock)
+    const finalBalance = await undeployed(this.#client, token.address, blockNumber) ? 0n : await this.#client.readContract({
+      address: token.address, abi: erc20Abi, functionName: 'balanceOf', args: [owner], blockNumber,
     }).catch((err: unknown) => {
       if (isTransportError(err)) throw err
-      return null // 尚未部署、合约故障或历史不可用：留给结算时重读并归因
+      return null
     })
+    if (finalBalance === null || finalBalance + (await loggedDeposits(this.#client, token.address, owner, blockNumber + 1n, snap.number)) < balance) {
+      throw new Rejection('INSUFFICIENT_BALANCE', '余额中有尚未终结、也没有 Transfer 日志可查的部分，等它终结后再归集')
+    }
     return { startFinalBlock, finalBalance }
   }
 

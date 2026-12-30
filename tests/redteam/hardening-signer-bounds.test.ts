@@ -3026,23 +3026,22 @@ test('R29-F5 / RT29-02：兄弟操作的自取消签名不能解释同块到账�
   assert.equal(await lab.paused(), true)
 })
 
-test('R29-F4：浅重组退回安全祖先块时余额读取被合约回滚，结算不抛 INTERNAL 而是立即熔断', async (t) => {
+test('R29-F4：终结高度上余额不可读时拒绝签发；签发后重组退回那一块，结算不抛 INTERNAL 而是立即熔断', async (t) => {
   const lab = await settlementLab(t)
   const { env } = lab
   const amount = USD('200')
   const user = await lab.funded('anchor', amount)
-  await lab.act('setUnreadable', user.address, true) // 这一块恰好是重组后的安全祖先
+  await lab.act('setUnreadable', user.address, true)
   await lab.act('setUnreadable', user.address, false)
-  await env.mine(CONFIRMATIONS - 2)
+  await env.mine(CONFIRMATIONS - 1) // 此刻的终结高度恰好是不可读的那一块
+  await rejects(lab.sweep(user.index, amount), 'INSUFFICIENT_BALANCE')
+  assert.equal(await lab.paused(), false)
   const snapshot = await env.chain.snapshot()
   await env.mine(1)
   const op = await lab.sweep(user.index, amount)
 
   await env.chain.revert({ id: snapshot })
-  await env.chain.increaseTime({ seconds: 10 })
-  await env.mine(1)
-  await lab.sameBlock(op.raw)
-  assert.equal((await env.signer.settle(op.id)).status, 'settled', '冷地址确已足额收到')
+  assert.equal((await env.signer.settle(op.id)).status, 'pending')
   assert.equal(await lab.paused(), true)
 })
 
@@ -3563,5 +3562,79 @@ test('R32-F6：共用授权 nonce 的操作链上至多执行一笔，敞口按�
   await lab.sameBlock(second.raw)
   assert.equal((await env.signer.settle(second.id)).status, 'settled')
   assert.equal((await env.signer.settle(first.id)).status, 'failed')
+  assert.equal(await lab.paused(), false)
+})
+
+// ---- R33 ----
+
+test('R33-F1：余额中没有 Transfer 日志、又未终结的部分不可签发；终结后签发，浅重组掩护的静默盗币首笔熔断', async (t) => {
+  const lab = await settlementLab(t)
+  const { env } = lab
+  const amount = USD('500')
+  const [unlogged, mixed] = [env.user('u0'), await lab.funded('u1', amount)]
+  await lab.act('mint', lab.outsider.address, amount * 2n)
+  await lab.act('setSilent', lab.outsider.address, true)
+  for (const user of [unlogged, mixed]) {
+    await env.wait(await env.chain.sendRawTransaction({ serializedTransaction: await lab.callFrom(lab.outsider, lab.transfer(user.address, amount)) }))
+  }
+  // 混有等额的有日志充值也不行：盗走一半后，剩下的一半会替它遮掩
+  for (const user of [unlogged, mixed]) await rejects(lab.sweep(user.index, amount), 'INSUFFICIENT_BALANCE')
+  assert.equal(await lab.paused(), false)
+
+  await lab.act('setBehavior', unlogged.address, EVIL_MUTE)
+  await env.mine(CONFIRMATIONS)
+  const fork = await env.chain.snapshot()
+  await env.mine(1)
+  const op = await lab.sweep(unlogged.index, amount)
+  await env.chain.revert({ id: fork })
+  await env.chain.increaseTime({ seconds: 7 })
+  const [stolen] = await lab.sameBlock(await lab.callFrom(lab.outsider, parseTransaction(op.raw).data!))
+  assert.equal(stolen!.status, 'success')
+  assert.equal(await env.tokenBalance(env.usd, unlogged.address), 0n, '攻击确实发生')
+  assert.equal((await lab.sameBlock(op.raw))[0]!.status, 'reverted')
+  await env.chain.increaseTime({ seconds: 3600 })
+  await env.mine(CONFIRMATIONS + 1)
+  assert.equal((await env.signer.settle(op.id)).status, 'failed')
+  assert.equal(await lab.paused(), true)
+})
+
+test('R33-F2：授权归给兄弟操作时，它的 relayer nonce 未被消费就保持未决，继续占住 nonce 与预算，并可自取消', async (t) => {
+  const lab = await settlementLab(t, { evil: false })
+  const { env } = lab
+  const nonceOf = (op: { raw: Hex }) => parseTransaction(op.raw).nonce ?? 0
+  const row = (id: string) => {
+    const db = new DatabaseSync(env.paths.signerDb, { readOnly: true })
+    const found = db.prepare('SELECT status, settled_hash, concluded_at FROM operations JOIN guard_operations ON operation_id = id WHERE id = ?').get(id)
+    db.close()
+    return { ...found }
+  }
+  const fork = await env.chain.snapshot()
+  const first = await suspendedRelay(lab, 'u0', USD('300'))
+  const second = await lab.sweep(first.index, USD('200'))
+  assert.deepEqual([first, second].map(nonceOf), [0, 1])
+
+  // 重组撤回 first 的回滚交易，它的授权随后由外部账户抢先提交
+  await env.chain.revert({ id: fork })
+  await env.chain.increaseTime({ seconds: 10 })
+  await lab.funded('u0', USD('300'))
+  const [taken] = await lab.sameBlock(await lab.callFrom(lab.outsider, parseTransaction(first.raw).data!))
+  assert.equal(taken!.status, 'success')
+  assert.equal(await env.chain.getTransactionCount({ address: env.relayer }), 0, '测试前提：relayer 的 nonce 0 仍空着')
+
+  assert.equal((await env.signer.settle(second.id)).status, 'pending')
+  assert.deepEqual(row(first.id), { status: 'reorged', settled_hash: null, concluded_at: null })
+  const third = await lab.sweep((await lab.funded('u1', USD('100'))).index, USD('100'))
+  assert.equal(nonceOf(third), 2)
+
+  const { raw: _, ...proposal } = first
+  const cancel = await env.signer.propose({
+    ...proposal, attempt: 1, maxFeePerGas: parseGwei('5.75').toString(), maxPriorityFeePerGas: parseGwei('1.2').toString(),
+  })
+  assert.deepEqual([nonceOf(cancel), parseTransaction(cancel.raw).to?.toLowerCase()], [0, env.relayer.toLowerCase()])
+  await lab.sameBlock(cancel.raw, second.raw, third.raw)
+  // nonce 一旦消费，同一条归属路径照常结案
+  assert.equal((await env.signer.settle(second.id)).status, 'failed')
+  assert.deepEqual([row(first.id).status, row(first.id).settled_hash], ['settled', taken!.transactionHash])
+  assert.equal((await env.signer.settle(third.id)).status, 'settled')
   assert.equal(await lab.paused(), false)
 })

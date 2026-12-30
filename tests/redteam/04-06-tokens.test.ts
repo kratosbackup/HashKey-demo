@@ -111,6 +111,9 @@ test('用例 6b：rebase 改变余额后，签名机拒绝过期提案，且 Onl
   await rejects(env.signer.propose(plainSweep(world, 0, { amount: PLAIN('200').toString() })), 'INSUFFICIENT_BALANCE')
   await signAndMine(world, plainSweep(world, 0, { amount: PLAIN('150').toString() }))
   await world.edge('rebase', [2n, 1n])
+  // rebase 没有 Transfer 日志：凭空多出的余额要等终结后才肯签
+  await rejects(env.signer.propose(plainSweep(world, 1, { amount: PLAIN('300').toString() })), 'INSUFFICIENT_BALANCE')
+  await world.mine(4)
   await signAndMine(world, plainSweep(world, 1, { amount: PLAIN('300').toString() }))
   assert.equal(await env.tokenBalance(env.plain, world.users[1]!.address), 0n)
   assert.equal(await paused(world, env.plain), false)

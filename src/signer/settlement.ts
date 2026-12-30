@@ -81,6 +81,23 @@ export function authorizationUsed(client: Client, token: Address, from: Address,
   })
 }
 
+/** 区间内有 Transfer 日志可查的入账总额；自转不算。签发前与结算时必须用同一口径，否则没有日志的入账会成为盗币的掩护。 */
+export async function loggedDeposits(client: Client, token: Address, owner: Address, fromBlock: bigint, toBlock: bigint): Promise<bigint> {
+  if (fromBlock > toBlock) return 0n
+  const logs = await client.getContractEvents({ address: token, abi: erc20Abi, eventName: 'Transfer', args: { to: owner }, fromBlock, toBlock, strict: true })
+  return logs.reduce((total, l) => (sameAddress(l.args.from, owner) ? total : total + l.args.value), 0n)
+}
+
+/** 只有节点明确回答「该块没有代码」才算未部署；读取失败留给后续余额查询分类。 */
+export async function undeployed(client: Client, token: Address, blockNumber: bigint): Promise<boolean> {
+  try {
+    const code = await client.getCode({ address: token, blockNumber })
+    return code === undefined || code === '0x'
+  } catch {
+    return false
+  }
+}
+
 /** 交易里 EIP-3009 授权的失效时间；不是该类交易时返回 null。 */
 export function authorizationExpiry(raw: Hex): bigint | null {
   const { data } = parseTransaction(raw)
@@ -169,8 +186,7 @@ export class Settler {
       return this.#delivered(op, sig, receipt, final)
     }
 
-    const mined = await this.#client.getTransactionCount({ address: op.sender, blockNumber: BigInt(final) })
-    if (mined > op.nonce) return this.#undelivered(op, signatures, final, 'nonce 被其他交易占用')
+    if (await this.#nonceMined(op)) return this.#undelivered(op, signatures, final, 'nonce 被其他交易占用')
 
     // relayer 的 nonce 还没被消费，本系统签出的交易就仍可能上链：外部抢跑只触发核查与熔断，
     // 绝不提前结案，否则会提前释放 nonce（INV-6）和 24 小时预算（c >= mine_time）。
@@ -181,6 +197,11 @@ export class Settler {
       })
     }
     return { status: (await this.#executable(op, signatures)) ? 'pending' : 'suspended' }
+  }
+
+  /** 该操作的 nonce 在最终块是否已被消费。没有消费之前，它的任何签名都仍可能上链。 */
+  async #nonceMined(op: Operation): Promise<boolean> {
+    return (await this.#client.getTransactionCount({ address: op.sender, blockNumber: this.#anchor.number })) > op.nonce
   }
 
   /** 自己签出的交易执行成功：核对到账，再核对充值地址没有被多扣。 */
@@ -493,12 +514,13 @@ export class Settler {
     const base = await this.#baseline(op, token, upTo)
     const now = await this.#balance(token, from, BigInt(upTo))
     if (upTo <= base.block) return now < base.balance
-    const range = { address: token, fromBlock: BigInt(base.block + 1), toBlock: BigInt(upTo), strict: true } as const
-    const [deposits, authorizations] = await Promise.all([
-      this.#client.getContractEvents({ ...range, abi: erc20Abi, eventName: 'Transfer', args: { to: from } }),
-      op.authNonce ? this.#client.getContractEvents({ ...range, abi: eip3009Abi, eventName: 'AuthorizationUsed', args: { authorizer: from } }) : [],
+    const range = { fromBlock: BigInt(base.block + 1), toBlock: BigInt(upTo) }
+    const [incoming, authorizations] = await Promise.all([
+      loggedDeposits(this.#client, token, from, range.fromBlock, range.toBlock),
+      op.authNonce
+        ? this.#client.getContractEvents({ ...range, address: token, abi: eip3009Abi, eventName: 'AuthorizationUsed', args: { authorizer: from }, strict: true })
+        : [],
     ])
-    const incoming = deposits.reduce((total, l) => (sameAddress(l.args.from, from) ? total : total + l.args.value), 0n)
     const inRange = (r: TransactionReceipt) => Number(r.blockNumber) > base.block && Number(r.blockNumber) <= upTo
 
     let explained = delivery && inRange(delivery.receipt) ? delivery.sig.amount : 0n
@@ -534,22 +556,12 @@ export class Settler {
       ? { block: op.startFinalBlock ?? Math.max(0, op.startBlock - this.#policy.finality.confirmations), balance: op.finalBalance }
       : { block: op.startBlock, balance: op.sourceBalance < op.amount ? null : op.sourceBalance }
     const block = Math.min(recorded.block, upTo)
-    if (await this.#undeployed(token, BigInt(block))) return { block, balance: 0n }
+    if (await undeployed(this.#client, token, BigInt(block))) return { block, balance: 0n }
     try {
       return { block, balance: await this.#balance(token, from, BigInt(block)) }
     } catch (err) {
       if (err instanceof TokenFault || isTransportError(err) || recorded.balance === null || block !== recorded.block) throw err
       return { block, balance: recorded.balance }
-    }
-  }
-
-  /** 只有节点明确回答「该块没有代码」才算未部署；读取失败留给后续余额查询分类。 */
-  async #undeployed(token: Address, blockNumber: bigint): Promise<boolean> {
-    try {
-      const code = await this.#client.getCode({ address: token, blockNumber })
-      return code === undefined || code === '0x'
-    } catch {
-      return false
     }
   }
 
@@ -640,8 +652,11 @@ export class Settler {
         await this.#settled(other, delivery)
         await this.#verifySenderConservation(other, final, delivery)
         await this.#verifySenderConservation(op, final)
+        const mined = await this.#nonceMined(other)
         await this.#requireAnchor()
-        if (other.status !== 'settled') this.#store.conclude(other.id, 'settled', receipt.transactionHash, await this.#clock.now())
+        // 与主路径同一条规则：nonce 未被消费就保持未决，继续占住 nonce 与 24 小时预算，并允许自取消
+        if (!mined) this.#store.reopen(other)
+        else if (other.status !== 'settled') this.#store.conclude(other.id, 'settled', receipt.transactionHash, await this.#clock.now())
         return claimed
       }
       await this.#shortfall(op, `not-received:${op.id}`, '交易成功但收款地址没有收到对应金额', { hash: receipt.transactionHash })

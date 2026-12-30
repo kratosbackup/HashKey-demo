@@ -145,6 +145,7 @@ test('C2-3 幂等：同一请求无论重试、崩溃还是断线，都只有一
   await m.env.mine(CONFIRMATIONS + 1)
   assert.equal((await m.env.signer.x402Settle(id)).status, 'settled')
   await rejects(m.authorize(id), 'ALREADY_PAID')
+  await m.env.signer.x402Delivered(id)
   assert.equal(await m.settled(), 1)
 
   // 第一次连接中断后，客户端用同一份授权重试

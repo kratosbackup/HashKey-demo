@@ -156,15 +156,16 @@ export async function rollupFee(
 
 /**
  * 回执里 gasUsed * effectiveGasPrice 之外实际扣掉的费用：OP Stack 的 L1 数据费与 operator fee；其他链为 0。
- * operator fee 只以系数形式出现在回执里，Jovian 升级（以 daFootprintGasScalar 为标志）起换算公式不同；存款类交易不收。
+ * operator fee 只以系数形式出现在回执里，Jovian 升级起换算公式不同，以 daFootprintGasScalar 非零为标志；存款类交易不收。
  */
 export function receiptRollupFee(receipt: TransactionReceipt): bigint {
   const r = receipt as unknown as Record<'type' | 'l1Fee' | 'operatorFee' | 'operatorFeeScalar' | 'operatorFeeConstant' | 'daFootprintGasScalar', Hex | bigint | null | undefined>
   if (r.type === '0x7e' || (r.type as string) === 'deposit') return 0n
-  const [l1Fee, scalar, constant] = [r.l1Fee, r.operatorFeeScalar, r.operatorFeeConstant].map((v) => BigInt(v ?? 0)) as [bigint, bigint, bigint]
+  const [l1Fee, scalar, constant, daScalar] = [r.l1Fee, r.operatorFeeScalar, r.operatorFeeConstant, r.daFootprintGasScalar]
+    .map((v) => (v == null || v === '0x' ? 0n : BigInt(v))) as [bigint, bigint, bigint, bigint]
   if (r.operatorFee != null) return l1Fee + BigInt(r.operatorFee)
   const scaled = receipt.gasUsed * scalar
-  return l1Fee + (r.daFootprintGasScalar != null ? scaled * 100n : scaled / 1_000_000n) + constant
+  return l1Fee + (daScalar > 0n ? scaled * 100n : scaled / 1_000_000n) + constant
 }
 
 /** 只为消费 nonce 的 0 值转账的完整成本，含 OP Stack 的 L1 费用。 */

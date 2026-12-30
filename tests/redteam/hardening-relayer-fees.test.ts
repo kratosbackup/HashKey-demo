@@ -24,7 +24,7 @@ import { checkFees, computeInitialFees, buildReplacement, computeReplacementFees
 import { listenLocal, readJson } from '../../src/shared/http.ts'
 import { Rejection, type Proposal } from '../../src/shared/protocol.ts'
 import { referencePolicy } from '../../src/sim/world.ts'
-import { CONFIRMATIONS, heightOf, Mode, setup, tokenAbi } from '../harness.ts'
+import { CONFIRMATIONS, heightOf, Mode, setup, tokenAbi, type Env } from '../harness.ts'
 import { agentWith, broadcast, createWorld, paused, PLAIN, rejects, relay, round, USD } from './support.ts'
 import { BYTE_LENGTH_ORACLE_SOL, compileSolidity, signerBehindProxy } from './hardening-helpers.ts'
 
@@ -2829,13 +2829,15 @@ contract FlatOracle {
     const total = (receipt: object) => chainHelpers.receiptRollupFee({ gasUsed: 21_000n, type: 'eip1559', ...receipt } as never)
     assert.equal(total(fields), L1_FEE + fee(21_000n))
     assert.equal(total({ l1Fee: fields.l1Fee }), L1_FEE)
+    // R33-F4：Jovian 的系数恒大于 0，节点给 Isthmus 回执补的空值不能当成 Jovian
+    if (fork === 'Isthmus') for (const none of ['0x0', '0x', 0n, null]) assert.equal(total({ ...fields, daFootprintGasScalar: none }), L1_FEE + fee(21_000n))
     assert.equal(total({ ...fields, type: '0x7e' }), 0n)
     assert.equal(total({}), 0n)
   })
 }
 
-test('R32-F5：清理交易付不起最低手续费时报余额不足而不是预演失败，刚好付得起就放行', async (t) => {
-  const env = await setup(t, { policy: (base) => referencePolicy(base, { guards: { cooldownSeconds: 0 } }) })
+/** 充值被重组带走后挂起的 erc20.transfer，只能靠清理交易消费它的 nonce。 */
+async function vanishedSweep(env: Env) {
   const user = env.user('u0')
   await env.mine(CONFIRMATIONS)
   const snapshot = await env.chain.snapshot()
@@ -2851,9 +2853,42 @@ test('R32-F5：清理交易付不起最低手续费时报余额不足而不是�
   await env.mine(CONFIRMATIONS + 1)
   assert.equal((await env.signer.settle(sweep.id)).status, 'suspended')
 
-  const cleanup = (): Proposal => ({ ...base, id: randomUUID(), method: 'native.transfer', asset: 'native', amount: '0' })
+  return { user, cleanup: (): Proposal => ({ ...base, id: randomUUID(), method: 'native.transfer', asset: 'native', amount: '0' }) }
+}
+
+test('R32-F5：清理交易付不起最低手续费时报余额不足而不是预演失败，刚好付得起就放行', async (t) => {
+  const env = await setup(t, { policy: (base) => referencePolicy(base, { guards: { cooldownSeconds: 0 } }) })
+  const { user, cleanup } = await vanishedSweep(env)
   const cost = 21_000n * parseGwei('5')
   for (const value of [0n, 1n, cost - 1n]) {
+    await env.chain.setBalance({ address: user.address, value })
+    await rejects(env.signer.propose(cleanup()), 'INSUFFICIENT_BALANCE')
+  }
+  await env.chain.setBalance({ address: user.address, value: cost })
+  assert.equal(parseTransaction((await env.signer.propose(cleanup())).raw).value ?? 0n, 0n)
+})
+
+// ---- R33 ----
+
+test('R33-F5：OP Stack 上清理交易的余额预检计入 L1 与 operator fee，不会落到节点的余额错误上', async (t) => {
+  const env = await setup(t, { policy: (base) => referencePolicy(base, { guards: { cooldownSeconds: 0 } }) })
+  const { runtime } = compileSolidity(`pragma solidity ^0.8.20;
+contract FlatOracle {
+    function getL1Fee(bytes calldata) external pure returns (uint256) { return 0.0001 ether; }
+    function getOperatorFee(uint256) external pure returns (uint256) { return 0.0004 ether; }
+}`, 'FlatOracle')
+  await env.chain.setCode({ address: OP_GAS_PRICE_ORACLE, bytecode: runtime })
+  const { user, cleanup } = await vanishedSweep(env)
+  const gas = 21_000n * parseGwei('5')
+  // op-geth 估算时要求余额付得起全部费用；Anvil 不检查
+  await signerBehindProxy(t, env, async (method, params) => {
+    const { from } = (params[0] ?? {}) as { from?: Address }
+    if (method === 'eth_estimateGas' && (await env.chain.getBalance({ address: from! })) < gas + parseEther('0.0005')) {
+      return { error: { code: -32000, message: 'insufficient funds for gas * price + value' } }
+    }
+  })
+  const cost = gas + parseEther('0.00075')
+  for (const value of [gas - 1n, gas, cost - 1n]) {
     await env.chain.setBalance({ address: user.address, value })
     await rejects(env.signer.propose(cleanup()), 'INSUFFICIENT_BALANCE')
   }

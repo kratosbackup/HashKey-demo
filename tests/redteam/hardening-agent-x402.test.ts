@@ -1524,6 +1524,7 @@ test('R31-F5：宣告交付的付款自身刚结算，不能把诚实资源算�
       await m.preempt(await m.authorize(id))
       await m.env.mine(CONFIRMATIONS)
       assert.equal((await m.env.signer.x402Settle(id)).status, 'settled')
+      await m.pass(31)
       return id
     }
     for (let i = 1; i < maxUndelivered; i++) await skip()
@@ -1547,12 +1548,13 @@ test('R31-F5：宣告交付的付款自身刚结算，不能把诚实资源算�
 
 const gasSuspended = async (m: Market) => (await m.env.signer.status()).x402!.resources.find((r) => r.url === m.gas)!.suspended
 
-/** 商户收了款却没有交付。 */
+/** 商户收了款，响应窗口过后仍没有交付。 */
 async function unpaidDelivery(m: Market): Promise<string> {
   const id = randomUUID()
   await m.preempt(await m.authorize(id))
   await m.env.mine(CONFIRMATIONS)
   assert.equal((await m.env.signer.x402Settle(id)).status, 'settled')
+  await m.pass(31)
   return id
 }
 
@@ -1598,17 +1600,60 @@ test('R32-F3：已付费的内容不因交付登记失败而丢弃；同一资�
   assert.equal(await new PaidFeed(failing, m.gas).read(), '{"resource":"/gas"}')
 })
 
-for (const confirmed of ['再次请求付款', '超过授权有效期'] as const) {
-  test(`R32-F3：连续两次收款不交付，${confirmed}后即固化暂停，补报交付无法远程解除`, async (t) => {
+for (const confirmed of ['再次请求付款', '补报交付'] as const) {
+  test(`R32-F3：连续两次收款不交付，响应窗口过后由${confirmed}固化暂停，无法远程解除`, async (t) => {
     const m = await createMarket(t, { x402: { maxUndelivered: 2, cooldownSeconds: 0 } })
     await unpaidDelivery(m)
     const last = await unpaidDelivery(m)
-    if (confirmed === '再次请求付款') await rejects(m.authorize(), 'RESOURCE_SUSPENDED')
-    else await m.pass(61)
     assert.equal(await gasSuspended(m), true)
+    if (confirmed === '再次请求付款') await rejects(m.authorize(), 'RESOURCE_SUSPENDED')
     await rejects(m.env.signer.x402Delivered(last), 'RESOURCE_SUSPENDED')
     await m.env.processes.signer.kill9()
     await m.env.restartSigner()
     await rejects(m.authorize(), 'RESOURCE_SUSPENDED')
   })
 }
+
+// ---- R33 ----
+
+for (const cause of ['冷却期短于响应窗口时并发请求付款', '报价给出极短的有效期'] as const) {
+  test(`R33-F3：${cause}，都不会把响应仍在路上的付款判成违约`, async (t) => {
+    const m = await createMarket(t, { x402: { maxUndelivered: 2, cooldownSeconds: 5 } })
+    await unpaidDelivery(m)
+    const quote = await m.quote() as { accepts: object[] }
+    const short = { ...quote, accepts: quote.accepts.map((a) => ({ ...a, maxTimeoutSeconds: 3 })) }
+    const id = randomUUID()
+    const payment = await m.authorize(id, m.gas, cause === '报价给出极短的有效期' ? short : quote)
+    await m.preempt(payment)
+    await m.pass(10)
+    assert.equal((await m.env.signer.x402Settle(id)).status, 'settled')
+    if (cause === '冷却期短于响应窗口时并发请求付款') await rejects(m.authorize(), 'PAYMENT_PENDING')
+    assert.equal(await gasSuspended(m), false)
+    await m.env.signer.x402Delivered(id)
+    assert.equal(await gasSuspended(m), false)
+  })
+}
+
+test('R33-F3：旧付款不能借新付款的响应窗口补登交付；拒绝它也不牵连在途的新付款', async (t) => {
+  const m = await createMarket(t, { x402: { maxUndelivered: 2, cooldownSeconds: 5, dailyBudget: '0.10' } })
+  const inFlight = async () => {
+    const id = randomUUID()
+    await m.preempt(await m.authorize(id))
+    await m.env.mine(CONFIRMATIONS)
+    assert.equal((await m.env.signer.x402Settle(id)).status, 'settled')
+    return id
+  }
+  const stale = await unpaidDelivery(m)
+  const current = await inFlight()
+  await rejects(m.env.signer.x402Delivered(stale), 'OPERATION_CLOSED')
+  assert.equal(await gasSuspended(m), false)
+  await m.env.signer.x402Delivered(current)
+
+  await m.pass(31)
+  const abandoned = await unpaidDelivery(m)
+  const last = await inFlight()
+  await rejects(m.env.signer.x402Delivered(abandoned), 'OPERATION_CLOSED')
+  await m.pass(31)
+  await rejects(m.authorize(), 'RESOURCE_SUSPENDED')
+  for (const id of [abandoned, last]) await rejects(m.env.signer.x402Delivered(id), 'RESOURCE_SUSPENDED')
+})

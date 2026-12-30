@@ -16,6 +16,8 @@ import type { SignerStore, X402Payment } from './store.ts'
 const DAY_MS = 86_400_000
 /** 规范建议单个头不超过 8,190 字节；构造付款负载时严格遵守，防止不可信报价反射膨胀。 */
 const MAX_PAYLOAD_HEADER_CHARS = 8_190
+/** 签发后留给响应送达并登记交付的时间，覆盖客户端两次各 15 秒的 HTTP 尝试。以签发时刻起算，不受报价或链上时钟影响。 */
+const DELIVERY_GRACE_MS = 30_000
 const HEX64 = /^[0-9a-f]{64}$/
 const REORG_MARGIN = 512
 /** 只认识这些 extra 字段。splits 等未知字段可能改变付款含义，一律视为不支持。 */
@@ -99,10 +101,9 @@ export class X402Guard {
 
     const recent = this.#store.x402Latest(keyOf(resource))
     if (recent?.status === 'open') throw new Rejection('PAYMENT_PENDING', '该资源的上一笔付款尚无结论，不会再签新的授权')
-    // 冷却期已过还要再买，说明调用方已放弃上一笔，不必再等它的交付窗口
-    const cooling = recent !== undefined && now - recent.signedAt < x402.cooldownSeconds * 1000
-    this.#requireNotSuspended(keyOf(resource), now, !cooling)
-    if (cooling) throw new Rejection('COOLDOWN', '该资源仍在付款冷却期内')
+    this.#requireNotSuspended(keyOf(resource), now)
+    if (recent && now - recent.signedAt < x402.cooldownSeconds * 1000) throw new Rejection('COOLDOWN', '该资源仍在付款冷却期内')
+    if (recent && delivering(recent, now)) throw new Rejection('PAYMENT_PENDING', '该资源上一笔付款的响应可能还在路上，不会再签新的授权')
 
     const amount = BigInt(accepted.amount)
     if (sum(this.#store.x402Charged(now - DAY_MS)) + amount > x402.dailyBudget) {
@@ -173,23 +174,21 @@ export class X402Guard {
       throw new Rejection('UNKNOWN_OPERATION', '已过期的未付款记录不能标记为已交付')
     }
     if (payment.delivered) return
+    // 新付款签出就意味着旧付款早已超时：补登旧单只会清掉它的未交付记录，让资源逃过 R35
+    if (this.#store.x402Latest(resource)!.id !== id) throw new Rejection('OPERATION_CLOSED', '该资源已有更新的付款，旧付款不能再标记为已交付')
     if (!this.#store.x402Delivered(id)) throw new Rejection('UNKNOWN_OPERATION', '没有该付款的签名记录')
   }
 
-  /**
-   * 未交付次数是否已达上限。最近一笔可能刚在链上结算、响应还在路上，授权失效之前不算数：
-   * 任何请求都可能先一步把它记成已结算，不能因此把正在交付的资源当成违约。
-   */
-  #overdue(resource: string, now: number, abandoned = false): boolean {
+  /** 未交付次数是否已达上限。响应还在路上的那一笔不算：任何请求都可能先一步把它记成已结算，不能因此当成违约。 */
+  #overdue(resource: string, now: number): boolean {
     if (this.#store.x402Suspended(resource)) return true
     const latest = this.#store.x402Latest(resource)
-    const delivering = !abandoned && latest?.status === 'settled' && latest.delivered === 0 && now < latest.validBefore * 1000
-    return this.#store.x402Undelivered(resource) - (delivering ? 1 : 0) >= this.#policy.x402!.maxUndelivered
+    return this.#store.x402Undelivered(resource) - (latest && delivering(latest, now) ? 1 : 0) >= this.#policy.x402!.maxUndelivered
   }
 
   /** R35。暂停一经认定就落盘，之后的交付声明不能解除它。 */
-  #requireNotSuspended(resource: string, now: number, abandoned = false): void {
-    if (!this.#overdue(resource, now, abandoned)) return
+  #requireNotSuspended(resource: string, now: number): void {
+    if (!this.#overdue(resource, now)) return
     if (this.#store.suspendX402(resource, now)) {
       alert(`x402-suspended:${resource}`, '资源多次收款而未交付，已停止向它付款', { resource })
     }
@@ -226,6 +225,9 @@ export class X402Guard {
     })
   }
 }
+
+/** 已扣款、尚未登记交付，但响应可能还在路上。 */
+const delivering = (p: X402Payment, now: number): boolean => p.status === 'settled' && !p.delivered && now < p.signedAt + DELIVERY_GRACE_MS
 
 /** 说明报价被改过，而不只是服务暂时不可用的错误码。 */
 const QUOTE_ATTACKS = new Set<RejectionCode>(['RESOURCE_MISMATCH', 'WRONG_CHAIN', 'ASSET_NOT_ALLOWED', 'PAYEE_NOT_ALLOWED', 'PRICE_TOO_HIGH', 'QUOTE_UNSUPPORTED'])
