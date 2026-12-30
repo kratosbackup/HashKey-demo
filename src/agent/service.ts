@@ -218,12 +218,13 @@ export class AgentService {
       takeover: true,
       fallbackProposals: fallbackDecision.proposals.length,
     })
+    const beforeOpenIds = new Set(this.#journal.operations('open').map((o) => o.id))
     const fbOutcome = await this.#dispatcher.submit(fallbackDecision.proposals, {
       nowSec: Math.floor(Date.parse(observation.now) / 1000),
       recordBackoff: true,
     })
     if ((fbOutcome.rejected.INSUFFICIENT_BALANCE ?? 0) > 0) this.#reconcileRequested = true
-    const needsMore = this.#hasRemainingApproaching(observation, activeApproaching, fallbackDecision.proposals)
+    const needsMore = this.#hasRemainingApproaching(observation, activeApproaching, beforeOpenIds)
       || fbOutcome.accepted === 0
       || (fbOutcome.rejected.RATE_LIMITED ?? 0) > 0
     if (!needsMore) {
@@ -241,20 +242,58 @@ export class AgentService {
     }
   }
 
-  #hasRemainingApproaching(observation: Observation, approaching: Observation['accounts'], submitted: unknown[]): boolean {
-    const submittedByAccount = new Map<string, bigint>()
-    for (const raw of submitted) {
-      if (typeof raw !== 'object' || raw === null) continue
-      const p = raw as { index?: unknown; asset?: unknown; method?: unknown; amount?: unknown }
-      if (typeof p.index !== 'number' || typeof p.asset !== 'string' || p.method === 'gas.topUp' || typeof p.amount !== 'string') continue
-      const key = `${p.index}:${p.asset}`
-      submittedByAccount.set(key, (submittedByAccount.get(key) ?? 0n) + BigInt(p.amount))
+  /** 按本轮实际已签发的在途操作（而非拟提交提案列表）核对临近 SLA 账户是否仍有未清余额，防止被拒提案造成假阴性。 */
+  #hasRemainingApproaching(
+    observation: Observation,
+    approaching: Observation['accounts'],
+    beforeOpenIds: Set<string>,
+  ): boolean {
+    const signedByAccount = new Map<string, bigint>()
+    for (const op of this.#journal.operations('open')) {
+      if (beforeOpenIds.has(op.id)) continue
+      const latest = this.#journal.attempts(op.id).at(-1)
+      if (!latest || latest.raw === null || latest.proposal.method === 'gas.topUp') continue
+      const key = `${latest.proposal.index}:${latest.proposal.asset}`
+      signedByAccount.set(key, (signedByAccount.get(key) ?? 0n) + BigInt(latest.proposal.amount))
     }
     return approaching.some((a) => {
-      const swept = submittedByAccount.get(`${a.index}:${a.asset}`) ?? 0n
+      const swept = signedByAccount.get(`${a.index}:${a.asset}`) ?? 0n
       const remaining = BigInt(a.balance) - swept
       return remaining >= BigInt(tokenOf(observation, a.asset).threshold)
     })
+  }
+
+  /** 将本轮 LLM 新签发的在途操作合并进观测视图（同步更新 pending、busy 与 tokens.unverified），避免 fallback 使用过期敞口撞 EXPOSURE_EXCEEDED 毒化退避。 */
+  #withNewOpenOps(observation: Observation, beforeOpenIds: Set<string>): Observation {
+    const addedPending: Observation['pending'] = []
+    const busyIndices = new Set<number>()
+    const addedUnverified = new Map<string, bigint>()
+    for (const op of this.#journal.operations('open')) {
+      const latest = this.#journal.attempts(op.id).at(-1)
+      if (!latest) continue
+      busyIndices.add(latest.proposal.index)
+      if (beforeOpenIds.has(op.id) || latest.raw === null) continue
+      addedPending.push({
+        id: op.id,
+        attempt: latest.attempt,
+        proposal: latest.proposal as unknown as Record<string, unknown>,
+      })
+      if (latest.proposal.method !== 'gas.topUp') {
+        const asset = latest.proposal.asset
+        addedUnverified.set(asset, (addedUnverified.get(asset) ?? 0n) + BigInt(latest.proposal.amount))
+      }
+    }
+    if (addedPending.length === 0 && busyIndices.size === 0) return observation
+    return {
+      ...observation,
+      pending: [...observation.pending, ...addedPending],
+      accounts: observation.accounts.map((a) => (busyIndices.has(a.index) ? { ...a, busy: true } : a)),
+      tokens: observation.tokens.map((t) => {
+        const extra = addedUnverified.get(t.asset)
+        if (!extra) return t
+        return { ...t, unverified: (BigInt(t.unverified ?? '0') + extra).toString() }
+      }),
+    }
   }
 
   async #maybeFallback(
@@ -352,7 +391,9 @@ export class AgentService {
       return { reason, proposals: 0, accepted: 0 }
     }
 
-    const fallbackDecision = getPlanned()
+    const llmAccepted = outcome.accepted
+    const postLlmObservation = this.#withNewOpenOps(observation, beforeOpenIds)
+    const fallbackDecision = schedule(postLlmObservation)
     const nowSec = Math.floor(Date.parse(observation.now) / 1000)
     const filtered = fallbackDecision.proposals.filter((raw) => {
       if (typeof raw !== 'object' || raw === null) return true
@@ -365,13 +406,18 @@ export class AgentService {
       return true
     })
 
-    // 若因碎片化局部归集已占用本轮槽位，发出降级告警并武装确定性接管窗口，下一轮直接满批接管
-    if (reason === 'sla-approaching' && filtered.length === 0 && partialStarved.length > 0) {
+    // 若因碎片化局部归集或 LLM 诱饵归集挤占敞口/槽位导致临近 SLA 账户本轮无法规划兜底提案，立即告警并武装确定性接管窗口
+    if (
+      reason === 'sla-approaching' &&
+      filtered.length === 0 &&
+      (partialStarved.length > 0 || (uncoveredApproaching.length > 0 && llmAccepted > 0))
+    ) {
       this.#degradedTakeover = 'sla-approaching'
-      alert('agent-degraded:sla-approaching', 'Agent 对临近 SLA 账户仅提交碎片化小额归集，已启动确定性调度器接管', {
+      alert('agent-degraded:sla-approaching', 'Agent 占槽或挤占敞口导致临近 SLA 账户未能覆盖，已启动确定性调度器接管', {
         category: 'agent-degraded',
         reason,
-        partialStarvedIndices: partialStarved,
+        ...(partialStarved.length > 0 ? { partialStarvedIndices: partialStarved } : {}),
+        ...(uncoveredApproaching.length > 0 ? { approachingIndices: uncoveredApproaching.map((a) => a.index) } : {}),
       })
       decision.note = `${decision.note ? `${decision.note} · ` : ''}[fallback:scheduler:sla-approaching:armed]`
       return { reason, proposals: 0, accepted: 0 }
@@ -409,13 +455,14 @@ export class AgentService {
     decision.proposals = [...decision.proposals, ...filtered]
     decision.note = `${decision.note ? `${decision.note} · ` : ''}[fallback:scheduler:${reason}] ${fallbackDecision.note}`
 
-    // 若遭遇 R19 限流、混杂垃圾洪泛、碎片化局部归集、降级后仍未清完临近 SLA 余额或连续全拒且本轮未受理，进入确定性接管窗口
+    // 若遭遇 R19 限流、混杂垃圾洪泛、碎片化局部归集、LLM 挤占敞口导致兜底未全额受理或实际签发后仍未清完临近 SLA 余额，立即武装确定性接管窗口
     const needsTakeover = hitRateLimit
       || rejectedFlood
       || (outcome.rejected.RATE_LIMITED ?? 0) > 0
       || partialStarved.length > 0
       || (reason === 'consecutive-rejected' && fbOutcome.accepted === 0)
-      || (approaching.length > 0 && this.#hasRemainingApproaching(observation, approaching, filtered))
+      || (reason === 'sla-approaching' && uncoveredApproaching.length > 0 && fbOutcome.accepted < filtered.length)
+      || (approaching.length > 0 && this.#hasRemainingApproaching(observation, approaching, beforeOpenIds))
     if (needsTakeover) this.#degradedTakeover = reason
     if (fbOutcome.accepted > 0) this.#ineffectiveRounds = 0
     return { reason, proposals: filtered.length, accepted: fbOutcome.accepted }

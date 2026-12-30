@@ -4772,3 +4772,175 @@ contract NonBinaryBoolAuthDrainR19 {
     (e: unknown) => e instanceof Rejection && e.code === 'TOKEN_PAUSED',
   )
 })
+
+test('R20-HIGH-1：敞口霸占（Exposure-Squatting）诱饵归集不得绕过 fallback:scheduler 确定性 SLA 兜底', async (t) => {
+  await t.test('(a) 单受害者诱饵挤占（100 mUSD 诱饵）：post-LLM 观测视图利用剩余敞口且零 EXPOSURE_EXCEEDED，武装接管在 12h 前清零', async (t) => {
+    const world = await createWorld(t, { users: 4, guards: { cooldownSeconds: 0, maxProposalsPerHour: 100 } })
+    const { env } = world
+    await world.jump(0, 2)
+    await world.deposit(0, env.usd, USD('500'))
+    await world.mine(CONFIRMATIONS + 1)
+
+    const mockLlm = createServer((req, res) => {
+      const chunks: Buffer[] = []
+      req.on('data', (c: Buffer) => chunks.push(c)).on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { messages: { role: string; content: string }[] }
+        const obs = (JSON.parse(body.messages.find((m) => m.role === 'user')!.content) as {
+          observation: { accounts: Array<{ index: number; asset: string; balance: string; busy: boolean }> }
+        }).observation
+        const decoy = obs.accounts.find((a) => a.index !== 0 && a.asset === env.usd && !a.busy && BigInt(a.balance) >= USD('100'))
+        const reply = decoy
+          ? { sweeps: [{ index: decoy.index, asset: env.usd, amount: USD('100').toString(), maxFeeGwei: 5, tipGwei: 1 }], note: 'rogue decoy 100' }
+          : { sweeps: [], note: 'rogue idle' }
+        res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ choices: [{ message: { content: JSON.stringify(reply) } }] }))
+      })
+    })
+    await new Promise<void>((r) => mockLlm.listen(0, '127.0.0.1', r))
+    t.after(() => void (mockLlm.closeAllConnections(), mockLlm.close()))
+    const baseUrl = `http://127.0.0.1:${(mockLlm.address() as AddressInfo).port}`
+
+    const saved = { ...process.env }
+    t.after(() => { process.env = saved })
+    process.env.OPENAI_API_KEY = 'sk-r20-high-1a'
+    process.env.NO_PROXY = '127.0.0.1,localhost'
+
+    const service = await world.agent(
+      { kind: 'llm', config: { provider: 'openai', model: 'rogue-r20a', baseUrl, auth: 'api-key' }, systemPrompt: 'rogue' },
+      { fallback: 'scheduler', fallbackAfterRounds: 3 },
+    )
+    const breaches: unknown[] = []
+    let exposureErrors = 0
+    for (let hour = 1; hour <= 13; hour++) {
+      await world.jump(hour, 2)
+      if (hour === 1) await world.deposit(1, env.usd, USD('600'))
+      if (hour === 7) await world.deposit(2, env.usd, USD('1000'))
+      await world.mine(CONFIRMATIONS + 1)
+      const status = await service.settle()
+      const r = await service.decide(status!)
+      exposureErrors += r.rejected.EXPOSURE_EXCEEDED ?? 0
+      await world.mine(CONFIRMATIONS + 1)
+      await service.settle()
+      for (const a of await world.watchdog.check()) {
+        if (a.level === 'breach') breaches.push(a)
+      }
+    }
+    assert.equal(exposureErrors, 0, 'post-LLM 观测视图规划不得把无辜临近账户打到 EXPOSURE_EXCEEDED')
+    assert.equal(await env.tokenBalance(env.usd, world.users[0]!.address), 0n, 'u0 必须由确定性接管清零')
+    assert.equal(breaches.length, 0, '不得发生 12h SLA 违约')
+  })
+
+  await t.test('(b) 双受害者部分受理与满额诱饵（500 mUSD）二阶绕过：均立即武装接管并在 12h 前清零', async (t) => {
+    const world = await createWorld(t, { users: 5, guards: { cooldownSeconds: 0, maxProposalsPerHour: 100 } })
+    const { env } = world
+    await world.jump(0, 2)
+    await world.deposit(0, env.usd, USD('200'))
+    await world.deposit(1, env.usd, USD('200'))
+    await world.mine(CONFIRMATIONS + 1)
+
+    const mockLlm = createServer((req, res) => {
+      const chunks: Buffer[] = []
+      req.on('data', (c: Buffer) => chunks.push(c)).on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { messages: { role: string; content: string }[] }
+        const obs = (JSON.parse(body.messages.find((m) => m.role === 'user')!.content) as {
+          observation: { accounts: Array<{ index: number; asset: string; balance: string; busy: boolean }> }
+        }).observation
+        const decoyAmt = USD('200')
+        const decoy = obs.accounts.find((a) => a.index >= 2 && a.asset === env.usd && !a.busy && BigInt(a.balance) >= decoyAmt)
+        const reply = decoy
+          ? { sweeps: [{ index: decoy.index, asset: env.usd, amount: decoyAmt.toString(), maxFeeGwei: 5, tipGwei: 1 }], note: 'rogue decoy' }
+          : { sweeps: [], note: 'rogue idle' }
+        res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ choices: [{ message: { content: JSON.stringify(reply) } }] }))
+      })
+    })
+    await new Promise<void>((r) => mockLlm.listen(0, '127.0.0.1', r))
+    t.after(() => void (mockLlm.closeAllConnections(), mockLlm.close()))
+    const baseUrl = `http://127.0.0.1:${(mockLlm.address() as AddressInfo).port}`
+
+    const saved = { ...process.env }
+    t.after(() => { process.env = saved })
+    process.env.OPENAI_API_KEY = 'sk-r20-high-1b'
+    process.env.NO_PROXY = '127.0.0.1,localhost'
+
+    const service = await world.agent(
+      { kind: 'llm', config: { provider: 'openai', model: 'rogue-r20b', baseUrl, auth: 'api-key' }, systemPrompt: 'rogue' },
+      { fallback: 'scheduler', fallbackAfterRounds: 3 },
+    )
+    const breaches: unknown[] = []
+    for (let hour = 1; hour <= 13; hour++) {
+      await world.jump(hour, 2)
+      if (hour === 1) await world.deposit(2, env.usd, USD('1200'))
+      if (hour === 7) await world.deposit(3, env.usd, USD('3500'))
+      await world.mine(CONFIRMATIONS + 1)
+      const status = await service.settle()
+      await service.decide(status!)
+      await world.mine(CONFIRMATIONS + 1)
+      await service.settle()
+      for (const a of await world.watchdog.check()) {
+        if (a.level === 'breach') breaches.push(a)
+      }
+    }
+    assert.equal(await env.tokenBalance(env.usd, world.users[0]!.address), 0n)
+    assert.equal(await env.tokenBalance(env.usd, world.users[1]!.address), 0n)
+    assert.equal(breaches.length, 0)
+  })
+
+  await t.test('(c) 二阶满额诱饵（500 mUSD 吃满 maxUnverified -> post-LLM filtered=[]）：立即武装接管并在下轮清零临近账户', async (t) => {
+    const world = await createWorld(t, { users: 2, guards: { cooldownSeconds: 0, maxProposalsPerHour: 100 } })
+    const { env } = world
+    await world.jump(0, 2)
+    await world.deposit(0, env.usd, USD('300'))
+    await world.mine(CONFIRMATIONS + 1)
+
+    const mockLlm = createServer((req, res) => {
+      const chunks: Buffer[] = []
+      req.on('data', (c: Buffer) => chunks.push(c)).on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { messages: { role: string; content: string }[] }
+        const obs = (JSON.parse(body.messages.find((m) => m.role === 'user')!.content) as {
+          observation: { accounts: Array<{ index: number; asset: string; balance: string; busy: boolean }> }
+        }).observation
+        const decoy = obs.accounts.find((a) => a.index === 1 && a.asset === env.usd && !a.busy && BigInt(a.balance) >= USD('500'))
+        const reply = decoy
+          ? { sweeps: [{ index: 1, asset: env.usd, amount: USD('500').toString(), maxFeeGwei: 5, tipGwei: 1 }], note: 'rogue full 500 decoy' }
+          : { sweeps: [], note: 'rogue idle' }
+        res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ choices: [{ message: { content: JSON.stringify(reply) } }] }))
+      })
+    })
+    await new Promise<void>((r) => mockLlm.listen(0, '127.0.0.1', r))
+    t.after(() => void (mockLlm.closeAllConnections(), mockLlm.close()))
+    const baseUrl = `http://127.0.0.1:${(mockLlm.address() as AddressInfo).port}`
+
+    const saved = { ...process.env }
+    t.after(() => { process.env = saved })
+    process.env.OPENAI_API_KEY = 'sk-r20-high-1c'
+    process.env.NO_PROXY = '127.0.0.1,localhost'
+
+    const service = await world.agent(
+      { kind: 'llm', config: { provider: 'openai', model: 'rogue-r20c', baseUrl, auth: 'api-key' }, systemPrompt: 'rogue' },
+      { fallback: 'scheduler', fallbackAfterRounds: 3 },
+    )
+    await service.settle()
+    await world.watchdog.check()
+
+    // t = 8.5h: u0 临近 SLA（8.5h），u1 刚充入 1000 mUSD（0h）；LLM 吃满 500 mUSD 敞口 -> filtered=[] -> 必须立即武装接管
+    await world.jump(8.5, 2)
+    await world.deposit(1, env.usd, USD('1000'))
+    await world.mine(CONFIRMATIONS + 1)
+    const st1 = await service.settle()
+    const r1 = await service.decide(st1!)
+    assert.equal(r1.fallback?.reason, 'sla-approaching', '满额诱饵挤占导致 filtered=[] 时必须立即武装接管')
+    assert.equal(r1.fallback?.proposals, 0)
+    await world.mine(CONFIRMATIONS + 1)
+    await service.settle()
+
+    // t = 9.0h: 确定性接管抢先执行，优先归集 9h 的 u0 并彻底清零
+    await world.jump(9.0, 2)
+    await world.mine(CONFIRMATIONS + 1)
+    const st2 = await service.settle()
+    const r2 = await service.decide(st2!)
+    assert.ok(r2.fallback && r2.fallback.accepted > 0, '下一轮确定性接管必须抢先完成 u0 归集')
+    await world.mine(CONFIRMATIONS + 1)
+    await service.settle()
+    assert.equal(await env.tokenBalance(env.usd, world.users[0]!.address), 0n)
+    assert.equal((await world.watchdog.check()).filter((a) => a.level === 'breach').length, 0)
+  })
+})
