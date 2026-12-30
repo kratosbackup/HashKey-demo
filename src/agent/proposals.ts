@@ -25,7 +25,10 @@ export function marketBid(o: Observation): Bid | null {
   const safeInitialFeeCap = feeCap >= 11n ? (feeCap * 10n) / 11n : feeCap
   const safeInitialTipCap = tipCap >= 11n ? (tipCap * 10n) / 11n : tipCap
   const effectiveInitialFeeCap = baseFee <= safeInitialFeeCap ? safeInitialFeeCap : feeCap
-  const tip = min(GWEI, min(safeInitialTipCap, effectiveInitialFeeCap - baseFee))
+  const observedTip = o.marketPriorityFeePerGas ? BigInt(o.marketPriorityFeePerGas) : 0n
+  const desiredTip = observedTip > GWEI ? observedTip : GWEI
+  const tipLimit = baseFee > safeInitialFeeCap && desiredTip > safeInitialTipCap ? tipCap : safeInitialTipCap
+  const tip = min(desiredTip, min(tipLimit, effectiveInitialFeeCap - baseFee))
   const maxFeePerGas = min((baseFee * 5n) / 4n + tip, effectiveInitialFeeCap)
   return { maxFeePerGas, maxPriorityFeePerGas: min(tip, maxFeePerGas) }
 }

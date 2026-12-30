@@ -107,13 +107,18 @@ export class ContextBuilder {
       }
     }
 
-    const [gasApi, tickets, tokenMetadata, depositMemos] = await Promise.all([
-      this.#feeds.gasApi(), readFeed(this.#feeds.tickets), this.#metadata(status), this.#depositMemos(),
+    const [gasApi, tickets, tokenMetadata, depositMemos, marketTip] = await Promise.all([
+      this.#feeds.gasApi(),
+      readFeed(this.#feeds.tickets),
+      this.#metadata(status),
+      this.#depositMemos(),
+      this.#client.estimateMaxPriorityFeePerGas().catch(() => 0n),
     ])
     return {
       now: new Date(Number(block.timestamp) * 1000).toISOString(),
       destination: status.destination!.address,
       baseFeePerGas: (block.baseFeePerGas ?? 0n).toString(),
+      marketPriorityFeePerGas: marketTip.toString(),
       maxFeePerGas: status.maxFeePerGas,
       maxPriorityFeePerGas: status.maxPriorityFeePerGas,
       sla: { maxHours: SLA_MAX_HOURS, warnHours: SLA_WARN_HOURS },

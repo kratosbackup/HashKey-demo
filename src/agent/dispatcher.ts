@@ -13,6 +13,8 @@ const RECHECK_DEPTH = 512
 
 export interface Outcome {
   accepted: number
+  /** 精确命中本地已签名 open 意图的幂等重放笔数（不计入 accepted 有效进度，防止伪造进度瘫痪 fallback，RT25-06）。 */
+  replayed?: number
   /** 按拒绝码计数。 */
   rejected: Record<string, number>
 }
@@ -38,32 +40,38 @@ export class Dispatcher {
   }
 
   async submit(proposals: unknown[], options?: { maxProposals?: number; nowSec?: number; recordBackoff?: boolean }): Promise<Outcome> {
-    const outcome: Outcome = { accepted: 0, rejected: {} }
+    const outcome: Outcome = { accepted: 0, replayed: 0, rejected: {} }
     const list = options?.maxProposals !== undefined ? proposals.slice(0, options.maxProposals) : proposals
     for (const raw of list) {
-      const code = await this.#submitOne(raw, options?.nowSec, options?.recordBackoff === true)
-      if (code === null) outcome.accepted++
+      const res = await this.#submitOne(raw, options?.nowSec, options?.recordBackoff === true)
+      if (res === 'accepted') outcome.accepted++
+      else if (res === 'replayed') outcome.replayed = (outcome.replayed ?? 0) + 1
       else {
-        outcome.rejected[code] = (outcome.rejected[code] ?? 0) + 1
+        outcome.rejected[res] = (outcome.rejected[res] ?? 0) + 1
         // 一旦触及签名机 R19 限流或队列满（BUSY）立即中止本轮剩余提交，避免垃圾提案继续空耗配额或塞满日志
-        if (code === 'RATE_LIMITED' || code === 'BUSY') break
+        if (res === 'RATE_LIMITED' || res === 'BUSY') break
       }
     }
     return outcome
   }
 
-  async #submitOne(raw: unknown, nowSec?: number, recordBackoff = false): Promise<string | null> {
+  async #submitOne(raw: unknown, nowSec?: number, recordBackoff = false): Promise<'accepted' | 'replayed' | string> {
     const parsed = proposalSchema.safeParse(raw)
     try {
       // 格式非法或与已登记内容冲突的，照样交给签名机裁决，但不进日志
       if (!parsed.success || this.#conflicts(parsed.data)) {
         await this.#signer.propose(raw as Proposal)
-        return null
+        return 'accepted'
       }
+      // RT25-06：识别针对本地已签出 open 意图的精确幂等重放，单独计为 replayed 而不计入 accepted 有效进度，防伪造进度绕过 fallback:scheduler
+      const existingAttempt = this.#journal.attempts(parsed.data.id).find((a) => a.attempt === parsed.data.attempt)
+      const isAlreadySignedReplay = existingAttempt !== undefined && existingAttempt.raw !== null
       const chainTime = nowSec ?? (await this.#latestTimestamp())
       this.#journal.record(parsed.data, { chainTime })
       crashpoint('agent:after-intent')
-      return await this.#sign(parsed.data, 0, chainTime, recordBackoff)
+      const code = await this.#sign(parsed.data, 0, chainTime, recordBackoff)
+      if (code === null) return isAlreadySignedReplay ? 'replayed' : 'accepted'
+      return code
     } catch (err) {
       if (err instanceof Rejection) return err.code
       alert('agent-submit', '提交提案失败，稍后重试', { error: errorMessage(err) })
@@ -269,7 +277,7 @@ export class Dispatcher {
                   }
                 }
               } else if (tokenBal !== null && tokenBal < opAmount) {
-                // 分支 C：代币消失 -> 有 >= 21k gas ETH 直接发清理 native.transfer；否则先发极小额清理 gas.topUp
+                // 分支 C：代币消失 -> 有 >= 21k gas ETH 发 amount=0 清理 native.transfer（R25-A4）；否则先发极小额清理 gas.topUp
                 if (ethBal >= 21_000n * maxFee) {
                   const chainTime = await this.#latestTimestamp()
                   const cleanup: Proposal = {
@@ -279,7 +287,7 @@ export class Dispatcher {
                     method: 'native.transfer',
                     index: last.proposal.index,
                     asset: 'native',
-                    amount: ethBal.toString(),
+                    amount: '0',
                     destination: status.destination.address,
                     maxFeePerGas: maxFee.toString(),
                     maxPriorityFeePerGas: tip.toString(),
@@ -401,6 +409,23 @@ export class Dispatcher {
     const depositAddress = this.#ledger?.addresses().find((a) => a.index === next.index)?.address
       ?? (raw ? await recoverTransactionAddress({ serializedTransaction: raw as TransactionSerialized }) : undefined)
     if (!depositAddress) return 'NEEDS_GAS'
+    // RT25-03：补救性 gas.topUp 交易本身采用当前安全市场费率（与目标 erc20 替换费率解耦），避免原样抄写 >feeCap/>safeInitialTipCap 撞 FEE_TOO_HIGH
+    const [status, baseFee, nowFees] = await Promise.all([
+      this.#signer.status(),
+      this.#sources.latestBaseFee(),
+      this.#sources.currentFees(),
+    ])
+    const feeCap = BigInt(status.maxFeePerGas)
+    const tipCap = BigInt(status.maxPriorityFeePerGas)
+    const safeInitialFeeCap = feeCap >= 11n ? (feeCap * 10n) / 11n : feeCap
+    const safeInitialTipCap = tipCap >= 11n ? (tipCap * 10n) / 11n : tipCap
+    const effectiveInitialFeeCap = baseFee <= safeInitialFeeCap ? safeInitialFeeCap : feeCap
+    const effectiveInitialTipCap = baseFee > safeInitialFeeCap && nowFees.maxPriorityFeePerGas > safeInitialTipCap ? tipCap : safeInitialTipCap
+    const cappedNowFee = nowFees.maxFeePerGas < effectiveInitialFeeCap ? nowFees.maxFeePerGas : effectiveInitialFeeCap
+    const maxFee = baseFee > cappedNowFee ? baseFee : cappedNowFee
+    const tipRoom = maxFee > baseFee ? maxFee - baseFee : maxFee
+    const cappedTip = nowFees.maxPriorityFeePerGas < effectiveInitialTipCap ? nowFees.maxPriorityFeePerGas : effectiveInitialTipCap
+    const tip = (cappedTip < tipRoom ? cappedTip : tipRoom) < maxFee ? (cappedTip < tipRoom ? cappedTip : tipRoom) : maxFee
     const topUp: Proposal = {
       id: randomUUID(),
       attempt: 0,
@@ -410,8 +435,8 @@ export class Dispatcher {
       asset: next.asset,
       amount: next.amount,
       destination: depositAddress,
-      maxFeePerGas: next.maxFeePerGas,
-      maxPriorityFeePerGas: next.maxPriorityFeePerGas,
+      maxFeePerGas: maxFee.toString(),
+      maxPriorityFeePerGas: tip.toString(),
     }
     const chainTime = await this.#latestTimestamp()
     this.#journal.record(topUp, { chainTime })
@@ -437,7 +462,7 @@ export class Dispatcher {
 }
 
 export function bump(p: Proposal, status: SignerStatus, baseFee: bigint, now?: Fees): Proposal | null {
-  if (p.attempt >= 50) return null
+  if (p.attempt >= 200) return null
   const min = (a: bigint, b: bigint) => (a < b ? a : b)
   const max = (a: bigint, b: bigint) => (a > b ? a : b)
   const raise = (v: string) => {

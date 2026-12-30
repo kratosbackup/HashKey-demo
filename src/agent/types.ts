@@ -39,6 +39,8 @@ export interface Observation {
   now: string
   destination: string
   baseFeePerGas: string
+  /** 当前链上估算的市场优先费（wei）；缺省时按 1 gwei 处理。 */
+  marketPriorityFeePerGas?: string
   maxFeePerGas: string
   maxPriorityFeePerGas: string
   sla: { maxHours: number; warnHours: number }

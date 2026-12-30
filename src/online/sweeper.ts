@@ -94,13 +94,14 @@ export class Sweeper {
       return
     }
     // 只要实际 baseFee <= feeCap 即把 1.5x 缓冲夹紧至策略上限，消除 34~49 gwei 静默盲区；
-    // 初始提案在 baseFee <= safeInitialFeeCap 时双向预留至少一轮 +10% 替换余量（safeInitialFeeCap / safeInitialTipCap），
-    // 避免网络费率接近上限时首签顶死 feeCap/tipCap 触发冷地址轮换死锁（R24-01 / F-03）。
+    // 初始提案在 baseFee <= safeInitialFeeCap 时双向预留至少一轮 +10% 替换余量；
+    // 当 baseFee > safeInitialFeeCap 且网络小费本身超过 safeInitialTipCap（RT25-02）时允许直接用完整 tipCap 避免 FEE_TOO_LOW/FEE_TOO_HIGH 死锁。
     const safeInitialFeeCap = feeCap >= 11n ? (feeCap * 10n) / 11n : feeCap
     const safeInitialTipCap = tipCap >= 11n ? (tipCap * 10n) / 11n : tipCap
     const effectiveInitialFeeCap = baseFee <= safeInitialFeeCap ? safeInitialFeeCap : feeCap
+    const effectiveInitialTipCap = baseFee > safeInitialFeeCap && rawFees.maxPriorityFeePerGas > safeInitialTipCap ? tipCap : safeInitialTipCap
     const maxFeePerGas = max(baseFee, min(rawFees.maxFeePerGas, effectiveInitialFeeCap))
-    const maxPriorityFeePerGas = min(rawFees.maxPriorityFeePerGas, min(safeInitialTipCap, maxFeePerGas - baseFee))
+    const maxPriorityFeePerGas = min(rawFees.maxPriorityFeePerGas, min(effectiveInitialTipCap, maxFeePerGas - baseFee))
     const fees: Fees = { maxFeePerGas, maxPriorityFeePerGas: min(maxPriorityFeePerGas, maxFeePerGas) }
     const tokens = new Map(status.tokens.map((t) => [t.address as Asset, t]))
     const localInFlight = new Map<Asset, bigint>()
@@ -211,14 +212,24 @@ export class Sweeper {
       // 替换被拒，之前的签名仍然有效，继续等它上链
       this.#store.removeAttempt(op.id, attempt.attempt)
       if (err.code === 'NONCE_CONSUMED') return // 刚好上链了，等结算即可
-      // 在途 erc20.transfer 因费用上涨或冷地址轮换加价替换而余额不足时，发起同资产补救性 gas.topUp 解除死锁
+      // 在途 erc20.transfer 因费用上涨或冷地址轮换加价替换而余额不足时，发起同资产补救性 gas.topUp 解除死锁；
+      // RT25-03：补救性 gas.topUp 交易本身使用当前安全市场费率（与目标 erc20 替换费率解耦），签名机 #topUpAmount 自动按目标 +10% 替换费率核算补气额。
       if (err.code === 'NEEDS_GAS' && op.method === 'erc20.transfer') {
         const hasOpenTopUp = this.#store.operations('open').some((o) => o.index === op.index && o.method === 'gas.topUp')
         if (!hasOpenTopUp) {
           const { address } = this.#address(op.index)
+          const [baseFee, rawFees] = await Promise.all([this.#sources.latestBaseFee(), this.#sources.currentFees()])
+          const feeCap = BigInt(status.maxFeePerGas)
+          const tipCap = BigInt(status.maxPriorityFeePerGas)
+          const safeInitialFeeCap = feeCap >= 11n ? (feeCap * 10n) / 11n : feeCap
+          const safeInitialTipCap = tipCap >= 11n ? (tipCap * 10n) / 11n : tipCap
+          const effectiveInitialFeeCap = baseFee <= safeInitialFeeCap ? safeInitialFeeCap : feeCap
+          const effectiveInitialTipCap = baseFee > safeInitialFeeCap && rawFees.maxPriorityFeePerGas > safeInitialTipCap ? tipCap : safeInitialTipCap
+          const topUpMaxFee = baseFee <= feeCap ? max(baseFee, min(rawFees.maxFeePerGas, effectiveInitialFeeCap)) : min(BigInt(proposal.maxFeePerGas), feeCap)
+          const topUpTip = min(rawFees.maxPriorityFeePerGas, min(effectiveInitialTipCap, topUpMaxFee > baseFee ? topUpMaxFee - baseFee : topUpMaxFee))
           await this.#start('gas.topUp', op.index, op.asset, BigInt(proposal.amount), address, {
-            maxFeePerGas: BigInt(proposal.maxFeePerGas),
-            maxPriorityFeePerGas: BigInt(proposal.maxPriorityFeePerGas),
+            maxFeePerGas: topUpMaxFee,
+            maxPriorityFeePerGas: min(topUpTip, topUpMaxFee),
           }, status)
           const openedTopUp = this.#store.operations('open').some((o) => o.index === op.index && o.method === 'gas.topUp')
           if (openedTopUp) this.#retryBackoff.delete(op.id)
@@ -422,8 +433,9 @@ export class Sweeper {
             const safeInitialFeeCap = feeCap >= 11n ? (feeCap * 10n) / 11n : feeCap
             const safeInitialTipCap = tipCap >= 11n ? (tipCap * 10n) / 11n : tipCap
             const effectiveInitialFeeCap = baseFee <= safeInitialFeeCap ? safeInitialFeeCap : feeCap
+            const effectiveInitialTipCap = baseFee > safeInitialFeeCap && rawFees.maxPriorityFeePerGas > safeInitialTipCap ? tipCap : safeInitialTipCap
             const maxFeePerGas = max(baseFee, min(rawFees.maxFeePerGas, effectiveInitialFeeCap))
-            const maxPriorityFeePerGas = min(rawFees.maxPriorityFeePerGas, min(safeInitialTipCap, maxFeePerGas - baseFee))
+            const maxPriorityFeePerGas = min(rawFees.maxPriorityFeePerGas, min(effectiveInitialTipCap, maxFeePerGas - baseFee))
             const fees: Fees = { maxFeePerGas, maxPriorityFeePerGas: min(maxPriorityFeePerGas, maxFeePerGas) }
             const opAmount = BigInt(last.proposal.amount)
             if (tokenBal !== null && tokenBal >= opAmount) {
@@ -437,9 +449,9 @@ export class Sweeper {
                 if (!opened) this.#recordRetryBackoff(op.id)
               }
             } else if (tokenBal !== null && tokenBal < opAmount) {
-              // 分支 C（代币消失）：有 >= 21k gas ETH 直接发清理 native.transfer 消费 nonce；若连 21k gas 都没有（0 ETH / 0 token），先发极小额清理 gas.topUp
+              // 分支 C（代币消失）：有 >= 21k gas ETH 发 amount=0 清理 native.transfer（R25-A4：后续加价替换不撞 BELOW_MINIMUM）；否则先发极小额清理 gas.topUp
               if (ethBal >= 21_000n * fees.maxFeePerGas) {
-                const opened = await this.#start('native.transfer', op.index, 'native', ethBal, status.destination!.address, fees, status)
+                const opened = await this.#start('native.transfer', op.index, 'native', 0n, status.destination!.address, fees, status)
                 if (!opened) this.#recordRetryBackoff(op.id)
               } else {
                 const opened = await this.#start('gas.topUp', op.index, op.asset, opAmount, address, fees, status)
@@ -498,7 +510,7 @@ function raise(p: Proposal): Pick<Proposal, 'maxFeePerGas' | 'maxPriorityFeePerG
 }
 
 function nextFees(last: Proposal, status: SignerStatus, now?: Fees, baseFee?: bigint): Fees | null {
-  if (last.attempt >= 50) return null
+  if (last.attempt >= 200) return null
   const maxFeeCap = BigInt(status.maxFeePerGas)
   const maxTipCap = BigInt(status.maxPriorityFeePerGas)
   if (baseFee !== undefined && baseFee > maxFeeCap) return null

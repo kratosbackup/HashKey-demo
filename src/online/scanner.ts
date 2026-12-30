@@ -362,17 +362,24 @@ export class Scanner {
         const expectedAtFirst = baselineAtFirst + windowDelta
         const expectedAtCursor = confirmedNow + priorSurplus + windowDelta
         if (firstReadable.balance >= expectedAtFirst && actual >= expectedAtCursor) {
-          // R24-04 不变量 B：若为已部署合约主动制造的盲窗且进入盲窗前已持有非零余额（lastReadable.balance > 0n），
-          // 盲窗内任何正向乘法 rebase 都可凭空捏造等额增量且链上不可区分真假充值，严禁自动升格为 final，一律 fail-closed 维持 held 等待人工核查；
-          // 仅当进入盲窗前余额为 0（0 * k === 0，乘法 rebase 无法伪造余额）或为原生币时才允许自动放行。
-          let contractBlindedWithBalance = false
-          if (asset !== 'native' && lastReadable.balance > 0n) {
-            const code = await this.#sources.primary.getCode({ address: asset, blockNumber: BigInt(blockNumber) }).catch(() => undefined)
-            contractBlindedWithBalance = Boolean(code && code !== '0x')
+          // R24-04 / R25-A3 / RT25-05 不变量 B：
+          // 1) 通过 #sources.agree() 多节点共识核查盲窗处合约代码，任何 RPC 报错或节点分歧一律 fail-closed 视为已部署合约盲窗（PoC-5A）；
+          // 2) 对已部署合约制造的盲窗，仅当进入盲窗前余额为 0 且窗内严格只有单块单笔充值（防止窗内「真充 + 2x rebase + 假事件」洗白，PoC-5B）才自动放行，
+          //    其余一律 fail-closed 维持 held 等待人工核查（仍完整保留 deposits.test.ts 单块单笔零初值自动放行）。
+          let contractBlinded = false
+          if (asset !== 'native') {
+            try {
+              const code = await this.#sources.agree(`盲窗合约代码 ${asset}`, (c) =>
+                c.getCode({ address: asset, blockNumber: BigInt(blockNumber) }),
+              )
+              contractBlinded = Boolean(code && code !== '0x')
+            } catch {
+              contractBlinded = true
+            }
           }
-          if (contractBlindedWithBalance) {
-            alert(`held-unverifiable:${accountKey(index, asset)}`, '地址持有非零余额期间代币合约制造不可读盲窗，无法排除盲窗内正向 rebase 洗白虚假事件，暂不自动放行待人工核查', {
-              index, asset, blocks: windowBlocks.map((b) => b.blockNumber), priorBalance: lastReadable.balance, actual: firstReadable.balance,
+          if (contractBlinded && (lastReadable.balance > 0n || windowBlocks.length > 1 || windowTxCount > 1)) {
+            alert(`held-unverifiable:${accountKey(index, asset)}`, '代币合约制造不可读盲窗（已有余额或含多笔变动），无法排除窗内正向 rebase 洗白虚假事件，暂不自动放行待人工核查', {
+              index, asset, blocks: windowBlocks.map((b) => b.blockNumber), priorBalance: lastReadable.balance, txCount: windowTxCount, actual: firstReadable.balance,
             })
           } else {
             for (const b of windowBlocks) {

@@ -68,6 +68,7 @@ export class SlaWatchdog {
       }
     }
     const alerts: SlaAlert[] = []
+    let hadTransient = false
     const pairs = this.#target.addresses.flatMap((a) => this.#target.assets.map((t) => ({ ...a, ...t })))
     await mapLimit(pairs, 16, async ({ index, address, asset, symbol, threshold }) => {
       const balance = await this.#balance(address, asset, block.number)
@@ -83,10 +84,10 @@ export class SlaWatchdog {
             ? await this.#lastAboveTimestamp(address, asset, threshold, exitLo, head - 1)
             : { kind: 'pruned' as const }
           if (exit.kind === 'below') {
-            // 1 块浅重组可能使充值从 B0 偏移至 B0+1，令 exitLo 处余额为 0；
-            // 改以 9h 告警线（及已跨 12h 时之 12h 违约线）门槛块重新检索离场时刻，绝不误判为 below 漏报 SLA 违约
+            // 1 块浅重组或上次离场探测遇瞬态错误可能使 exitLo 处于已离场之后；
+            // 一律从全历史下界重新定位 9h / 12h 门槛块检索离场时刻，绝不复用已证伪的 exitLo
             const sinceSec = Number(row.since)
-            const searchBase = exitLo ?? Math.max(0, head - 50_000)
+            const searchBase = Math.max(0, head - 50_000)
             const probes = [sinceSec + SLA_WARN_HOURS * 3600]
             if ((now - sinceSec) / 3600 >= SLA_MAX_HOURS) probes.push(sinceSec + SLA_MAX_HOURS * 3600)
             for (const targetTs of probes) {
@@ -102,9 +103,10 @@ export class SlaWatchdog {
           let exitAt: number | null = null
           let exitPruned = false
           if (exit.kind === 'transient') {
+            hadTransient = true
             alert(
               `watchdog-history-unreadable:${index}:${asset}`,
-              'Watchdog 离场边界历史查询遭遇瞬态传输错误，暂保留 watch 待下轮核查以免漏报 SLA 违约',
+              'Watchdog 离场边界历史查询遭遇瞬态传输错误，暂保留 watch 且不推进 last_block，待下轮核查以免漏报 SLA 违约',
               { index, asset, symbol, since: Number(row.since), head },
             )
             return
@@ -149,7 +151,8 @@ export class SlaWatchdog {
             ? await this.#firstAboveTimestamp(address, asset, threshold, searchLo, head)
             : { since: now, pruned: false, earliestAboveBlock: head }
           if (found === null) {
-            // 历史区块/时间戳读取发生瞬态失败：严禁以 since=now 落盘抹除历史滞留时长，发告警并跳过本次写入留待下轮完整回溯
+            // 历史区块/时间戳读取发生瞬态失败：严禁以 since=now 落盘抹除历史滞留时长，亦不得推进 last_block，留待下轮完整回溯
+            hadTransient = true
             alert(
               `watchdog-history-unreadable:${index}:${asset}`,
               'Watchdog 历史区块读取失败，暂不写入 watch 以免重置滞留计时，下轮继续完整回溯',
@@ -186,10 +189,12 @@ export class SlaWatchdog {
       this.#db.run('UPDATE watch SET level = ? WHERE idx = ? AND asset = ?', level, index, asset)
       alerts.push(raised)
     })
-    this.#db.transaction(() => {
-      this.#db.run(`INSERT INTO meta (key, value) VALUES ('last_block', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value`, String(head))
-      this.#db.run(`INSERT INTO meta (key, value) VALUES ('last_block_hash', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value`, block.hash)
-    })
+    if (!hadTransient) {
+      this.#db.transaction(() => {
+        this.#db.run(`INSERT INTO meta (key, value) VALUES ('last_block', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value`, String(head))
+        this.#db.run(`INSERT INTO meta (key, value) VALUES ('last_block_hash', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value`, block.hash)
+      })
+    }
     return alerts
   }
 

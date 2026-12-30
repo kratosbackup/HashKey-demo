@@ -20,8 +20,8 @@ export type Method = (typeof METHODS)[number]
 export const proposalSchema = z.strictObject({
   /** 幂等键：同一 id + attempt 永远得到同一份签名。 */
   id: z.uuid(),
-  /** 0 为首次；+1 表示用同一 nonce 加价替换。 */
-  attempt: z.int().min(0).max(50),
+  /** 0 为首次；+1 表示用同一 nonce 加价替换（常规替换限 <=10，11..200 保留给客观紧急救援）。 */
+  attempt: z.int().min(0).max(200),
   chainId: z.int(),
   /** 保留为字符串，由策略层给出明确的 METHOD_NOT_ALLOWED。 */
   method: z.string().max(64),

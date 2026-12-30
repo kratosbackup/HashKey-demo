@@ -46,6 +46,7 @@ CREATE TABLE IF NOT EXISTS guard_operations (
   opened_at INTEGER NOT NULL,
   fee TEXT NOT NULL,
   source_balance TEXT NOT NULL DEFAULT '0',
+  start_block_hash TEXT,
   concluded_at INTEGER
 ) STRICT;
 CREATE TABLE IF NOT EXISTS guard_proposals (at INTEGER NOT NULL) STRICT;
@@ -99,6 +100,8 @@ export interface Operation {
   /** EIP-3009 授权 nonce；其他方法为 null。 */
   authNonce: Hex | null
   startBlock: number
+  /** 签发时 latest 区块哈希（用于识别未确认浅重组致盲 #detectSilentDrain，兼容旧库时可能为 null）。 */
+  startBlockHash?: Hash | null
   status: 'open' | 'settled' | 'failed' | 'suspended' | 'reorged'
   /** 转给充值地址的 gas（仅 gas.topUp）。 */
   topUp: bigint
@@ -146,6 +149,10 @@ export interface X402Payment {
 export class SignerStore extends Database {
   constructor(path: string) {
     super(path, SCHEMA)
+    const cols = this.all('PRAGMA table_info(guard_operations)').map((r) => String(r.name))
+    if (!cols.includes('start_block_hash')) {
+      this.run('ALTER TABLE guard_operations ADD COLUMN start_block_hash TEXT')
+    }
   }
 
   authorizations(): Authorization[] {
@@ -350,9 +357,9 @@ export class SignerStore extends Database {
       )
       const fee = existing && existing.fee > op.fee ? existing.fee : op.fee
       this.run(
-        `INSERT INTO guard_operations (operation_id, opened_at, fee, source_balance) VALUES (?, ?, ?, ?)
+        `INSERT INTO guard_operations (operation_id, opened_at, fee, source_balance, start_block_hash) VALUES (?, ?, ?, ?, ?)
          ON CONFLICT (operation_id) DO UPDATE SET fee = excluded.fee`,
-        op.id, op.openedAt, fee.toString(), op.sourceBalance.toString(),
+        op.id, op.openedAt, fee.toString(), op.sourceBalance.toString(), op.startBlockHash ?? null,
       )
       this.run(
         `INSERT INTO signatures (operation_id, attempt, proposal, hash, raw, destination, amount, max_fee, tip)
@@ -429,7 +436,7 @@ export class SignerStore extends Database {
   }
 }
 
-const SELECT = 'SELECT o.*, g.fee, g.opened_at, g.source_balance FROM operations o LEFT JOIN guard_operations g ON g.operation_id = o.id'
+const SELECT = 'SELECT o.*, g.fee, g.opened_at, g.source_balance, g.start_block_hash FROM operations o LEFT JOIN guard_operations g ON g.operation_id = o.id'
 
 function toOperation(r: Row): Operation {
   return {
@@ -442,6 +449,7 @@ function toOperation(r: Row): Operation {
     nonce: Number(r.nonce),
     authNonce: r.auth_nonce as Hex | null,
     startBlock: Number(r.start_block),
+    startBlockHash: (r.start_block_hash as Hash | null | undefined) ?? null,
     status: r.status as Operation['status'],
     topUp: BigInt(r.top_up!),
     budget: BigInt(r.budget!),
