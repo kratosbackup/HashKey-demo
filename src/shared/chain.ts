@@ -1,7 +1,10 @@
 import {
   BaseError,
+  ContractFunctionRevertedError,
+  ContractFunctionZeroDataError,
   createPublicClient,
   defineChain,
+  ExecutionRevertedError,
   http,
   HttpRequestError,
   LimitExceededRpcError,
@@ -125,6 +128,23 @@ export function isTransportError(err: unknown): boolean {
         e instanceof TimeoutError ||
         e instanceof LimitExceededRpcError ||
         e instanceof ResourceUnavailableRpcError,
+    ) !== null
+  )
+}
+
+/**
+ * 区分代币合约执行层回滚（EIP-1474 code=3 ExecutionReverted / ABI ContractFunctionReverted / 零字节返回，归咎于合约）
+ * 与节点网络/非 archive 历史裁剪错误（RPC code=-32000 等，非上述结构化合约回滚类型，应抛错重试，绝不误熔断诚实代币）。
+ * 严禁基于错误文本正则排除，防止恶意合约通过 `revert("missing trie node")` / `revert("historical state")` 伪装成节点裁剪绕过熔断。
+ */
+export function isContractRevertError(err: unknown): boolean {
+  if (!(err instanceof BaseError) || isTransportError(err)) return false
+  return (
+    err.walk(
+      (e) =>
+        e instanceof ContractFunctionRevertedError ||
+        e instanceof ContractFunctionZeroDataError ||
+        e instanceof ExecutionRevertedError,
     ) !== null
   )
 }

@@ -102,7 +102,19 @@ export class Journal extends Database {
         `UPDATE agent_operations SET status = 'rejected', reason = ? WHERE id = ? AND NOT EXISTS (SELECT 1 FROM agent_attempts a WHERE a.id = agent_operations.id)`,
         code, p.id,
       )
-      if (!options?.recordBackoff || !BACKOFF_CODES.has(code)) {
+      if (!options?.recordBackoff) {
+        // 不可信提案（recordBackoff !== true）绝不得覆写或清零确定性路径已写入的 retry_after 退避状态；
+        // 仅当该账户尚无生效中的确定性退避（retry_after = 0）时才更新最近拒绝码供观测展示。
+        const prev = this.rejection(p.index, p.asset)
+        if (prev && prev.retryAfter > 0) return
+        this.run(
+          `INSERT INTO agent_rejections (idx, asset, code, count, retry_after, balance) VALUES (?, ?, ?, 0, 0, NULL)
+           ON CONFLICT (idx, asset) DO UPDATE SET code = excluded.code, count = 0, retry_after = 0, balance = NULL`,
+          p.index, p.asset, code,
+        )
+        return
+      }
+      if (!BACKOFF_CODES.has(code)) {
         this.run(
           `INSERT INTO agent_rejections (idx, asset, code, count, retry_after, balance) VALUES (?, ?, ?, 0, 0, NULL)
            ON CONFLICT (idx, asset) DO UPDATE SET code = excluded.code, count = 0, retry_after = 0, balance = NULL`,

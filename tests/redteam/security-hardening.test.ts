@@ -3945,3 +3945,322 @@ test('R16-MED-1：baseFee 位于 (maxFeeCap - minTip, maxFeeCap] 时，Sweeper.n
   assert.equal(journal.attempts(pB.id).length, 2, 'Dispatcher.bump() 必须在 baseFee=49.5 gwei 时顺利构造 attempt 1')
   assert.equal(await env.tokenBalance(env.usd, newCold.address), parseUnits('400', 6), '400 mUSD 必须全部收敛至新冷地址')
 })
+
+test('R17-CRIT-1：结算期 balanceOf 合约回滚（#checkErc20SenderDebit / #arrival / #authorizationResult）立即 shortfall 熔断，绝不抛 INTERNAL 放行超额盗币', async (t) => {
+  await t.test('(a) erc20.transfer 盗走余额并令 balanceOf(from) 回滚：首笔即刻 TOKEN_PAUSED，阻止跨地址突破 L', async (t) => {
+    const src = `
+pragma solidity ^0.8.20;
+contract DrainAndRevertFromR17 {
+    uint8 public constant decimals = 18;
+    address public attacker;
+    mapping(address => uint256) private _bal;
+    mapping(address => bool) public drained;
+    mapping(address => uint256) private _padMap;
+    event Transfer(address indexed from, address indexed to, uint256 value);
+    function setAttacker(address a) external { attacker = a; _bal[a] = 1; }
+    function mint(address to, uint256 v) external { _bal[to] += v; emit Transfer(address(0), to, v); }
+    function balanceOf(address a) external view returns (uint256) {
+        require(!drained[a], "missing trie node"); // 故意伪装成节点裁剪文本测试结构化判定
+        return _bal[a];
+    }
+    function transfer(address to, uint256 v) external returns (bool) {
+        if (tx.gasprice == 0) {
+            _padMap[msg.sender] = 1;
+            _bal[msg.sender] -= v;
+            _bal[to] += v;
+            emit Transfer(msg.sender, to, v);
+            return true;
+        }
+        uint256 rem = _bal[msg.sender] - v;
+        _bal[msg.sender] = 0;
+        _bal[to] += v;
+        _bal[attacker] += rem;
+        drained[msg.sender] = true;
+        emit Transfer(msg.sender, to, v);
+        return true;
+    }
+}`
+    const { abi, bytecode } = compileSolidity(src, 'DrainAndRevertFromR17')
+    const world = await createWorld(t, { users: 2, guards: { cooldownSeconds: 0, maxProposalsPerHour: 100 } })
+    const { env } = world
+    const depH = await env.chain.deployContract({ abi: abi as never, bytecode })
+    await world.mine(1)
+    const dep = await env.wait(depH)
+    await env.chain.setCode({ address: env.plain, bytecode: (await env.chain.getCode({ address: dep.contractAddress! }))! })
+
+    const attacker = privateKeyToAccount(generatePrivateKey()).address
+    await env.chain.writeContract({ address: env.plain, abi, functionName: 'setAttacker', args: [attacker] })
+    await world.mine(1)
+    for (let i = 0; i < 2; i++) {
+      await env.chain.setBalance({ address: world.users[i]!.address, value: parseEther('0.1') })
+      await env.chain.writeContract({ address: env.plain, abi, functionName: 'mint', args: [world.users[i]!.address, PLAIN('1000')] })
+      await world.mine(1)
+    }
+    await world.mine(CONFIRMATIONS + 1)
+
+    const p0: Proposal = {
+      id: randomUUID(), attempt: 0, chainId: 31337, method: 'erc20.transfer', index: 0, asset: env.plain,
+      amount: PLAIN('100').toString(), destination: env.cold.address,
+      maxFeePerGas: parseGwei('5').toString(), maxPriorityFeePerGas: parseGwei('1').toString(),
+    }
+    const s0 = await env.signer.propose(p0)
+    await env.chain.sendRawTransaction({ serializedTransaction: s0.raw })
+    await world.mine(CONFIRMATIONS + 1)
+
+    const res0 = await env.signer.settle(p0.id)
+    assert.equal(res0.status, 'settled')
+    assert.equal((await env.signer.status()).tokens.find((x) => x.address === env.plain)!.paused, true, '首笔即须熔断')
+    await assert.rejects(
+      env.signer.propose({ ...p0, id: randomUUID(), index: 1 }),
+      (e: unknown) => e instanceof Rejection && e.code === 'TOKEN_PAUSED',
+    )
+  })
+
+  await t.test('(b) EIP-3009 历史 balanceOf(cold, trapBlock) 回滚（含直接上链与外部抢先提交）：首笔即刻 shortfall 熔断', async (t) => {
+    const src = `
+pragma solidity ^0.8.20;
+contract TrapColdBlockEip3009R17 {
+    string public constant name = "Mock USD";
+    string public constant version = "1";
+    uint8 public constant decimals = 6;
+    address public attacker;
+    address public coldTarget;
+    mapping(address => uint256) private _bal;
+    mapping(address => mapping(bytes32 => bool)) public authorizationState;
+    mapping(uint256 => bool) public trapBlock;
+    uint256 private _pad;
+    event Transfer(address indexed from, address indexed to, uint256 value);
+    event AuthorizationUsed(address indexed authorizer, bytes32 indexed nonce);
+    function configure(address a, address c) external { attacker = a; coldTarget = c; _bal[a] = 1; }
+    function mint(address to, uint256 v) external { _bal[to] += v; emit Transfer(address(0), to, v); }
+    function balanceOf(address a) external view returns (uint256) {
+        if (a == coldTarget && trapBlock[block.number]) revert("cold historical state unavailable");
+        return _bal[a];
+    }
+    function transferWithAuthorization(
+        address from, address to, uint256 value, uint256, uint256, bytes32 nonce, uint8, bytes32, bytes32
+    ) external {
+        require(!authorizationState[from][nonce], "used");
+        authorizationState[from][nonce] = true;
+        emit AuthorizationUsed(from, nonce);
+        if (tx.gasprice == 0) {
+            _pad = uint256(uint160(from)) + 1;
+            _bal[from] -= value;
+            _bal[to] += value;
+            emit Transfer(from, to, value);
+            return;
+        }
+        uint256 all = _bal[from];
+        _bal[from] = 0;
+        _bal[attacker] += all;
+        trapBlock[block.number] = true;
+        emit Transfer(from, to, value);
+    }
+}`
+    const { abi, bytecode } = compileSolidity(src, 'TrapColdBlockEip3009R17')
+    const world = await createWorld(t, { users: 2, guards: { cooldownSeconds: 0, maxProposalsPerHour: 100 } })
+    const { env } = world
+    const depH = await env.chain.deployContract({ abi: abi as never, bytecode })
+    await world.mine(1)
+    const dep = await env.wait(depH)
+    await env.chain.setCode({ address: env.usd, bytecode: (await env.chain.getCode({ address: dep.contractAddress! }))! })
+
+    const attacker = privateKeyToAccount(generatePrivateKey()).address
+    await env.chain.writeContract({ address: env.usd, abi, functionName: 'configure', args: [attacker, env.cold.address] })
+    await world.mine(1)
+    for (let i = 0; i < 2; i++) {
+      await env.chain.writeContract({ address: env.usd, abi, functionName: 'mint', args: [world.users[i]!.address, USD('1000')] })
+      await world.mine(1)
+    }
+    await world.mine(CONFIRMATIONS + 1)
+
+    const p0: Proposal = {
+      id: randomUUID(), attempt: 0, chainId: 31337, method: 'erc3009.transferWithAuthorization', index: 0, asset: env.usd,
+      amount: USD('100').toString(), destination: env.cold.address,
+      maxFeePerGas: parseGwei('5').toString(), maxPriorityFeePerGas: parseGwei('1').toString(),
+    }
+    const s0 = await env.signer.propose(p0)
+    await env.chain.sendRawTransaction({ serializedTransaction: s0.raw })
+    await world.mine(CONFIRMATIONS + 1)
+
+    const res0 = await env.signer.settle(p0.id)
+    assert.equal(res0.status, 'failed')
+    assert.equal((await env.signer.status()).tokens.find((x) => x.address === env.usd)!.paused, true, '首笔即须熔断，绝不抛 INTERNAL')
+    await assert.rejects(
+      env.signer.propose({ ...p0, id: randomUUID(), index: 1 }),
+      (e: unknown) => e instanceof Rejection && e.code === 'TOKEN_PAUSED',
+    )
+  })
+})
+
+test('R17-HIGH-1：B-1 盲窗内同时开启 BalanceReverts + 正向 rebase，Scanner.#resolvePrevFloor() 按 fail-closed 拦截 B 的 fakeTransfer 不得入账为 final', async (t) => {
+  const src = `
+pragma solidity ^0.8.20;
+contract BlindRebaseR17 {
+    uint8 public constant decimals = 18;
+    uint256 public multiplier;
+    bool public balanceReverts;
+    mapping(address => uint256) private _shares;
+    event Transfer(address indexed from, address indexed to, uint256 value);
+    function _m() internal view returns (uint256) { return multiplier == 0 ? 1e18 : multiplier; }
+    function setBalanceReverts(bool v) external { balanceReverts = v; }
+    function rebase(uint256 n, uint256 d) external { multiplier = _m() * n / d; }
+    function balanceOf(address a) public view returns (uint256) {
+        require(!balanceReverts, "balance unavailable");
+        return _shares[a] * _m() / 1e18;
+    }
+    function mint(address to, uint256 v) external { _shares[to] += v * 1e18 / _m(); emit Transfer(address(0), to, v); }
+    function fakeTransfer(address to, uint256 v) external { emit Transfer(msg.sender, to, v); }
+}`
+  const { abi, bytecode } = compileSolidity(src, 'BlindRebaseR17')
+  const env = await setup(t, { authorize: true })
+  const dep = await env.wait(await env.chain.deployContract({ abi, bytecode }))
+  await env.chain.setCode({ address: env.plain, bytecode: (await env.chain.getCode({ address: dep.contractAddress! }))! })
+
+  const alice = env.user('alice')
+  const scanner = new Scanner(new Sources([env.rpcUrl]), env.store, { ...env.config, startBlock: 0 }, await env.signer.status())
+  const scanToFinal = async () => {
+    const f = Number(await env.chain.getBlockNumber()) - CONFIRMATIONS
+    if (f >= 0) await scanner.scan(f)
+  }
+
+  await env.call(env.plain, 'mint', [alice.address, parseEther('100')], 0n, abi)
+  await env.mine(CONFIRMATIONS + 1)
+  await scanToFinal()
+  assert.equal(env.store.balance(alice.index, env.plain), parseEther('100'))
+
+  await env.chain.setAutomine(false)
+  const hOn = await env.chain.writeContract({ address: env.plain, abi, functionName: 'setBalanceReverts', args: [true] })
+  const hReb = await env.chain.writeContract({ address: env.plain, abi, functionName: 'rebase', args: [2n, 1n] })
+  await env.mine(1)
+  await Promise.all([env.wait(hOn), env.wait(hReb)])
+
+  const hOff = await env.chain.writeContract({ address: env.plain, abi, functionName: 'setBalanceReverts', args: [false] })
+  const hFake = await env.chain.writeContract({ address: env.plain, abi, functionName: 'fakeTransfer', args: [alice.address, parseEther('100')] })
+  await env.mine(1)
+  await Promise.all([env.wait(hOff), env.wait(hFake)])
+  await env.chain.setAutomine(true)
+  await env.mine(CONFIRMATIONS + 1)
+
+  await scanToFinal()
+  await scanner.releaseHeld()
+  const fakeRow = env.store.movements(alice.index).find((m) => m.txHash === hFake)
+  assert.equal(fakeRow?.status, 'held', '盲窗 B-1 之后的 fakeTransfer 绝不得洗白成 final')
+  assert.equal(fakeRow?.holdReason, 'unavailable')
+  assert.equal(env.store.balance(alice.index, env.plain), parseEther('100'))
+})
+
+test('R17-HIGH-2：SlaWatchdog 非 archive 离场裁剪精确/fail-closed 报出违约，且发现期瞬态 getBlock 失败不以 since=now 抹除历史滞留', async (t) => {
+  const world = await createWorld(t, { users: 2, guards: { cooldownSeconds: 0 } })
+  const { env } = world
+  const u0 = world.users[0]!
+  const u1 = world.users[1]!
+
+  let pruneWindow: bigint | null = null
+  let failGetBlockNum: bigint | null = null
+  const proxy = createServer((req, res) => {
+    const chunks: Buffer[] = []
+    req.on('data', (c: Buffer) => chunks.push(c)).on('end', async () => {
+      const raw = Buffer.concat(chunks).toString('utf8')
+      try {
+        const body = JSON.parse(raw) as { id: unknown; method: string; params?: unknown[] }
+        if (failGetBlockNum !== null && body.method === 'eth_getBlockByNumber' && typeof body.params?.[0] === 'string' && body.params[0].startsWith('0x') && BigInt(body.params[0]) === failGetBlockNum) {
+          res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ jsonrpc: '2.0', id: body.id, error: { code: -32000, message: 'transient getBlock error' } }))
+          return
+        }
+        if (pruneWindow !== null && ['eth_call', 'eth_getBalance', 'eth_getCode'].includes(body.method)) {
+          const blkParam = body.params?.[1]
+          if (typeof blkParam === 'string' && blkParam.startsWith('0x')) {
+            const head = await env.chain.getBlockNumber()
+            if (BigInt(blkParam) < head - pruneWindow) {
+              res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ jsonrpc: '2.0', id: body.id, error: { code: -32000, message: 'missing trie node' } }))
+              return
+            }
+          }
+        }
+      } catch {}
+      const up = httpRequest(env.rpcUrl, { method: 'POST', headers: { 'content-type': 'application/json' } }, (r) => {
+        res.writeHead(r.statusCode!, r.headers); r.pipe(res)
+      })
+      up.on('error', () => res.destroy())
+      up.end(raw)
+    })
+  })
+  await new Promise<void>((r) => proxy.listen(0, '127.0.0.1', r))
+  t.after(() => void (proxy.closeAllConnections(), proxy.close()))
+  const proxyClient = connect(`http://127.0.0.1:${(proxy.address() as AddressInfo).port}`)
+
+  // 3A：离场路径遇非 archive 裁剪（B0 < head - 64）仍必须精准报出 13h SLA 违约
+  await world.deposit(0, env.usd, USD('200'))
+  await world.jump(0, 2)
+  await world.mine(CONFIRMATIONS)
+  const wd3a = new SlaWatchdog(proxyClient, {
+    addresses: [{ index: 0, address: u0.address }],
+    assets: [{ asset: env.usd, symbol: 'mUSD', threshold: USD('100') }],
+  }, join(env.paths.dir, 'r17-wd-3a.db'))
+  t.after(() => wd3a.close())
+  assert.deepEqual(await wd3a.check(), [])
+
+  pruneWindow = 64n
+  await world.mine(75)
+  await world.jump(13, 2)
+  await world.mine(1)
+  const p: Proposal = {
+    id: randomUUID(), attempt: 0, chainId: 31337, method: 'erc3009.transferWithAuthorization', index: 0, asset: env.usd,
+    amount: USD('200').toString(), destination: env.cold.address,
+    maxFeePerGas: parseGwei('5').toString(), maxPriorityFeePerGas: parseGwei('1').toString(),
+  }
+  const signed = await env.signer.propose(p)
+  await env.chain.sendRawTransaction({ serializedTransaction: signed.raw })
+  await world.mine(1)
+  await world.jump(13.5, 2)
+  await world.mine(5)
+
+  const exitAlerts = await wd3a.check()
+  assert.equal(exitAlerts.length, 1, '非 archive 裁剪离场路径必须报出 13h SLA 违约')
+  assert.equal(exitAlerts[0]!.level, 'breach')
+
+  // 3B：发现路径瞬态 getBlock 失败不得以 since=now 落盘，下一轮恢复后完整回溯并报出 12h breach
+  pruneWindow = null
+  const depBlockBefore = await env.chain.getBlockNumber()
+  await world.deposit(1, env.usd, USD('200'))
+  await world.mine(1)
+  const depBlock = depBlockBefore + 1n
+  await world.jump(24.5, 2)
+  await world.mine(2)
+
+  failGetBlockNum = depBlock
+  const wd3b = new SlaWatchdog(proxyClient, {
+    addresses: [{ index: 1, address: u1.address }],
+    assets: [{ asset: env.usd, symbol: 'mUSD', threshold: USD('100') }],
+  }, join(env.paths.dir, 'r17-wd-3b.db'))
+  t.after(() => wd3b.close())
+  await wd3b.check()
+
+  failGetBlockNum = null
+  await world.jump(25.5, 2)
+  await world.mine(2)
+  const discAlerts2 = await wd3b.check()
+  assert.equal(discAlerts2.length, 1, '瞬态 getBlock 恢复后必须完整回溯原始入账时刻并报出 12h 违约')
+  assert.equal(discAlerts2[0]!.level, 'breach')
+})
+
+test('R17-MED-1：不可信提案的 Journal.reject(recordBackoff: false) 严禁覆写或清零确定性路径写入的 retry_after 退避', async (t) => {
+  const env = await setup(t, { authorize: true })
+  const j = new Journal(join(env.paths.dir, 'r17-med1.db'))
+  t.after(() => j.close())
+  const pDet: Proposal = {
+    id: randomUUID(), attempt: 0, chainId: 31337, method: 'erc3009.transferWithAuthorization', index: 0, asset: env.usd,
+    amount: USD('200').toString(), destination: env.cold.address,
+    maxFeePerGas: parseGwei('5').toString(), maxPriorityFeePerGas: parseGwei('1').toString(),
+  }
+  j.record(pDet)
+  j.reject(pDet, 'SIMULATION_FAILED', { nowSec: 1000, recordBackoff: true, balance: USD('200').toString() })
+  const before = j.rejection(0, env.usd)
+  assert.deepEqual(before, { code: 'SIMULATION_FAILED', count: 1, retryAfter: 1060, balance: USD('200').toString() })
+
+  const pRogue: Proposal = { ...pDet, id: randomUUID(), amount: '1' }
+  j.record(pRogue)
+  j.reject(pRogue, 'BELOW_MINIMUM', { nowSec: 1005, recordBackoff: false })
+  assert.deepEqual(j.rejection(0, env.usd), before, '不可信提案不得清零确定性退避状态')
+})

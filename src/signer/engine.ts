@@ -17,6 +17,7 @@ import {
   eip3009Abi,
   erc20Abi,
   finalHeight,
+  isContractRevertError,
   isTransportError,
   LOCAL_CHAIN_ID,
   rollupFee,
@@ -594,7 +595,18 @@ export class SignerEngine {
       if (!receipt) continue
       if (Number(receipt.blockNumber) > final) return { status: 'pending' }
       if (receipt.status === 'success') {
-        const settled = await this.#arrival(op, [sig], receipt)
+        let settled: Settlement | null
+        try {
+          settled = await this.#arrival(op, [sig], receipt)
+        } catch (err) {
+          if (op.asset === 'native' || op.method === 'gas.topUp' || !isContractRevertError(err)) throw err
+          // 先持久化熔断再结案：合约在到账核验（balanceOf）阶段回滚，立即永久熔断该代币，绝不抛 INTERNAL 放行后续提案
+          this.#fault(op.asset, 'shortfall', op.index, op.id, await this.#clock.now())
+          alert(`token-unreadable:${op.asset}`, '结算到账核验被代币合约回滚，已立即熔断代币', {
+            id: op.id, asset: op.asset, index: op.index, hash: receipt.transactionHash, error: errorMessage(err),
+          })
+          return failed('结算到账核验被代币合约回滚，已立即熔断代币')
+        }
         if (!settled) return failed('收款地址没有收到对应金额')
         if (settled.status === 'settled') {
           if (op.method === 'erc3009.transferWithAuthorization') {
@@ -605,14 +617,22 @@ export class SignerEngine {
                 amount: BigInt(settled.received),
               })
             } catch (err) {
-              if (isTransportError(err)) throw err
+              if (!isContractRevertError(err)) throw err
               this.#fault(op.asset as Address, 'shortfall', op.index, op.id, await this.#clock.now())
               alert(`token-unreadable:${op.asset}`, 'EIP-3009 结算后余额核查被代币合约回滚，已立即熔断代币', {
                 id: op.id, asset: op.asset, index: op.index, error: errorMessage(err),
               })
             }
           } else if (op.method === 'erc20.transfer') {
-            await this.#checkErc20SenderDebit(op, sig, receipt)
+            try {
+              await this.#checkErc20SenderDebit(op, sig, receipt)
+            } catch (err) {
+              if (!isContractRevertError(err)) throw err
+              this.#fault(op.asset as Address, 'shortfall', op.index, op.id, await this.#clock.now())
+              alert(`token-unreadable:${op.asset}`, 'ERC-20 发送方余额守恒核查被代币合约回滚，已立即熔断代币', {
+                id: op.id, asset: op.asset, index: op.index, hash: receipt.transactionHash, error: errorMessage(err),
+              })
+            }
           }
         }
         return settled
@@ -947,7 +967,12 @@ export class SignerEngine {
       // 若在最终块 final 上 authorizationState 已为 true 却查无 AuthorizationUsed 事件，说明恶意代币省略事件或篡改授权状态：
       // 立即按 shortfall 永久熔断（同步阻断 x402.pay），绝不永久停留在 pending；仅在 latest 刚打包尚未达 final 时返回 pending。
       if (await this.#authorizationUsed(op.asset, from, op.authNonce, BigInt(final))) {
-        const drained = await this.#checkSilentDrain(op, final)
+        let drained = false
+        try {
+          drained = await this.#checkSilentDrain(op, final)
+        } catch (err) {
+          if (!isContractRevertError(err)) throw err
+        }
         if (!drained) this.#fault(op.asset, 'shortfall', op.index, op.id, await this.#clock.now())
         alert(`missing-auth-event:${op.id}`, '授权在最终块已消费但缺少 AuthorizationUsed 事件，已立即熔断代币', {
           id: op.id, asset: op.asset, index: op.index, authNonce: op.authNonce,
@@ -958,41 +983,51 @@ export class SignerEngine {
     }
     // 重组后新旧操作可能共用一个授权 nonce，同一份授权只能归属其中一个；
     // 但外部 Multicall 将不同授权打包进同一笔交易时，各操作按 (asset, authNonce) 独立归属，互不排斥。
-    if (this.#store.claimedAuthorizationByOther(op.id, op.asset, op.authNonce, event.transactionHash)) {
-      await this.#checkSilentDrain(op, final)
-      return { status: 'failed', reason: '授权已由其他操作结算', blockNumber: final }
-    }
-    const receipt = (await this.#receipt(event.transactionHash))!
-    const ownMatched = await this.#matchArrival(op, signatures, receipt)
-    if (ownMatched) {
-      await this.#checkSilentDrain(op, final, {
-        txHash: receipt.transactionHash,
-        blockNumber: Number(receipt.blockNumber),
-        amount: BigInt(ownMatched.received),
+    try {
+      if (this.#store.claimedAuthorizationByOther(op.id, op.asset, op.authNonce, event.transactionHash)) {
+        await this.#checkSilentDrain(op, final)
+        return { status: 'failed', reason: '授权已由其他操作结算', blockNumber: final }
+      }
+      const receipt = (await this.#receipt(event.transactionHash))!
+      const ownMatched = await this.#matchArrival(op, signatures, receipt)
+      if (ownMatched) {
+        await this.#checkSilentDrain(op, final, {
+          txHash: receipt.transactionHash,
+          blockNumber: Number(receipt.blockNumber),
+          amount: BigInt(ownMatched.received),
+        })
+        return ownMatched
+      }
+      // 跨操作结算顺序兜底：若共用同一 (index, asset, authNonce) 的兄弟操作（例如 suspended 旧冷地址或旧金额授权）
+      // 被外部抢先提交并合法足额送达授权冷地址，将结算归属给该兄弟操作并干净结束当前 op，绝不对诚实代币误熔断。
+      const siblings = this.#store.operationsByAuthNonce(op.asset, op.authNonce)
+        .filter((other) => other.id !== op.id && other.index === op.index)
+      for (const other of siblings) {
+        const otherMatched = await this.#matchArrival(other, this.#store.signatures(other.id), receipt)
+        if (!otherMatched) continue
+        const now = await this.#clock.now()
+        if (other.status !== 'settled') this.#store.conclude(other.id, 'settled', receipt.transactionHash, now)
+        await this.#checkSilentDrain(other, final, {
+          txHash: receipt.transactionHash,
+          blockNumber: Number(receipt.blockNumber),
+          amount: BigInt(otherMatched.received),
+        })
+        await this.#checkSilentDrain(op, final)
+        return { status: 'failed', reason: '授权已由其他操作结算', blockNumber: final }
+      }
+      // 当前操作与全部兄弟操作均未足额到账：立即按 shortfall 永久熔断
+      this.#fault(op.asset, 'shortfall', op.index, op.id, await this.#clock.now())
+      alert(`not-received:${op.id}`, '交易成功但收款地址没有收到对应金额', { id: op.id, hash: receipt.transactionHash })
+      return { status: 'failed', reason: '收款地址没有收到对应金额', blockNumber: final }
+    } catch (err) {
+      if (!isContractRevertError(err)) throw err
+      // AuthorizationUsed 已确证授权在链上执行，但到账/发送方余额核验被合约回滚：立即持久化熔断，防止落入 suspended 绕过 TOKEN_PAUSED
+      this.#fault(op.asset, 'shortfall', op.index, op.id, await this.#clock.now())
+      alert(`token-unreadable:${op.asset}`, 'EIP-3009 已消费授权的到账/余额核验被代币合约回滚，已立即熔断代币', {
+        id: op.id, asset: op.asset, index: op.index, hash: event.transactionHash, error: errorMessage(err),
       })
-      return ownMatched
+      return { status: 'failed', reason: '已消费授权的到账/余额核验被代币合约回滚，已立即熔断代币', blockNumber: final }
     }
-    // 跨操作结算顺序兜底：若共用同一 (index, asset, authNonce) 的兄弟操作（例如 suspended 旧冷地址或旧金额授权）
-    // 被外部抢先提交并合法足额送达授权冷地址，将结算归属给该兄弟操作并干净结束当前 op，绝不对诚实代币误熔断。
-    const siblings = this.#store.operationsByAuthNonce(op.asset, op.authNonce)
-      .filter((other) => other.id !== op.id && other.index === op.index)
-    for (const other of siblings) {
-      const otherMatched = await this.#matchArrival(other, this.#store.signatures(other.id), receipt)
-      if (!otherMatched) continue
-      const now = await this.#clock.now()
-      if (other.status !== 'settled') this.#store.conclude(other.id, 'settled', receipt.transactionHash, now)
-      await this.#checkSilentDrain(other, final, {
-        txHash: receipt.transactionHash,
-        blockNumber: Number(receipt.blockNumber),
-        amount: BigInt(otherMatched.received),
-      })
-      await this.#checkSilentDrain(op, final)
-      return { status: 'failed', reason: '授权已由其他操作结算', blockNumber: final }
-    }
-    // 当前操作与全部兄弟操作均未足额到账：立即按 shortfall 永久熔断
-    this.#fault(op.asset, 'shortfall', op.index, op.id, await this.#clock.now())
-    alert(`not-received:${op.id}`, '交易成功但收款地址没有收到对应金额', { id: op.id, hash: receipt.transactionHash })
-    return { status: 'failed', reason: '收款地址没有收到对应金额', blockNumber: final }
   }
 
   async #matchArrival(op: Operation, candidates: Signature[], receipt: TransactionReceipt): Promise<Extract<Settlement, { status: 'settled' }> | null> {

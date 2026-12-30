@@ -141,15 +141,23 @@ export class Scanner {
           blockNumber === lastBlock ? Promise.resolve(undefined) : this.balanceAt(index, asset, address, lastBlock),
         ])
         const actualEnd = endActual === undefined ? blockActual : endActual
-        const floor = await this.#resolvePrevFloor(index, asset, address, blockNumber, prevActual, base)
-        if (floor === null) {
+        const prev = await this.#resolvePrevFloor(index, asset, address, blockNumber, prevActual, base)
+        if (prev.kind === 'blind') {
+          // B-1 为已部署合约主动回滚造成的不可观测盲窗：若更早可读基线已确证 shortfall 则隔离为 deficit；否则严禁假设盲窗内无正向 rebase 而放行为 final
+          if (blockActual !== null && actualEnd !== null && prev.lowerBound !== null && blockActual < prev.lowerBound + delta) {
+            held.set(key, 'deficit')
+            alert(`deficit:${key}`, '账面高于链上余额或单块净增不足，充值暂不入账', {
+              index, asset, expected: prev.lowerBound + delta, actual: actualEnd,
+            })
+            return
+          }
           held.set(key, 'unavailable')
-          alert(`held-unverifiable:${key}`, '前置历史区块连续不可读，无法核实单块净增基线，充值暂不入账待人工核查', {
+          alert(`held-unverifiable:${key}`, '前置区块被代币合约回滚形成不可观测盲窗，无法排除盲窗内隐藏增发，充值暂不入账待人工核查', {
             index, asset, blockNumber, lookback: MAX_REVERT_LOOKBACK,
           })
           return
         }
-        const expectedBlock = floor + delta
+        const expectedBlock = prev.floor + delta
         const expectedEnd = base + delta
         if (blockActual !== null && actualEnd !== null && blockActual >= expectedBlock && actualEnd >= expectedEnd) return
         held.set(key, blockActual === null || actualEnd === null ? 'unavailable' : 'deficit')
@@ -172,26 +180,35 @@ export class Scanner {
           this.#balanceBefore(index, asset, address, blockNumber - 1),
           blockNumber === lastBlock ? Promise.resolve(endActual) : this.balanceAt(index, asset, address, blockNumber),
         ])
-        const floor = await this.#resolvePrevFloor(index, asset, address, blockNumber, prevActual, running, (afterBlock) =>
+        const prev = await this.#resolvePrevFloor(index, asset, address, blockNumber, prevActual, running, (afterBlock) =>
           acceptedDeltas
             .filter((e) => e.blockNumber > afterBlock && e.blockNumber < blockNumber)
             .reduce((sum, e) => sum + e.delta, 0n),
         )
-        if (floor === null) {
+        if (prev.kind === 'blind') {
+          const provenDeficit = blockActual !== null && endActual !== null && prev.lowerBound !== null && blockActual < prev.lowerBound + delta
+          const reason: HoldReason = provenDeficit ? 'deficit' : 'unavailable'
           let nonDepositDelta = 0n
           for (const m of blockList) {
-            if (m.kind === 'deposit') held.set(movementKey(m), 'unavailable')
+            if (m.kind === 'deposit') held.set(movementKey(m), reason)
             else {
               running += m.delta
               nonDepositDelta += m.delta
             }
           }
           if (nonDepositDelta !== 0n) acceptedDeltas.push({ blockNumber, delta: nonDepositDelta })
-          alert(`held-unverifiable:${key}`, '前置历史区块连续不可读，无法核实单块净增基线，充值暂不入账待人工核查', {
-            index, asset, blockNumber, lookback: MAX_REVERT_LOOKBACK,
-          })
+          if (provenDeficit) {
+            alert(`deficit:${key}`, '账面高于链上余额或单块净增不足，充值暂不入账', {
+              index, asset, expected: prev.lowerBound! + delta, actual: blockActual,
+            })
+          } else {
+            alert(`held-unverifiable:${key}`, '前置区块被代币合约回滚形成不可观测盲窗，无法排除盲窗内隐藏增发，充值暂不入账待人工核查', {
+              index, asset, blockNumber, lookback: MAX_REVERT_LOOKBACK,
+            })
+          }
           continue
         }
+        const floor = prev.floor
         if (blockActual !== null && endActual !== null && blockActual >= floor + delta) {
           running += delta
           acceptedDeltas.push({ blockNumber, delta })
@@ -260,14 +277,22 @@ export class Scanner {
         if (blockActual !== null) {
           // 单块历史状态可读：严格校验单块真实净增（计入同块已确认 final 出账/手续费，防止正向 rebase 盈余洗白虚假事件，也不误杀同块出账+真充值）且游标处账面不超链上余额
           const bookBefore = this.#store.finalBalanceUpTo(index, asset, blockNumber - 1)
-          const floor = await this.#resolvePrevFloor(index, asset, address, blockNumber, prevActual, bookBefore)
-          if (floor === null) {
-            alert(`held-unverifiable:${accountKey(index, asset)}`, '前置历史区块连续不可读，无法核实前期盈余，暂不自动放行待人工核查', {
-              index, asset, blockNumber, lookback: MAX_REVERT_LOOKBACK,
-            })
+          const finalBlockDelta = this.#store.finalDeltaInBlock(index, asset, blockNumber)
+          const prev = await this.#resolvePrevFloor(index, asset, address, blockNumber, prevActual, bookBefore)
+          if (prev.kind === 'blind') {
+            if (prev.lowerBound !== null && blockActual < prev.lowerBound + finalBlockDelta + blockDelta) {
+              this.#store.markHeldDeficitBlock(index, asset, blockNumber)
+              alert(`deficit:${accountKey(index, asset)}`, '余额查询恢复后单块净增不足，转为缺口隔离', {
+                index, asset, blockNumber, expected: prev.lowerBound + finalBlockDelta + blockDelta, actual: blockActual,
+              })
+            } else {
+              alert(`held-unverifiable:${accountKey(index, asset)}`, '前置区块被代币合约回滚形成不可观测盲窗，无法排除盲窗内隐藏增发，暂不自动放行待人工核查', {
+                index, asset, blockNumber, lookback: MAX_REVERT_LOOKBACK,
+              })
+            }
             continue
           }
-          const finalBlockDelta = this.#store.finalDeltaInBlock(index, asset, blockNumber)
+          const floor = prev.floor
           if (blockActual >= floor + finalBlockDelta + blockDelta && actual >= confirmedNow + blockDelta) {
             this.#store.releaseBlock(index, asset, blockNumber, 'unavailable')
             log.info('余额查询恢复，单块暂挂充值核实通过并入账', { index, asset, blockNumber })
@@ -322,11 +347,11 @@ export class Scanner {
   }
 
   /**
-   * 推算 blockNumber 之前的真实链上基线下界（不低于账面 bookBefore）：
-   * - prevActual 可读时直接取 max(prevActual, bookBefore)；
-   * - prevActual 不可读时（例如 B-1 单块开启 BalanceReverts）严禁静默退回 bookBefore，
-   *   而是回溯最近可读历史块 lastReadable 并叠加 (lastReadable.block, blockNumber - 1] 期间已确认净变动；
-   *   若回溯窗口内全部不可读，返回 null（fail-closed 挂起为 unavailable）。
+   * 核定 blockNumber 之前的真实链上基线下界（不低于账面 bookBefore）：
+   * - prevActual 可读时（含 #balanceBefore 对 block <= 0 或未部署合约返回的 0n）返回 exact 精确基线；
+   * - prevActual === null 表示已部署合约在 blockNumber - 1 主动回滚形成不可观测盲窗：
+   *   返回 blind（严禁自动放行为 final，防止在 B-1 盲窗内执行正向 rebase 洗白 B 的假 Transfer）；
+   *   同时附带从最近可读块推算出的 lowerBound，若连 lowerBound 都已超标则直接判为 deficit 隔离。
    */
   async #resolvePrevFloor(
     index: number,
@@ -336,15 +361,17 @@ export class Scanner {
     prevActual: bigint | null,
     bookBefore: bigint,
     batchDeltaAfter?: (afterBlock: number) => bigint,
-  ): Promise<bigint | null> {
-    if (prevActual !== null) return prevActual > bookBefore ? prevActual : bookBefore
+  ): Promise<{ kind: 'exact'; floor: bigint } | { kind: 'blind'; lowerBound: bigint | null }> {
+    if (prevActual !== null) {
+      return { kind: 'exact', floor: prevActual > bookBefore ? prevActual : bookBefore }
+    }
     const last = await this.#lastReadableBalance(index, asset, address, blockNumber - 1)
-    if (last.kind === 'exhausted') return null
+    if (last.kind === 'exhausted') return { kind: 'blind', lowerBound: null }
     const finalInStore = this.#store.finalBalanceUpTo(index, asset, blockNumber - 1)
       - this.#store.finalBalanceUpTo(index, asset, last.block)
     const batchDelta = batchDeltaAfter ? batchDeltaAfter(last.block) : 0n
     const inferredPrev = last.balance + finalInStore + batchDelta
-    return inferredPrev > bookBefore ? inferredPrev : bookBefore
+    return { kind: 'blind', lowerBound: inferredPrev > bookBefore ? inferredPrev : bookBefore }
   }
 
   /**

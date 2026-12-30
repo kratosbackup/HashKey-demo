@@ -70,14 +70,30 @@ export class SlaWatchdog {
       if (balance !== null && balance < threshold) {
         const row = this.#db.get('SELECT since, level FROM watch WHERE idx = ? AND asset = ?', index, asset)
         if (row && Number(row.level) < 2 && (now - Number(row.since)) / 3600 >= SLA_WARN_HOURS && head > 0) {
-          // 资金在两次轮询之间离场：二分查找离场前最后一个余额仍 >= T 的区块，避免跨阈值边界或重组回退后漏报
+          // 资金在两次轮询之间离场：二分查找离场前最后一个余额仍 >= T 的区块，避免跨阈值边界、重组回退或非 archive 裁剪后漏报
           const exitLo = prevCanonical && prevBlock !== null && prevBlock < head
             ? prevBlock
             : await this.#blockAtOrAfterTimestamp(Math.max(0, head - 50_000), head - 1, Number(row.since))
-          const exitAt = exitLo !== null ? await this.#lastAboveTimestamp(address, asset, threshold, exitLo, head - 1) : null
+          const exit = exitLo !== null
+            ? await this.#lastAboveTimestamp(address, asset, threshold, exitLo, head - 1)
+            : { kind: 'pruned' as const }
+          let exitAt: number | null = null
+          let exitPruned = false
+          if (exit.kind === 'found') {
+            exitAt = exit.at
+          } else if (exit.kind === 'pruned') {
+            exitPruned = true
+            exitAt = now
+            alert(
+              `watchdog-history-pruned:${index}:${asset}:${String(row.since)}`,
+              'Watchdog 离场边界历史状态被节点裁剪或不可读，无法证实资金在 SLA 告警线前离场，按 fail-closed 上报 SLA 告警',
+              { index, asset, symbol, since: Number(row.since), head },
+            )
+          }
           if (exitAt !== null) {
             const hours = (exitAt - Number(row.since)) / 3600
-            const level = hours >= SLA_MAX_HOURS ? 2 : hours >= SLA_WARN_HOURS ? 1 : 0
+            let level = hours >= SLA_MAX_HOURS ? 2 : hours >= SLA_WARN_HOURS ? 1 : 0
+            if (exitPruned && level === 0) level = 1
             if (level > Number(row.level)) {
               const raised: SlaAlert = { level: level === 2 ? 'breach' : 'at-risk', index, asset, symbol, hours, at: exitAt }
               alert(`sla:${raised.level}:${index}:${asset}:${String(row.since)}`, level === 2 ? 'SLA 违约：资金滞留超过 H' : 'SLA 降级：资金滞留接近 H', { ...raised })
@@ -102,9 +118,18 @@ export class SlaWatchdog {
           const searchLo = canClampToPrev ? prevBlock! + 1 : Math.max(0, head - 50_000)
           const found = searchLo <= head
             ? await this.#firstAboveTimestamp(address, asset, threshold, searchLo, head)
-            : null
-          const since = found?.since ?? now
-          if (found?.pruned) {
+            : { since: now, pruned: false, earliestAboveBlock: head }
+          if (found === null) {
+            // 历史区块/时间戳读取发生瞬态失败：严禁以 since=now 落盘抹除历史滞留时长，发告警并跳过本次写入留待下轮完整回溯
+            alert(
+              `watchdog-history-unreadable:${index}:${asset}`,
+              'Watchdog 历史区块读取失败，暂不写入 watch 以免重置滞留计时，下轮继续完整回溯',
+              { index, asset, symbol, searchLo, head },
+            )
+            return
+          }
+          const since = found.since
+          if (found.pruned) {
             historyPruned = true
             alert(
               `watchdog-history-pruned:${index}:${asset}:${since}`,
@@ -218,21 +243,59 @@ export class SlaWatchdog {
     return left
   }
 
-  /** 二分查找 [lo, hi] 内最后一个仍达到 threshold 的区块时间戳；若 lo 已低于阈值或历史状态不可查则返回 null。 */
-  async #lastAboveTimestamp(address: Address, asset: Asset, threshold: bigint, lo: number, hi: number): Promise<number | null> {
-    if (lo > hi) return null
-    const startBal = await this.#balanceQuiet(address, asset, BigInt(lo))
-    if (startBal === null || startBal < threshold) return null
+  /**
+   * 二分查找 [lo, hi] 内最后一个仍达到 threshold 的区块时间戳：
+   * - 区分「确证低于阈值」（below）与「历史裁剪/不可读」（pruned）；
+   * - 当 lo 已被非 archive 节点裁剪（startBal === null）时，先在 (lo, hi] 定位未裁剪尾部，若仍存在 >= threshold 区块则精确定位离场时刻，
+   *   否则返回 pruned 由调用方按 fail-closed 上报告警。
+   */
+  async #lastAboveTimestamp(
+    address: Address,
+    asset: Asset,
+    threshold: bigint,
+    lo: number,
+    hi: number,
+  ): Promise<{ kind: 'found'; at: number } | { kind: 'below' } | { kind: 'pruned' }> {
+    if (lo > hi) return { kind: 'below' }
     let left = lo
     let right = hi
+    const startBal = await this.#balanceQuiet(address, asset, BigInt(lo))
+    if (startBal !== null && startBal < threshold) return { kind: 'below' }
+    if (startBal === null) {
+      const hiBal = await this.#balanceQuiet(address, asset, BigInt(hi))
+      if (hiBal === null) return { kind: 'pruned' }
+      if (hiBal >= threshold) {
+        const ts = await this.#blockTimestamp(hi)
+        return ts === null ? { kind: 'pruned' } : { kind: 'found', at: ts }
+      }
+      let low = lo
+      let high = hi
+      let foundAbove: number | null = null
+      while (low + 1 < high) {
+        const mid = Math.floor((low + high) / 2)
+        const midBal = await this.#balanceQuiet(address, asset, BigInt(mid))
+        if (midBal === null) {
+          low = mid
+        } else if (midBal >= threshold) {
+          foundAbove = mid
+          break
+        } else {
+          high = mid
+        }
+      }
+      if (foundAbove === null) return { kind: 'pruned' }
+      left = foundAbove
+      right = high - 1
+    }
     while (left < right) {
       const mid = Math.ceil((left + right) / 2)
       const bal = await this.#balanceQuiet(address, asset, BigInt(mid))
-      if (bal === null) return null
+      if (bal === null) return { kind: 'pruned' }
       if (bal >= threshold) left = mid
       else right = mid - 1
     }
-    return this.#blockTimestamp(left)
+    const ts = await this.#blockTimestamp(left)
+    return ts === null ? { kind: 'pruned' } : { kind: 'found', at: ts }
   }
 
   async #blockTimestamp(number: number): Promise<number | null> {
