@@ -267,8 +267,15 @@ export class Scanner {
       if (actual === null) continue
 
       const byBlock = Map.groupBy(rows, (m) => m.blockNumber)
-      for (const [blockNumber, blockRows] of [...byBlock.entries()].sort(([a], [b]) => a - b)) {
-        const blockDelta = blockRows.reduce((sum, m) => sum + m.delta, 0n)
+      const orderedBlocks = [...byBlock.entries()]
+        .sort(([a], [b]) => a - b)
+        .map(([blockNumber, blockRows]) => ({
+          blockNumber,
+          blockRows,
+          blockDelta: blockRows.reduce((sum, m) => sum + m.delta, 0n),
+        }))
+      for (let i = 0; i < orderedBlocks.length; i++) {
+        const { blockNumber, blockDelta } = orderedBlocks[i]!
         const [prevActual, blockActual] = await Promise.all([
           this.#balanceBefore(index, asset, address, blockNumber - 1),
           blockNumber === cursor.number ? Promise.resolve(actual) : this.balanceAt(index, asset, address, blockNumber),
@@ -304,9 +311,24 @@ export class Scanner {
           }
           continue
         }
-        // 历史区块合约本身 revert（如 Mode.BalanceReverts），当前游标已恢复：
-        // 同时核计 deficitBlock 与 BalanceReverts 窗口前最后可读历史区块 lastReadable 处的未对账盈余，取二者最大值作为 priorSurplus，
-        // 防止恶意代币先正向 rebase 再开启 BalanceReverts 发假事件洗白入账。
+        // RT-04：历史区块合约本身 revert（如 Mode.BalanceReverts），当前游标已恢复：
+        // 1) 定位该连续不可读盲窗结束后的首个可读区块 firstReadableAfter，阻断恢复后再正向 rebase 洗白（PoC 4A）；
+        // 2) 将同一连续盲窗内全部 unavailable 区块合并为整窗原子核验，禁止逐块贪婪放行让假事件劫持诚实用户真充值（PoC 4B）。
+        const firstReadable = await this.#firstReadableBalance(index, asset, address, blockNumber + 1, cursor.number, actual)
+        if (firstReadable.kind === 'exhausted') {
+          alert(`held-unverifiable:${accountKey(index, asset)}`, '盲窗后续区块连续不可读，无法定位窗口恢复点，暂不自动放行待人工核查', {
+            index, asset, blockNumber, lookback: MAX_REVERT_LOOKBACK,
+          })
+          continue
+        }
+        const windowBlocks = [orderedBlocks[i]!]
+        while (i + 1 < orderedBlocks.length && orderedBlocks[i + 1]!.blockNumber < firstReadable.block) {
+          i++
+          windowBlocks.push(orderedBlocks[i]!)
+        }
+        const windowDelta = windowBlocks.reduce((sum, b) => sum + b.blockDelta, 0n)
+        const windowTxCount = windowBlocks.reduce((sum, b) => sum + b.blockRows.length, 0)
+
         let priorSurplus = 0n
         const deficitBlock = this.#store.latestDeficitBlock(index, asset)
         if (deficitBlock !== null) {
@@ -333,13 +355,27 @@ export class Scanner {
           ? lastReadable.balance - confirmedAtLast - unavailableAtLast
           : 0n
         if (surplusAtLast > priorSurplus) priorSurplus = surplusAtLast
-        if (actual >= confirmedNow + priorSurplus + blockDelta) {
-          this.#store.releaseBlock(index, asset, blockNumber, 'unavailable')
-          log.info('余额查询恢复，暂挂充值核实通过并入账', { index, asset, blockNumber })
+
+        const confirmedAtFirst = this.#store.finalBalanceUpTo(index, asset, firstReadable.block)
+        const expectedAtFirst = confirmedAtFirst + priorSurplus + windowDelta
+        const expectedAtCursor = confirmedNow + priorSurplus + windowDelta
+        if (firstReadable.balance >= expectedAtFirst && actual >= expectedAtCursor) {
+          for (const b of windowBlocks) {
+            this.#store.releaseBlock(index, asset, b.blockNumber, 'unavailable')
+            log.info('余额查询恢复，暂挂充值核实通过并入账', { index, asset, blockNumber: b.blockNumber })
+          }
+        } else if (windowTxCount === 1 || firstReadable.balance <= confirmedAtFirst + priorSurplus) {
+          // 单笔盲窗交易不达标（如 PoC 4A）或整窗零净增（全部确证为假事件）：立即转为 deficit 隔离，彻底阻断后续正向 rebase 洗白
+          for (const b of windowBlocks) {
+            this.#store.markHeldDeficitBlock(index, asset, b.blockNumber)
+          }
+          alert(`deficit:${accountKey(index, asset)}`, '余额查询恢复首块即低于待核实金额，转为缺口隔离', {
+            index, asset, blocks: windowBlocks.map((b) => b.blockNumber), expected: expectedAtFirst, actual: firstReadable.balance,
+          })
         } else {
-          this.#store.markHeldDeficitBlock(index, asset, blockNumber)
-          alert(`deficit:${accountKey(index, asset)}`, '余额查询恢复后仍低于待核实金额，转为缺口隔离', {
-            index, asset, blockNumber, expected: confirmedNow + priorSurplus + blockDelta, actual,
+          // 盲窗内含多笔充值且部分真实、部分虚假（如 PoC 4B）：无法自动区分真假，严禁贪婪放行，整窗保持 held 等待人工核查
+          alert(`held-unverifiable:${accountKey(index, asset)}`, '同一不可读盲窗内多笔充值总额高于恢复后实际余额，无法区分真假，整窗暂挂待人工核查', {
+            index, asset, blocks: windowBlocks.map((b) => b.blockNumber), expected: expectedAtFirst, actual: firstReadable.balance,
           })
         }
       }
@@ -372,6 +408,34 @@ export class Scanner {
     const batchDelta = batchDeltaAfter ? batchDeltaAfter(last.block) : 0n
     const inferredPrev = last.balance + finalInStore + batchDelta
     return { kind: 'blind', lowerBound: inferredPrev > bookBefore ? inferredPrev : bookBefore }
+  }
+
+  /**
+   * 从 fromBlock 往后逐块线性分批扫描（每批并行查 RPC_CONCURRENCY 个相邻区块），找到盲窗结束后的首个可读余额区块。
+   * 超过 MAX_REVERT_LOOKBACK 仍全部不可读时返回 exhausted 以 fail-closed 拒绝自动放行。
+   */
+  async #firstReadableBalance(
+    index: number,
+    asset: Asset,
+    address: Address,
+    fromBlock: number,
+    cursorNumber: number,
+    cursorBalance: bigint,
+  ): Promise<{ kind: 'found'; block: number; balance: bigint } | { kind: 'exhausted' }> {
+    if (fromBlock > cursorNumber) return { kind: 'found', block: cursorNumber, balance: cursorBalance }
+    const limitBlock = Math.min(cursorNumber, fromBlock + MAX_REVERT_LOOKBACK - 1)
+    for (let batchLow = fromBlock; batchLow <= limitBlock; batchLow += RPC_CONCURRENCY) {
+      const batchTop = Math.min(limitBlock, batchLow + RPC_CONCURRENCY - 1)
+      const blocks: number[] = []
+      for (let b = batchLow; b <= batchTop; b++) blocks.push(b)
+      const results = await Promise.all(
+        blocks.map((b) => (b === cursorNumber ? Promise.resolve(cursorBalance) : this.balanceAt(index, asset, address, b))),
+      )
+      for (let i = 0; i < blocks.length; i++) {
+        if (results[i] !== null) return { kind: 'found', block: blocks[i]!, balance: results[i]! }
+      }
+    }
+    return { kind: 'exhausted' }
   }
 
   /**

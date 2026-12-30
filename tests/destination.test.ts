@@ -283,10 +283,12 @@ test('冷地址变更且替换被策略上限/预算拒绝时，#track 不重播
     assert.equal(await env.tokenBalance(env.usd, next.address), 0n)
   })
   await t.test('加价超过策略上限拒绝替换', async (t) => {
-    const env = await setup(t, { limits: { maxFeePerGasGwei: '50', maxPriorityFeePerGasGwei: '1.05' } })
+    const env = await setup(t, { limits: { maxFeePerGasGwei: '50', maxPriorityFeePerGasGwei: '2' } })
     const alice = env.user('alice')
     await env.send(alice.address, parseEther('1'))
     await env.mine(CONFIRMATIONS)
+    await env.chain.setNextBlockBaseFeePerGas({ baseFeePerGas: parseGwei('46') })
+    await env.mine(1)
     await env.chain.setAutomine(false)
     const service = await env.online()
     await service.tick()
@@ -331,11 +333,11 @@ test('attempt=0 未保存签名时收到 DESTINATION_SUPERSEDED：加价超上�
   await env.send(alice.address, parseEther('1'))
   await env.mine(CONFIRMATIONS)
   const service = await env.online()
-  // 模拟 attempt=0 签名机已签但在线侧未落盘（raw === null），且 tip=1.05 gwei 导致 +10% 超过 1.1 gwei 上限
+  // 模拟 attempt=0 签名机已签但在线侧未落盘（raw === null），且 maxFee=46 gwei 导致 +10% 超过 50 gwei 上限
   const proposal: Proposal = {
     id: randomUUID(), attempt: 0, chainId: 31337, method: 'native.transfer', index: alice.index, asset: 'native',
     amount: parseEther('1').toString(), destination: env.cold.address,
-    maxFeePerGas: parseGwei('3').toString(), maxPriorityFeePerGas: parseGwei('1.05').toString(),
+    maxFeePerGas: parseGwei('46').toString(), maxPriorityFeePerGas: parseGwei('1').toString(),
   }
   await env.signer.propose(proposal)
   env.store.open('native.transfer', proposal)

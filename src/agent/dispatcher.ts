@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { parseTransaction, recoverTransactionAddress, type TransactionSerialized } from 'viem'
-import { LOCAL_CHAIN_ID, type Fees } from '../shared/chain.ts'
+import { erc20Abi, LOCAL_CHAIN_ID, type Fees } from '../shared/chain.ts'
 import type { Sources } from '../online/sources.ts'
 import type { LedgerStore } from '../online/store.ts'
 import { crashpoint } from '../shared/crashpoint.ts'
@@ -197,7 +197,67 @@ export class Dispatcher {
       }
       case 'suspended':
         this.#retryBackoff.delete(op.id)
-        return this.#journal.conclude(op.id, 'suspended')
+        if (op.status !== 'suspended') this.#journal.conclude(op.id, 'suspended')
+        // RT-03：suspended 的 erc20.transfer 仍占 maxUnverified 敞口；主动区分「仅缺 ETH」与「代币消失」自动解除全站死锁
+        if (
+          last.proposal.method === 'erc20.transfer'
+          && last.proposal.asset !== 'native'
+          && status.destination
+          && !this.#isBackedOff(op.id)
+          && !this.#journal.operations('open').some((o) => this.#journal.attempts(o.id)[0]?.proposal.index === last.proposal.index)
+        ) {
+          const depositAddress = this.#ledger?.addresses().find((a) => a.index === last.proposal.index)?.address
+            ?? (last.raw ? await recoverTransactionAddress({ serializedTransaction: last.raw as TransactionSerialized }) : undefined)
+          if (depositAddress) {
+            const [tokenBal, ethBal, baseFee, nowFees] = await Promise.all([
+              this.#sources.primary.readContract({ address: last.proposal.asset, abi: erc20Abi, functionName: 'balanceOf', args: [depositAddress] }).catch(() => null),
+              this.#sources.primary.getBalance({ address: depositAddress }),
+              this.#sources.latestBaseFee(),
+              this.#sources.currentFees(),
+            ])
+            const feeCap = BigInt(status.maxFeePerGas)
+            const tipCap = BigInt(status.maxPriorityFeePerGas)
+            if (baseFee <= feeCap && nowFees.maxPriorityFeePerGas <= tipCap) {
+              const safeInitialTipCap = tipCap >= 11n ? (tipCap * 10n) / 11n : tipCap
+              const maxFee = baseFee > (nowFees.maxFeePerGas < feeCap ? nowFees.maxFeePerGas : feeCap)
+                ? baseFee
+                : (nowFees.maxFeePerGas < feeCap ? nowFees.maxFeePerGas : feeCap)
+              const tipRoom = feeCap - baseFee
+              const cappedTip = nowFees.maxPriorityFeePerGas < safeInitialTipCap ? nowFees.maxPriorityFeePerGas : safeInitialTipCap
+              const tip = (cappedTip < tipRoom ? cappedTip : tipRoom) < maxFee ? (cappedTip < tipRoom ? cappedTip : tipRoom) : maxFee
+              const opAmount = BigInt(last.proposal.amount)
+              if (tokenBal !== null && tokenBal >= opAmount) {
+                const tokenInfo = status.tokens.find((t) => t.address === last.proposal.asset)
+                if (!tokenInfo?.paused) {
+                  const topUpCode = await this.#requestRemedialTopUp({
+                    ...last.proposal,
+                    maxFeePerGas: maxFee.toString(),
+                    maxPriorityFeePerGas: tip.toString(),
+                  }, last.raw!)
+                  if (topUpCode !== null) this.#recordRetryBackoff(op.id)
+                }
+              } else if (tokenBal !== null && tokenBal < opAmount && ethBal >= 21_000n * maxFee) {
+                const chainTime = await this.#latestTimestamp()
+                const cleanup: Proposal = {
+                  id: randomUUID(),
+                  attempt: 0,
+                  chainId: LOCAL_CHAIN_ID,
+                  method: 'native.transfer',
+                  index: last.proposal.index,
+                  asset: 'native',
+                  amount: ethBal.toString(),
+                  destination: status.destination.address,
+                  maxFeePerGas: maxFee.toString(),
+                  maxPriorityFeePerGas: tip.toString(),
+                }
+                this.#journal.record(cleanup, { chainTime })
+                const code = await this.#sign(cleanup, 0, chainTime)
+                if (code !== null) this.#recordRetryBackoff(op.id)
+              }
+            }
+          }
+        }
+        return
       case 'pending': {
         const sameIndexOpen = this.#journal.operations('open').filter(
           (o) => o.id !== op.id && this.#journal.attempts(o.id)[0]?.proposal.index === last.proposal.index,

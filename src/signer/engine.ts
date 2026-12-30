@@ -150,11 +150,7 @@ export class SignerEngine {
       maxPriorityFeePerGas: p.limits.maxPriorityFeePerGasGwei.toString(),
       nativeMinSweep: p.nativeMinSweep.toString(),
       tokens: p.tokens.map((t) => {
-        const unverified = sum(
-          this.#store.liveOperations()
-            .filter((o) => o.asset === t.address && o.method !== 'gas.topUp')
-            .map((o) => o.amount),
-        )
+        const unverified = this.#unverifiedExposure(t.address)
         return {
           address: t.address, symbol: t.symbol, mode: t.mode, decimals: t.decimals, minSweep: t.minSweep.toString(),
           maxUnverified: t.maxUnverified.toString(), unverified: unverified.toString(), paused: this.#store.paused(t.address),
@@ -211,7 +207,10 @@ export class SignerEngine {
       return { hash: replay.hash, raw: replay.raw, amount: replay.amount.toString() }
     }
 
-    const { method, token } = this.#checkStatic(p, cold?.address)
+    const mayCleanupNative = !existing && p.method === 'native.transfer' && this.#store.liveOperations().some(
+      (o) => o.status === 'suspended' && o.method === 'erc20.transfer' && o.index === p.index,
+    )
+    const { method, token } = this.#checkStatic(p, cold?.address, mayCleanupNative)
     if (token && this.#store.paused(token.address)) throw new Rejection('TOKEN_PAUSED', '该代币已熔断，等待人工排查')
     const amount = BigInt(p.amount)
     const fees: Fees = { maxFeePerGas: BigInt(p.maxFeePerGas), maxPriorityFeePerGas: BigInt(p.maxPriorityFeePerGas) }
@@ -229,6 +228,10 @@ export class SignerEngine {
     const relayed = method === 'gas.topUp' || method === 'erc3009.transferWithAuthorization'
     const sender = relayed ? this.#keys.relayer.address : source.address
     const nonce = existing?.nonce ?? (await this.#nextNonce(sender))
+    const nonceCleanup = mayCleanupNative ? await this.#isNonceCleanup(p, method, existing, sender, nonce) : false
+    if (method === 'native.transfer' && !nonceCleanup && amount < this.#policy.nativeMinSweep) {
+      throw new Rejection('BELOW_MINIMUM', '低于最小归集额')
+    }
     if (existing && (await this.#client.getTransactionCount({ address: sender })) > nonce) {
       throw new Rejection('NONCE_CONSUMED', '该操作的 nonce 已上链，无法替换')
     }
@@ -248,20 +251,23 @@ export class SignerEngine {
     const { limits } = this.#policy
     const tipRoom = limits.maxFeePerGasGwei > baseFee ? limits.maxFeePerGasGwei - baseFee : 0n
     const effectiveMarketTip = minBigInt(rawMarketTip, minBigInt(limits.maxPriorityFeePerGasGwei, tipRoom))
-    // R21-HIGH-2：封死贴近 R8 硬顶的 tip < effectiveMarketTip 不可替换陷阱（首次提案已无法再 +10% 替换且 baseFee < feeCap 时，强制小费达有效市场水平）
-    if (
-      !existing &&
-      baseFee < limits.maxFeePerGasGwei &&
-      fees.maxFeePerGas * 11n > limits.maxFeePerGasGwei * 10n &&
-      fees.maxPriorityFeePerGas < effectiveMarketTip
-    ) {
-      throw new Rejection('FEE_TOO_LOW', '贴近手续费上限的首次提案小费低于当前市场小费，无法保证可替换性')
+    const effectiveTip = minBigInt(fees.maxPriorityFeePerGas, fees.maxFeePerGas - baseFee)
+    const nearFeeCap = fees.maxFeePerGas * 11n > limits.maxFeePerGasGwei * 10n
+    const nearTipCap = limits.maxPriorityFeePerGasGwei >= 11n && fees.maxPriorityFeePerGas * 11n > limits.maxPriorityFeePerGasGwei * 10n
+    // RT-02：对所有 attempt 生效，以 EIP-1559 实际有效小费判定贴近上限（maxFee 或 tip 顶部 10% 不可替换区间）的可打包性，
+    // 封死 maxFee==baseFee 零有效小费（PoC 2A）与 attempt>=1 两步绕过（PoC 2B）。
+    if (baseFee < limits.maxFeePerGasGwei && (nearFeeCap || nearTipCap) && effectiveTip < effectiveMarketTip) {
+      throw new Rejection('FEE_TOO_LOW', '贴近手续费上限的提案实际有效小费低于当前市场小费，无法保证可替换性')
     }
     // R8b：相对当前链上 baseFee 的动态市场溢价护栏，防止低油价时被诱导开出顶格天价并膨胀 gas.topUp 与预算占用
     this.#checkMarketFee(existing, signatures.at(-1), fees, baseFee, cold!.address, remedialFor, effectiveMarketTip)
+    // RT-02：首次提案（attempt=0）必须保留至少一轮 +10% 的 tipCap 替换空间，防止首签顶死 tipCap 导致冷地址轮换永久卡死（PoC 2C / Catch-22）。
+    if (!existing && nearTipCap) {
+      throw new Rejection('FEE_TOO_HIGH', '首次提案小费过于接近上限，无法保留至少一轮 +10% 替换空间')
+    }
 
     const draft = await this.#draft(method, token, source, recipient, amount, existing, p)
-    if (draft.call.data !== '0x') this.#checkExposure(p, token!)
+    if (draft.call.data !== '0x') this.#checkExposure(p, token!, method, sender, nonce)
     const gas = await this.#estimate(sender, draft)
     if (draft.call.data !== '0x') await this.#checkEffect(sender, token!, source.address, recipient, amount, draft.call, gas)
     let topUp = 0n
@@ -275,15 +281,19 @@ export class SignerEngine {
     let sent = amount
     if (method === 'native.transfer') {
       sent = amount - cost
-      if (sent < this.#policy.nativeMinSweep) throw new Rejection('BELOW_MINIMUM', '扣除手续费后低于最小归集额')
+      if (nonceCleanup) {
+        if (sent < 0n) throw new Rejection('BELOW_MINIMUM', '余额不足以支付 nonce 清理交易手续费')
+      } else if (sent < this.#policy.nativeMinSweep) {
+        throw new Rejection('BELOW_MINIMUM', '扣除手续费后低于最小归集额')
+      }
       draft.call.value = sent
     } else if (method === 'gas.topUp') {
       sent = topUp
     }
 
     const value = method === 'native.transfer' ? sent : tokenValue(token!, amount)
-    // 补给会留在地址上供归集消耗，按全部花掉计算
-    if (value < (cost + topUp) * this.#policy.limits.minValueToCost) {
+    // 补给会留在地址上供归集消耗，按全部花掉计算；nonce 清理交易（仅发往授权冷地址，仍受 R5/R8/R8b/R9/sweepFeeDailyBudget 约束）豁免 minValueToCost
+    if (!nonceCleanup && value < (cost + topUp) * this.#policy.limits.minValueToCost) {
       throw new Rejection('UNECONOMIC', '归集价值没有明显高于手续费')
     }
     if (method === 'erc20.transfer' && (await this.#client.getBalance({ address: source.address })) < cost) {
@@ -329,7 +339,7 @@ export class SignerEngine {
   }
 
   /** 不访问网络的检查：白名单与上限。 */
-  #checkStatic(p: Proposal, cold: Address | undefined): { method: Method; token: TokenPolicy | undefined } {
+  #checkStatic(p: Proposal, cold: Address | undefined, deferNativeMin = false): { method: Method; token: TokenPolicy | undefined } {
     const { limits } = this.#policy
     if (p.chainId !== LOCAL_CHAIN_ID) throw new Rejection('WRONG_CHAIN', '链 ID 不匹配')
     const method = METHODS.find((m) => m === p.method)
@@ -342,12 +352,33 @@ export class SignerEngine {
     if (token?.mode !== expected || (method === 'native.transfer') !== (p.asset === 'native')) {
       throw new Rejection('ASSET_NOT_ALLOWED', '资产不在白名单内，或不适用于该方法')
     }
-    if (BigInt(p.amount) < (token?.minSweep ?? this.#policy.nativeMinSweep)) throw new Rejection('BELOW_MINIMUM', '低于最小归集额')
+    if (!deferNativeMin && BigInt(p.amount) < (token?.minSweep ?? this.#policy.nativeMinSweep)) {
+      throw new Rejection('BELOW_MINIMUM', '低于最小归集额')
+    }
     const [maxFee, tip] = [BigInt(p.maxFeePerGas), BigInt(p.maxPriorityFeePerGas)]
     if (maxFee > limits.maxFeePerGasGwei || tip > limits.maxPriorityFeePerGasGwei || tip > maxFee) {
       throw new Rejection('FEE_TOO_HIGH', 'gas 单价超过上限')
     }
     return { method, token }
+  }
+
+  /**
+   * RT-03：仅当同地址同 nonce 存在因代币余额消失而不可执行的 suspended erc20.transfer 时，
+   * 允许发往授权冷地址的同 nonce native.transfer 豁免 nativeMinSweep/minValueToCost 以消费 nonce、释放全站敞口。
+   */
+  async #isNonceCleanup(p: Proposal, method: Method, existing: Operation | undefined, sender: Address, nonce: number): Promise<boolean> {
+    if (existing || method !== 'native.transfer') return false
+    const suspended = this.#store.liveOperations().filter(
+      (o) => o.status === 'suspended' && o.method === 'erc20.transfer' && o.index === p.index && sameAddress(o.sender, sender) && o.nonce === nonce && o.asset !== 'native',
+    )
+    if (suspended.length === 0) return false
+    for (const op of suspended) {
+      const bal = await this.#client.readContract({
+        address: op.asset as Address, abi: erc20Abi, functionName: 'balanceOf', args: [sender],
+      }).catch(() => null)
+      if (bal !== null && bal < op.amount) return true
+    }
+    return false
   }
 
   #checkSequence(p: Proposal, method: Method, existing: Operation | undefined, last: Signature | undefined, fees: Fees): Operation | undefined {
@@ -504,12 +535,34 @@ export class SignerEngine {
     return gas
   }
 
+  /** 计算指定代币的未核实敞口：同 EOA 同 nonce 的 erc20.transfer 链上严格互斥按 max 计，其余按和累加。 */
+  #unverifiedExposure(asset: Address, excludeId?: string, extra?: { method: Method; sender: Address; nonce: number; amount: bigint }): bigint {
+    const erc20ByNonce = new Map<string, bigint>()
+    let total = 0n
+    const add = (method: Method, sender: Address, nonce: number, amount: bigint) => {
+      if (method === 'erc20.transfer') {
+        const key = `${sender.toLowerCase()}:${nonce}`
+        const prev = erc20ByNonce.get(key) ?? 0n
+        if (amount > prev) erc20ByNonce.set(key, amount)
+      } else {
+        total += amount
+      }
+    }
+    for (const o of this.#store.liveOperations()) {
+      if (o.id === excludeId || o.asset !== asset || o.method === 'gas.topUp') continue
+      add(o.method, o.sender, o.nonce, o.amount)
+    }
+    if (extra && extra.method !== 'gas.topUp') {
+      add(extra.method, extra.sender, extra.nonce, extra.amount)
+    }
+    for (const v of erc20ByNonce.values()) total += v
+    return total
+  }
+
   /** 在途敞口：代币在上链那一刻才变恶意时，最多只能吞掉已签名未核实的这部分。 */
-  #checkExposure(p: Proposal, token: TokenPolicy): void {
-    const inFlight = sum(this.#store.liveOperations()
-      .filter((o) => o.id !== p.id && o.asset === token.address && o.method !== 'gas.topUp')
-      .map((o) => o.amount))
-    if (inFlight + BigInt(p.amount) > token.maxUnverified) throw new Rejection('EXPOSURE_EXCEEDED', '该代币未核实到账的在途总量超过上限')
+  #checkExposure(p: Proposal, token: TokenPolicy, method: Method, sender: Address, nonce: number): void {
+    const total = this.#unverifiedExposure(token.address, p.id, { method, sender, nonce, amount: BigInt(p.amount) })
+    if (total > token.maxUnverified) throw new Rejection('EXPOSURE_EXCEEDED', '该代币未核实到账的在途总量超过上限')
   }
 
   /** 预演转账前后的真实余额：扣费代币在签名之前就会被发现，不必付出任何本金。 */
@@ -1067,8 +1120,10 @@ export class SignerEngine {
       }
       // 跨操作结算顺序兜底：若共用同一 (index, asset, authNonce) 的兄弟操作（例如 suspended 旧冷地址或旧金额授权）
       // 被外部抢先提交并合法足额送达授权冷地址，将结算归属给该兄弟操作并干净结束当前 op，绝不对诚实代币误熔断。
+      const statusRank = (s: Operation['status']) => (s === 'settled' ? 0 : s === 'open' || s === 'reorged' || s === 'suspended' ? 1 : 2)
       const siblings = this.#store.operationsByAuthNonce(op.asset, op.authNonce)
         .filter((other) => other.id !== op.id && other.index === op.index)
+        .sort((a, b) => statusRank(a.status) - statusRank(b.status))
       for (const other of siblings) {
         checkBlock = receipt.blockNumber
         const otherMatched = await this.#matchArrival(other, this.#store.signatures(other.id), receipt)
@@ -1212,25 +1267,64 @@ export class SignerEngine {
         }
       }
     }
+    const statusRank = (s: Operation['status']) => (s === 'settled' ? 0 : s === 'open' || s === 'reorged' || s === 'suspended' ? 1 : 2)
     for (const al of authLogs) {
       const key = authKey(al.args.authorizer, al.args.nonce)
       if (countedAuths.has(key)) continue
       const r = al.transactionHash === receipt.transactionHash ? receipt : await this.#receipt(al.transactionHash)
       if (r?.status !== 'success') continue
-      for (const other of this.#store.operationsByAuthNonce(token, al.args.nonce)) {
-        if (countedOps.has(other.id)) continue
+      const candidates = this.#store.operationsByAuthNonce(token, al.args.nonce).filter((other) => {
+        if (countedOps.has(other.id)) return false
         const otherFrom = this.#keys.depositAddress(other.index)
-        if (!sameAddress(al.args.authorizer, otherFrom)) continue
+        return sameAddress(al.args.authorizer, otherFrom)
+      })
+      if (candidates.length === 0) continue
+
+      // RT-01 两阶段归属：
+      // 阶段 1：跨全部共享 authNonce 的候选操作优先找精确 Transfer 日志匹配（优先 settled/LIVE 操作），避免已过期 failed 操作误占归属导致诚实代币误熔断（PoC 1B）。
+      const ordered = [...candidates].sort((a, b) => statusRank(a.status) - statusRank(b.status))
+      let exact: { op: Operation; amount: bigint } | undefined
+      for (const other of ordered) {
+        const otherFrom = this.#keys.depositAddress(other.index)
         const otherSigs = this.#store.signatures(other.id)
-        const matched =
-          otherSigs.find((s) => sameAddress(s.destination, target) && hasTransfer(r.logs, otherFrom, target, s.amount)) ??
-          (otherSigs.length > 0 && otherSigs.every((s) => sameAddress(s.destination, target)) ? otherSigs[0] : undefined)
-        if (matched) {
-          expected += matched.amount
-          countedAuths.add(key)
-          countedOps.add(other.id)
-          break
+        const matches = otherSigs.filter((s) => sameAddress(s.destination, target) && hasTransfer(r.logs, otherFrom, target, s.amount))
+        if (matches.length === 0) continue
+        const best = matches.reduce((m, s) => (s.amount > m.amount ? s : m), matches[0]!)
+        if (!exact || statusRank(other.status) < statusRank(exact.op.status) || (statusRank(other.status) === statusRank(exact.op.status) && best.amount > exact.amount)) {
+          exact = { op: other, amount: best.amount }
         }
+      }
+      if (exact) {
+        expected += exact.amount
+        countedAuths.add(key)
+        countedOps.add(exact.op.id)
+        continue
+      }
+
+      // 阶段 2：无精确日志匹配（如恶意代币扣费转出或隐藏事件）时，过滤已过期非 LIVE 的死 failed 操作，
+      // 仅在 LIVE 或 validBefore > block.timestamp 的活跃候选中取指向 target 的最大金额作为保守下界，彻底阻断 PoC 1A 突破 L。
+      let fallback: { op: Operation; amount: bigint } | undefined
+      for (const other of candidates) {
+        const live = other.status === 'open' || other.status === 'reorged' || other.status === 'suspended'
+        for (const s of this.#store.signatures(other.id)) {
+          if (!sameAddress(s.destination, target)) continue
+          let active = live
+          if (!active) {
+            try {
+              const { args } = decodeFunctionData({ abi: eip3009Abi, data: parseTransaction(s.raw).data! })
+              active = (args[4] as bigint) > block.timestamp
+            } catch {
+              active = false
+            }
+          }
+          if (!active) continue
+          if (!fallback || s.amount > fallback.amount) fallback = { op: other, amount: s.amount }
+        }
+      }
+      if (fallback) {
+        expected += fallback.amount
+        countedAuths.add(key)
+        countedOps.add(fallback.op.id)
       }
     }
     return now - was + outflow >= expected

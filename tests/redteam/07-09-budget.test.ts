@@ -21,7 +21,7 @@ test('用例 7a：白名单内高频烧 gas，两个 24 小时预算都是硬顶
   }
   await world.mine(4)
   const before = await env.balance(env.relayer)
-  const cap = { maxFeePerGas: parseGwei('50').toString(), maxPriorityFeePerGas: parseGwei('2').toString() }
+  const cap = { maxFeePerGas: parseGwei('50').toString(), maxPriorityFeePerGas: parseGwei('1.8').toString() }
   const codes = new Set<string>()
   // 顶格出价、最小额、轮流使用全部地址，24 小时不停
   for (let hour = 0; hour < 24; hour++) {

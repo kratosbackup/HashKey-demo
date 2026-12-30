@@ -42,7 +42,7 @@ for (const seed of seeds(2)) {
             ...(relayed
               ? { method: 'erc3009.transferWithAuthorization', asset: env.usd, amount: parseUnits('100', 6).toString() }
               : { method: 'native.transfer', asset: 'native' as const, amount: parseEther('0.05').toString() }),
-            maxFeePerGas: parseGwei(String(random.int(20, 50))).toString(), maxPriorityFeePerGas: parseGwei('2').toString(),
+            maxFeePerGas: parseGwei(String(random.int(20, 50))).toString(), maxPriorityFeePerGas: parseGwei('1.8').toString(),
           }
           try {
             held.push({ id: p.id, raw: (await env.signer.propose(p)).raw })

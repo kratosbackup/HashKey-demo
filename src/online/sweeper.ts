@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { parseTransaction, type Address } from 'viem'
-import { LOCAL_CHAIN_ID, type Fees } from '../shared/chain.ts'
+import { erc20Abi, LOCAL_CHAIN_ID, type Fees } from '../shared/chain.ts'
 import { crashpoint } from '../shared/crashpoint.ts'
 import { alert, errorMessage, log } from '../shared/log.ts'
 import { Rejection, type Asset, type Method, type Proposal, type SignerClient, type SignerStatus } from '../shared/protocol.ts'
@@ -93,9 +93,11 @@ export class Sweeper {
       })
       return
     }
-    // 只要实际 baseFee <= feeCap 即把 1.5x 缓冲夹紧至策略上限，消除 34~49 gwei 静默盲区
+    // 只要实际 baseFee <= feeCap 即把 1.5x 缓冲夹紧至策略上限，消除 34~49 gwei 静默盲区；
+    // 初始提案小费同时预留至少一轮 +10% 替换余量（safeInitialTipCap），避免网络小费恰等于 tipCap 时冷地址轮换永久自死锁（RT-02 PoC 2C）。
+    const safeInitialTipCap = tipCap >= 11n ? (tipCap * 10n) / 11n : tipCap
     const maxFeePerGas = max(baseFee, min(rawFees.maxFeePerGas, feeCap))
-    const maxPriorityFeePerGas = min(rawFees.maxPriorityFeePerGas, min(tipCap, feeCap - baseFee))
+    const maxPriorityFeePerGas = min(rawFees.maxPriorityFeePerGas, min(safeInitialTipCap, feeCap - baseFee))
     const fees: Fees = { maxFeePerGas, maxPriorityFeePerGas: min(maxPriorityFeePerGas, maxFeePerGas) }
     const tokens = new Map(status.tokens.map((t) => [t.address as Asset, t]))
     const localInFlight = new Map<Asset, bigint>()
@@ -399,6 +401,42 @@ export class Sweeper {
       if (op.status !== 'suspended') {
         this.#store.suspend(op.id)
         log.warn('重组后充值消失，归集无法上链，已挂起', { id: op.id, index: op.index, asset: op.asset })
+      }
+      // RT-03：suspended 的 erc20.transfer 仍占着 maxUnverified 敞口；主动区分「仅缺 ETH」与「代币消失」自动解除全站死锁
+      if (op.method === 'erc20.transfer' && op.asset !== 'native' && !this.#isBackedOff(op.id) && !this.#store.operations('open').some((o) => o.index === op.index)) {
+        const last = this.#store.attempts(op.id).findLast((a) => a.raw !== null)
+        if (last) {
+          const { address } = this.#address(op.index)
+          const [tokenBal, ethBal, baseFee, rawFees] = await Promise.all([
+            this.#sources.primary.readContract({ address: op.asset, abi: erc20Abi, functionName: 'balanceOf', args: [address] }).catch(() => null),
+            this.#sources.primary.getBalance({ address }),
+            this.#sources.latestBaseFee(),
+            this.#sources.currentFees(),
+          ])
+          const feeCap = BigInt(status.maxFeePerGas)
+          const tipCap = BigInt(status.maxPriorityFeePerGas)
+          if (baseFee <= feeCap && rawFees.maxPriorityFeePerGas <= tipCap) {
+            const safeInitialTipCap = tipCap >= 11n ? (tipCap * 10n) / 11n : tipCap
+            const maxFeePerGas = max(baseFee, min(rawFees.maxFeePerGas, feeCap))
+            const maxPriorityFeePerGas = min(rawFees.maxPriorityFeePerGas, min(safeInitialTipCap, feeCap - baseFee))
+            const fees: Fees = { maxFeePerGas, maxPriorityFeePerGas: min(maxPriorityFeePerGas, maxFeePerGas) }
+            const opAmount = BigInt(last.proposal.amount)
+            if (tokenBal !== null && tokenBal >= opAmount) {
+              // PoC 3B：代币完好保留、仅 ETH 被重组带走 -> 绕过 room < minSweep 直接补气救活 op
+              const tokenInfo = status.tokens.find((t) => t.address === op.asset)
+              if (!tokenInfo?.paused) {
+                const opened = await this.#start('gas.topUp', op.index, op.asset, opAmount, address, fees, status)
+                if (!opened) this.#recordRetryBackoff(op.id)
+              }
+            } else if (tokenBal !== null && tokenBal < opAmount) {
+              // PoC 3A：代币已消失 -> 用地址上剩余 ETH 发同 nonce 清理 native.transfer 至授权冷地址，消费 nonce 释放全站敞口
+              if (ethBal >= 21_000n * fees.maxFeePerGas) {
+                const opened = await this.#start('native.transfer', op.index, 'native', ethBal, status.destination!.address, fees, status)
+                if (!opened) this.#recordRetryBackoff(op.id)
+              }
+            }
+          }
+        }
       }
     }
   }
