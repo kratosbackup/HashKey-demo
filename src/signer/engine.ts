@@ -397,23 +397,19 @@ export class SignerEngine {
     const multCap = maxFeeBaseMultiplier !== undefined ? baseFee * maxFeeBaseMultiplier + fees.maxPriorityFeePerGas : 0n
     const bufCap = maxFeeBaseBufferGwei !== undefined ? baseFee + maxFeeBaseBufferGwei : 0n
     let ceiling = maxBigInt(multCap, bufCap)
+    const lowTipRescue = (sig: Signature | undefined) =>
+      Boolean(sig && effectiveMarketTip > 0n && sig.maxPriorityFeePerGas < effectiveMarketTip && fees.maxPriorityFeePerGas >= effectiveMarketTip)
     if (existing && last && existing.method !== 'gas.topUp' && !sameAddress(last.destination, coldAddress)) {
       ceiling = maxBigInt(ceiling, (last.maxFeePerGas * 5n + 3n) / 4n)
     } else if (remedialFor) {
       const lastErc20 = this.#store.signatures(remedialFor.id).at(-1)
-      if (lastErc20 && !sameAddress(lastErc20.destination, coldAddress)) {
+      if (lastErc20 && (!sameAddress(lastErc20.destination, coldAddress) || lowTipRescue(lastErc20))) {
         ceiling = maxBigInt(ceiling, (lastErc20.maxFeePerGas * 5n + 3n) / 4n)
       }
-    } else if (
-      existing &&
-      last &&
-      effectiveMarketTip > 0n &&
-      last.maxPriorityFeePerGas < effectiveMarketTip &&
-      fees.maxPriorityFeePerGas >= effectiveMarketTip
-    ) {
-      // R21-HIGH-2 一次性低小费救援豁免（零棘轮）：仅当上一版小费低于有效市场小费且本笔一次提升至有效市场水平时，
-      // 允许单次 +10% 替换解除 R8b vs R26 Catch-22；下一次因 last.tip >= effectiveMarketTip 立即失效
-      ceiling = maxBigInt(ceiling, (last.maxFeePerGas * 11n + 9n) / 10n)
+    } else if (existing && lowTipRescue(last)) {
+      // R21-HIGH-2 / R22-MED-1 一次性低小费救援豁免（零棘轮）：仅当上一版小费低于有效市场小费且本笔一次提升至有效市场水平时，
+      // 允许单次 +25% 替换（同时兼容 Dispatcher +10% 与 Sweeper +15%）；下一次因 last.tip >= effectiveMarketTip 立即失效
+      ceiling = maxBigInt(ceiling, (last!.maxFeePerGas * 5n + 3n) / 4n)
     }
     if (fees.maxFeePerGas > ceiling) {
       throw new Rejection('FEE_ABOVE_MARKET', `maxFeePerGas 超过当前市场动态上限 ${ceiling}`)

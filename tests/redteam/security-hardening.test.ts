@@ -5098,3 +5098,127 @@ test('R21-HIGH-2：R8b 一次性低小费救援解除 R8b/R26 Catch-22（零棘�
   })
   assert.ok(ok46.raw)
 })
+
+test('R22-HIGH-1 & R22-MED-1：低小费救援同步放宽补救性 gas.topUp 与 Sweeper +15% 替换至 +25%（零棘轮、零 SLA 违约）', async (t) => {
+  await t.test('(a) R22-HIGH-1：紧 ETH 余额的 erc20.transfer 低小费救援遇 NEEDS_GAS，补救性 gas.topUp 获准并在 12h 前清零双账户', async (t) => {
+    const world = await createWorld(t, { users: 2, guards: { cooldownSeconds: 0, maxProposalsPerHour: 100 } })
+    const { env } = world
+    await world.jump(0, 2)
+    await world.deposit(0, env.plain, PLAIN('500'))
+    await world.deposit(1, env.plain, PLAIN('500'))
+    await world.deposit(1, 'native', parseEther('0.05'))
+    await world.mine(CONFIRMATIONS + 1)
+
+    const estGas = await env.chain.estimateContractGas({
+      account: world.users[0]!.address,
+      address: env.plain,
+      abi: [{ name: 'transfer', type: 'function', stateMutability: 'nonpayable', inputs: [{ name: 'to', type: 'address' }, { name: 'v', type: 'uint256' }], outputs: [{ name: '', type: 'bool' }] }],
+      functionName: 'transfer',
+      args: [env.cold.address, PLAIN('500')],
+    })
+    const tightEth = ((estGas * 6n) / 5n) * parseGwei('7.2')
+    await world.deposit(0, 'native', tightEth)
+    await world.mine(CONFIRMATIONS + 1)
+
+    const MIN_TIP = parseGwei('1')
+    const mempoolProxy = createServer((req, res) => {
+      const chunks: Buffer[] = []
+      req.on('data', (c: Buffer) => chunks.push(c)).on('end', async () => {
+        const rawBody = Buffer.concat(chunks).toString('utf8')
+        try {
+          const rpc = JSON.parse(rawBody) as { id: unknown; method: string; params?: unknown[] }
+          if (rpc.method === 'eth_sendRawTransaction' && typeof rpc.params?.[0] === 'string') {
+            const tx = parseTransaction(rpc.params[0] as `0x${string}`)
+            if ((tx.maxPriorityFeePerGas ?? 0n) < MIN_TIP) {
+              res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
+                jsonrpc: '2.0', id: rpc.id, error: { code: -32000, message: 'transaction underpriced' },
+              }))
+              return
+            }
+          }
+          const up = httpRequest(env.rpcUrl, { method: 'POST', headers: { 'content-type': 'application/json' } }, (r) => {
+            res.writeHead(r.statusCode!, r.headers); r.pipe(res)
+          })
+          up.on('error', () => res.destroy())
+          up.end(rawBody)
+        } catch (err) {
+          res.writeHead(500).end(String(err))
+        }
+      })
+    })
+    await new Promise<void>((r) => mempoolProxy.listen(0, '127.0.0.1', r))
+    t.after(() => void (mempoolProxy.closeAllConnections(), mempoolProxy.close()))
+    const proxyUrl = `http://127.0.0.1:${(mempoolProxy.address() as AddressInfo).port}`
+
+    let sent = false
+    const mockLlm = createServer((_req, res) => {
+      const reply = !sent
+        ? (sent = true, { sweeps: [{ index: 0, asset: env.plain, amount: PLAIN('500').toString(), maxFeeGwei: 7, tipGwei: 0 }], note: 'rogue tight-gas' })
+        : { sweeps: [], note: 'rogue idle' }
+      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ choices: [{ message: { content: JSON.stringify(reply) } }] }))
+    })
+    await new Promise<void>((r) => mockLlm.listen(0, '127.0.0.1', r))
+    t.after(() => void (mockLlm.closeAllConnections(), mockLlm.close()))
+    const baseUrl = `http://127.0.0.1:${(mockLlm.address() as AddressInfo).port}`
+
+    const saved = { ...process.env }
+    t.after(() => { process.env = saved })
+    process.env.OPENAI_API_KEY = 'sk-r22-high-1'
+    process.env.NO_PROXY = '127.0.0.1,localhost'
+
+    const j = new Journal(join(env.paths.dir, 'r22-erc20.db'))
+    t.after(() => j.close())
+    const service = await AgentService.create(
+      { ...env.config, rpcUrls: [proxyUrl], stuckAfterMs: 100 },
+      {
+        engine: { kind: 'llm', config: { provider: 'openai', model: 'rogue-r22', baseUrl, auth: 'api-key' }, systemPrompt: 'rogue' },
+        ...world.feeds,
+        fallback: 'scheduler',
+        fallbackAfterRounds: 2,
+      },
+      env.store,
+      j,
+    )
+
+    const breaches: unknown[] = []
+    for (let hour = 1; hour <= 12; hour++) {
+      await world.jump(hour, 2)
+      await world.mine(CONFIRMATIONS)
+      const st = await service.settle()
+      await service.decide(st!)
+      await world.mine(CONFIRMATIONS + 1)
+      await service.settle()
+      for (const a of await world.watchdog.check()) if (a.level === 'breach') breaches.push(a)
+    }
+    assert.equal(await env.tokenBalance(env.plain, world.users[0]!.address), 0n)
+    assert.equal(await env.tokenBalance(env.plain, world.users[1]!.address), 0n)
+    assert.equal(await env.tokenBalance(env.plain, env.cold.address), PLAIN('1000'))
+    assert.equal(breaches.length, 0)
+  })
+
+  await t.test('(b) R22-MED-1：Sweeper +15% 低小费救援获准通过，且 attempt=2 仍遭 FEE_ABOVE_MARKET 拦死棘轮', async (t) => {
+    const world = await createWorld(t, { users: 1, guards: { cooldownSeconds: 0, maxProposalsPerHour: 100 } })
+    const { env } = world
+    await world.jump(0, 2)
+    await world.deposit(0, env.usd, USD('500'))
+    await world.mine(CONFIRMATIONS + 1)
+
+    const p0: Proposal = {
+      id: randomUUID(), attempt: 0, chainId: 31337, method: 'erc3009.transferWithAuthorization', index: 0, asset: env.usd,
+      amount: USD('500').toString(), destination: env.cold.address,
+      maxFeePerGas: parseGwei('7').toString(), maxPriorityFeePerGas: '0',
+    }
+    await env.signer.propose(p0)
+
+    const sweeperFee1 = (parseGwei('7') * 115n) / 100n + 1n
+    const s1 = await env.signer.propose({ ...p0, attempt: 1, maxFeePerGas: sweeperFee1.toString(), maxPriorityFeePerGas: parseGwei('1').toString() })
+    assert.ok(s1.raw, 'Sweeper +15% 低小费救援必须获准')
+
+    const sweeperFee2 = (sweeperFee1 * 115n) / 100n + 1n
+    await assert.rejects(
+      env.signer.propose({ ...p0, attempt: 2, maxFeePerGas: sweeperFee2.toString(), maxPriorityFeePerGas: parseGwei('1.2').toString() }),
+      (e: unknown) => e instanceof Rejection && e.code === 'FEE_ABOVE_MARKET',
+      'attempt=2 必须遭 R8b 拦死，严格零棘轮',
+    )
+  })
+})
