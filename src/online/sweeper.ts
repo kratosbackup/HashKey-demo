@@ -1,11 +1,12 @@
 import { randomUUID } from 'node:crypto'
 import { parseTransaction, type Address } from 'viem'
-import { erc20Abi, LOCAL_CHAIN_ID, selfCancelCost, type Fees } from '../shared/chain.ts'
+import { LOCAL_CHAIN_ID, type Fees } from '../shared/chain.ts'
 import { crashpoint } from '../shared/crashpoint.ts'
 import { buildReplacement, computeInitialFees, feePolicyOf, type Market } from '../shared/fees.ts'
 import { alert, errorMessage, log } from '../shared/log.ts'
 import { isRelayed, Rejection, type Asset, type Method, type Proposal, type SignerClient, type SignerStatus } from '../shared/protocol.ts'
-import { isSelfCancelRaw, STALE, staleReason } from '../shared/self-cancel.ts'
+import { recoverSuspended, remedyFor, unaffordable, type Signed } from '../shared/recovery.ts'
+import { STALE, staleReason } from '../shared/self-cancel.ts'
 import type { Config } from './config.ts'
 import type { Attempt, DepositAddress, LedgerStore, Operation } from './store.ts'
 import type { Sources } from './sources.ts'
@@ -198,19 +199,7 @@ export class Sweeper {
       if (err.code === 'NONCE_CONSUMED') return // 刚好上链了，等结算即可
       // 充值地址付不起替换的手续费（费用上涨、冷地址轮换，或只能自取消）时，发起补救性 gas.topUp 解除死锁；
       // RT25-03：补气交易本身用当前市场费率，与目标替换的费率解耦，补多少由签名机按目标下一次替换的出价核算。
-      const remedy = await this.#remedy(op, proposal, err.code, status)
-      if (remedy) {
-        const hasOpenTopUp = this.#store.operations('open').some((o) => o.index === op.index && o.method === 'gas.topUp')
-        if (!hasOpenTopUp) {
-          const { address } = this.#address(op.index)
-          const { fees } = await this.#initialFees(status)
-          if (fees) await this.#start('gas.topUp', op.index, remedy.asset, remedy.amount, address, fees, status)
-          const openedTopUp = this.#store.operations('open').some((o) => o.index === op.index && o.method === 'gas.topUp')
-          if (openedTopUp) this.#retryBackoff.delete(op.id)
-          else this.#recordRetryBackoff(op.id)
-        }
-        return
-      }
+      if (await this.#remedied(op, proposal, err.code, status)) return
       this.#recordRetryBackoff(op.id)
       alert(`replace:${op.id}:${err.code}`, '替换交易被签名机拒绝，继续等待原交易', { id: op.id, code: err.code, reason: err.message })
       return
@@ -232,25 +221,33 @@ export class Sweeper {
     alert(`rejected:${err.code}:${op.asset}`, '签名机拒绝提案，退避后重试', { id: op.id, index: op.index, asset: op.asset, code: err.code, reason: err.message })
   }
 
-  /** 在途自付操作的替换因缺手续费被拒时，该以哪笔归集的名义补气；与手续费无关的拒绝返回 null。 */
-  async #remedy(op: Operation, proposal: Proposal, code: string, status: SignerStatus): Promise<{ asset: Asset; amount: bigint } | null> {
-    if (isRelayed(op.method)) return null
-    const own = { asset: op.asset, amount: BigInt(proposal.amount) }
-    if (code === 'NEEDS_GAS') return own
-    // 自取消付不起手续费时报余额不足；其他情形的余额不足是本金没了，补气无济于事
-    if (code !== 'INSUFFICIENT_BALANCE') return null
-    const raw = this.#store.attempts(op.id).findLast((a) => a.raw !== null)?.raw
-    const cancelling = await isSelfCancelRaw(raw)
-    if (op.method === 'erc20.transfer') return cancelling || status.tokens.some((t) => t.address === op.asset && t.paused) ? own : null
-    if (!cancelling) return null
-    // 清理交易占着某笔挂起归集的 nonce，补气记在那笔归集的代币名下
-    const { nonce } = parseTransaction(raw!)
-    for (const o of this.#store.operations('suspended')) {
-      if (o.index !== op.index || o.method !== 'erc20.transfer') continue
-      const blocked = this.#store.attempts(o.id).findLast((a) => a.raw !== null)
-      if (blocked && parseTransaction(blocked.raw!).nonce === nonce) return { asset: o.asset, amount: BigInt(blocked.proposal.amount) }
-    }
-    return null
+  /** 最近一版签名；从未签出则为 null。 */
+  #signed(op: Pick<Operation, 'id'>): Signed | null {
+    const last = this.#store.attempts(op.id).findLast((a) => a.raw !== null)
+    return last ? { proposal: last.proposal, raw: last.raw! } : null
+  }
+
+  /** 充值地址付不起在途操作的手续费时发起补气，发不出去则退避；返回这次拒绝是否由补气负责。 */
+  async #remedied(op: Operation, proposal: Proposal, code: string, status: SignerStatus): Promise<boolean> {
+    const suspended = this.#store.operations('suspended').flatMap((o) => this.#signed(o) ?? [])
+    const remedy = await remedyFor(proposal, this.#signed(op)?.raw, code, status, suspended)
+    if (!remedy) return false
+    if (this.#awaitingTopUp(op) || this.#isBackedOff(op.id)) return true // 后者是本轮已经试过
+    const { fees } = await this.#initialFees(status)
+    if (fees) await this.#start('gas.topUp', op.index, remedy.asset, remedy.amount, this.#address(op.index).address, fees, status)
+    if (this.#awaitingTopUp(op)) this.#retryBackoff.delete(op.id)
+    else this.#recordRetryBackoff(op.id)
+    return true
+  }
+
+  /** 同地址的补气正在路上：等它到账再换签，避免重复因缺气被拒、浪费提案配额。 */
+  #awaitingTopUp(op: Operation): boolean {
+    return !isRelayed(op.method) && this.#store.operations('open').some((o) => o.index === op.index && o.method === 'gas.topUp')
+  }
+
+  /** 重提一版尚未拿到签名的提案（崩溃恢复，或冷地址已变更后的换签）。 */
+  async #resume(op: Operation, attempt: Attempt, status: SignerStatus): Promise<void> {
+    if (!this.#awaitingTopUp(op) && !this.#isBackedOff(op.id)) await this.#sign(op, attempt, status)
   }
 
   // ---- 跟踪 ----
@@ -258,10 +255,7 @@ export class Sweeper {
   async #track(op: Operation, status: SignerStatus): Promise<void> {
     const attempts = this.#store.attempts(op.id)
     const last = attempts.at(-1)!
-    if (last.raw === null) {
-      await this.#sign(op, last, status)
-      return
-    }
+    if (last.raw === null) return this.#resume(op, last, status)
 
     const result = await this.#signer.settle(op.id)
     if (result.status === 'settled') {
@@ -288,32 +282,39 @@ export class Sweeper {
       return
     }
 
+    await this.#push(op, status)
+  }
+
+  /** 仍未上链：旧签名不能再广播、出价低于 base fee 或超时卡单时用同一 nonce 加价替换，否则重播。 */
+  async #push(op: Operation, status: SignerStatus): Promise<void> {
+    const attempts = this.#store.attempts(op.id)
+    const last = attempts.findLast((a) => a.raw !== null)!
     const stale = await staleReason(last.proposal, last.raw, status)
-    const awaitingTopUp = () => !isRelayed(op.method) && this.#store.operations('open').some((o) => o.index === op.index && o.method === 'gas.topUp')
-    // 同地址已有补救性 gas.topUp 在途时先等待其确认，避免重复因缺气被拒、浪费提案配额
-    if (awaitingTopUp() || this.#isBackedOff(op.id)) {
-      if (!stale) await this.#broadcast(op, status)
-      return
+    const ready = !this.#awaitingTopUp(op) && !this.#isBackedOff(op.id)
+    // 已不能广播的旧签名付不付得起无关紧要，直接替换
+    if (ready && !stale && !isRelayed(op.method)) {
+      const code = await unaffordable(this.#sources.primary, { proposal: last.proposal, raw: last.raw! }, this.#address(op.index).address)
+      if (code) await this.#remedied(op, last.proposal, code, status)
     }
-    if (stale || Date.now() - last.createdAt >= this.#config.stuckAfterMs) {
-      const next = buildReplacement(last.proposal, status, await this.#market(), HEADROOM_PCT)
-      if (next) {
-        this.#store.addAttempt(next)
-        await this.#sign(op, this.#store.attempts(op.id).at(-1)!, status)
-        if (this.#store.attempts(op.id).length > attempts.length) {
-          this.#retryBackoff.delete(op.id)
-          return
+    // 补气发不出去不妨碍照常判断是否该替换
+    if (ready && !this.#awaitingTopUp(op)) {
+      const market = await this.#market()
+      if (stale || market.baseFee > BigInt(last.proposal.maxFeePerGas) || Date.now() - last.createdAt >= this.#config.stuckAfterMs) {
+        const next = buildReplacement(last.proposal, status, market, HEADROOM_PCT)
+        if (next) {
+          this.#store.addAttempt(next)
+          await this.#sign(op, this.#store.attempts(op.id).at(-1)!, status)
+          if (this.#store.attempts(op.id).length > attempts.length) {
+            this.#retryBackoff.delete(op.id)
+            return
+          }
         }
-        if (stale) {
-          if (!awaitingTopUp()) alert(`${stale}:${op.id}`, `${STALE[stale]}且替换交易未成功，停止广播旧签名`, { id: op.id })
-          return
+        if ((stale || !next) && !this.#awaitingTopUp(op)) {
+          alert(`${stale ?? 'stuck'}:${op.id}`, `${stale ? `${STALE[stale]}，停止广播旧签名` : '交易卡住，继续等待'}：${next ? '替换交易未成功' : '加价会超过策略上限'}`, { id: op.id })
         }
-      } else {
-        alert(`${stale ?? 'stuck'}:${op.id}`, stale ? `${STALE[stale]}但加价会超过策略上限，停止广播旧签名` : '交易卡住且加价会超过策略上限，继续等待', { id: op.id })
-        if (stale) return
       }
     }
-    await this.#broadcast(op, status)
+    if (!stale) await this.#broadcast(op, status)
   }
 
   /** 结论被重组推翻的操作：按新主链重新核实；又变回未决时重新打开，走正常的重播与加价流程。 */
@@ -323,64 +324,18 @@ export class Sweeper {
       const reopened = this.#store.reopen(op)
       const attempts = this.#store.attempts(op.id)
       const latestAttempt = attempts.at(-1)
-      if (!reopened && latestAttempt && latestAttempt.raw === null) {
-        await this.#sign(op, latestAttempt, status)
-        return
-      }
+      if (latestAttempt?.raw === null) return this.#resume(op, latestAttempt, status)
       const last = attempts.findLast((a) => a.raw !== null)
       const relayed = isRelayed(op.method)
       const active = reopened
         ? undefined
         : this.#store.operations('open').find((o) => o.index === op.index && (o.method === 'native.transfer' || o.method === 'erc20.transfer'))
-      const activeSigned = active ? this.#store.attempts(active.id).findLast((a) => a.raw !== null) : undefined
-      const blocksActiveNonce = Boolean(
-        !reopened && !relayed && last?.raw && active && activeSigned?.raw &&
-        (active.method === 'native.transfer' || active.method === 'erc20.transfer') &&
-        parseTransaction(last.raw).nonce! < parseTransaction(activeSigned.raw).nonce!,
-      )
-      const stale = last ? await staleReason(last.proposal, last.raw, status) : null
-      // 旧签名已不能再广播：交给下一轮 #track 换签，绝不重播
-      if (stale && reopened) return
-      if (!reopened && !relayed && !blocksActiveNonce) {
-        // 充值地址自付手续费的旧操作与同地址当前 open 操作共用同一地址 nonce，禁止重播劫持新操作
-        if (stale) return
-        log.warn('同地址已有活跃操作，跳过重播已挂起的旧签名', { id: op.id, method: op.method, index: op.index })
-        return
-      }
-      // 对于未能 reopen 但阻塞 relayer 队列或同地址更早 nonce 的重组操作：
-      // 只要旧签名已不能再广播、当前 baseFee 高于已签 maxFeePerGas 或已超时卡住（且未处于退避期），立即加价/改签疏通 nonce 空洞
-      if (!reopened && last && (relayed || blocksActiveNonce)) {
-        if (!this.#isBackedOff(op.id)) {
-          const market = await this.#market()
-          const needBump = stale !== null || market.baseFee > BigInt(last.proposal.maxFeePerGas) || Date.now() - last.createdAt >= this.#config.stuckAfterMs
-          if (needBump) {
-            const next = buildReplacement(last.proposal, status, market, HEADROOM_PCT)
-            if (next) {
-              this.#store.addAttempt(next)
-              await this.#sign(op, this.#store.attempts(op.id).at(-1)!, status)
-              if (this.#store.attempts(op.id).length > attempts.length) {
-                this.#retryBackoff.delete(op.id)
-                return
-              }
-              if (stale) {
-                alert(`${stale}:${op.id}`, `${STALE[stale]}且重组操作替换未成功，停止广播旧签名`, { id: op.id })
-                return
-              }
-            } else {
-              alert(
-                `${stale ?? 'stuck'}:${op.id}`,
-                stale ? `${STALE[stale]}但重组操作加价会超过策略上限，停止广播旧签名` : '重组操作卡住且加价会超过策略上限，继续等待',
-                { id: op.id },
-              )
-              if (stale) return
-            }
-          }
-        } else if (stale) {
-          return
-        }
-      }
-      // relayer 发出的操作，或深重组回滚后 nonce 严格早于同地址活跃操作的旧自付交易，仍要重播以避免 nonce 空洞卡死后续操作
-      await this.#broadcast(op, status)
+      const activeSigned = active && this.#signed(active)
+      // relayer 发出的操作，或 nonce 早于同地址活跃操作的自付交易，不推进就会留下 nonce 空洞卡死后续操作；
+      // 其余自付操作与活跃操作共用同一 nonce 或排在它后面，不得重播以免劫持它
+      const blocking = relayed || (last && activeSigned && parseTransaction(last.raw!).nonce! < parseTransaction(activeSigned.raw).nonce!)
+      if (reopened || blocking) await this.#push(op, status)
+      else log.warn('同地址已有活跃操作，跳过重播已挂起的旧签名', { id: op.id, method: op.method, index: op.index })
     } else if (result.status === 'settled' && result.blockNumber <= (this.#store.cursor()?.number ?? -1)) {
       this.#store.settle(op, result.hash, result.blockNumber, BigInt(result.received))
     } else if (result.status === 'failed') {
@@ -390,43 +345,28 @@ export class Sweeper {
         this.#store.suspend(op.id)
         log.warn('重组后充值消失，归集无法上链，已挂起', { id: op.id, index: op.index, asset: op.asset })
       }
-      // RT-03 / R24 统一三态自愈状态机：suspended erc20.transfer 仍占 maxUnverified 敞口，按链上实际余额分三支自动解除全站死锁
-      if (op.method === 'erc20.transfer' && op.asset !== 'native' && !this.#isBackedOff(op.id) && !this.#store.operations('open').some((o) => o.index === op.index)) {
-        const last = this.#store.attempts(op.id).findLast((a) => a.raw !== null)
-        if (last) {
-          const { address } = this.#address(op.index)
-          const [tokenBal, ethBal, { fees }] = await Promise.all([
-            this.#sources.primary.readContract({ address: op.asset, abi: erc20Abi, functionName: 'balanceOf', args: [address] }).catch(() => null),
-            this.#sources.primary.getBalance({ address }),
-            this.#initialFees(status),
-          ])
-          if (fees) {
-            const opAmount = BigInt(last.proposal.amount)
-            if (tokenBal !== null && tokenBal >= opAmount) {
-              const tokenInfo = status.tokens.find((t) => t.address === op.asset)
-              if (!tokenInfo?.paused) {
-                // 分支 A（ethBal > 0）：直接发同 nonce 低价新 erc20.transfer 覆写高价旧签（若仍缺气，#rejected 自动转入分支 B 补气）；
-                // 分支 B（ethBal === 0）：直接补气至当前油价需求，下轮进分支 A 或令旧签恢复上链。
-                const method: Method = ethBal > 0n ? 'erc20.transfer' : 'gas.topUp'
-                const dest = method === 'gas.topUp' ? address : status.destination!.address
-                const { occupied } = await this.#start(method, op.index, op.asset, opAmount, dest, fees, status)
-                if (!occupied) this.#recordRetryBackoff(op.id)
-              }
-            } else if (tokenBal !== null && tokenBal < opAmount) {
-              // 分支 C（代币消失）：付得起就发 amount=0 清理 native.transfer（R25-A4：后续加价替换不撞 BELOW_MINIMUM）；
-              // 付不起，或估算之后 L1 费用又上涨而被拒，则先发极小额清理 gas.topUp
-              const cold = status.destination!.address
-              const cost = await selfCancelCost(this.#sources.primary, address, parseTransaction(last.raw!).nonce!, fees)
-              const cleanup = ethBal >= cost ? await this.#start('native.transfer', op.index, 'native', 0n, cold, fees, status) : null
-              const { occupied } = cleanup && cleanup.rejected !== 'INSUFFICIENT_BALANCE'
-                ? cleanup
-                : await this.#start('gas.topUp', op.index, op.asset, opAmount, address, fees, status)
-              if (!occupied) this.#recordRetryBackoff(op.id)
-            }
-          }
-        }
-      }
+      await this.#recoverSuspended(op, status)
     }
+  }
+
+  /** 挂起的代币归集仍占着敞口；同地址空闲时按 recoverSuspended 的判断让它有个了结。 */
+  async #recoverSuspended(op: Operation, status: SignerStatus): Promise<void> {
+    const stuck = this.#signed(op)
+    if (!stuck || op.method !== 'erc20.transfer' || this.#isBackedOff(op.id) || this.#store.operations('open').some((o) => o.index === op.index)) return
+    const { address } = this.#address(op.index)
+    const { fees } = await this.#initialFees(status)
+    if (!fees) return
+    const step = await recoverSuspended(this.#sources.primary, stuck, address, fees, status)
+    if (!step) return
+    const cold = status.destination!.address
+    const amount = BigInt(stuck.proposal.amount)
+    const topUp = () => this.#start('gas.topUp', op.index, op.asset, amount, address, fees, status)
+    let started = step === 'topUp' ? await topUp()
+      : step === 'cleanup' ? await this.#start('native.transfer', op.index, 'native', 0n, cold, fees, status)
+      : await this.#start('erc20.transfer', op.index, op.asset, amount, cold, fees, status)
+    // 估算之后 L1 费用又上涨，清理交易付不起了
+    if (step === 'cleanup' && started.rejected === 'INSUFFICIENT_BALANCE') started = await topUp()
+    if (!started.occupied) this.#recordRetryBackoff(op.id)
   }
 
   /** 广播最新一份签名。付往旧冷地址或会调用已熔断代币的签名一律不广播；失败不影响状态，下一轮会重播。 */

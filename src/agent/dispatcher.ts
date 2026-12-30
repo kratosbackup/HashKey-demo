@@ -1,13 +1,14 @@
 import { randomUUID } from 'node:crypto'
-import { parseTransaction, recoverTransactionAddress, type TransactionSerialized } from 'viem'
-import { erc20Abi, LOCAL_CHAIN_ID, selfCancelCost, type Fees } from '../shared/chain.ts'
+import { parseTransaction, recoverTransactionAddress, type Address, type Hex, type TransactionSerialized } from 'viem'
+import { LOCAL_CHAIN_ID, type Fees } from '../shared/chain.ts'
 import type { Sources } from '../online/sources.ts'
 import type { LedgerStore } from '../online/store.ts'
 import { crashpoint } from '../shared/crashpoint.ts'
 import { buildReplacement, computeInitialFees, feePolicyOf, type Market } from '../shared/fees.ts'
 import { alert, errorMessage, log } from '../shared/log.ts'
-import { isRelayed, proposalSchema, Rejection, type Proposal, type SignerClient, type SignerStatus } from '../shared/protocol.ts'
-import { isSelfCancelRaw, STALE, staleReason } from '../shared/self-cancel.ts'
+import { conflicts, isRelayed, proposalSchema, Rejection, type Asset, type Method, type Proposal, type SignerClient, type SignerStatus } from '../shared/protocol.ts'
+import { recoverSuspended, remedyFor, unaffordable, type Signed } from '../shared/recovery.ts'
+import { STALE, staleReason } from '../shared/self-cancel.ts'
 import type { Journal, JournalAttempt, JournalOperation } from './journal.ts'
 
 /** 结论所在区块在这么多块以内仍会复查是否被重组。 */
@@ -134,9 +135,7 @@ export class Dispatcher {
         this.#journal.record(next, { chainTime })
         if (depth < 2) {
           const code = await this.#sign(next, depth + 1, chainTime, recordBackoff)
-          if (code === 'NEEDS_GAS' && next.method === 'erc20.transfer') {
-            await this.#requestRemedialTopUp(next)
-          }
+          if (code !== null) await this.#refused(next, code, latest)
           return code
         }
         return err.code
@@ -194,7 +193,10 @@ export class Dispatcher {
   async #settle(op: JournalOperation, status: SignerStatus, cursor: number): Promise<void> {
     const attempts = this.#journal.attempts(op.id)
     const last = attempts.at(-1)!
-    if (last.raw === null) return void (await this.#sign(last.proposal, 0, undefined, false, true))
+    if (last.raw === null) {
+      if (!this.#awaitingTopUp(last.proposal) && !this.#isBackedOff(op.id)) await this.#sign(last.proposal, 0, undefined, false, true)
+      return
+    }
 
     const result = await this.#signer.settle(op.id)
     switch (result.status) {
@@ -218,99 +220,14 @@ export class Dispatcher {
           this.#retryBackoff.delete(op.id)
           this.#journal.conclude(op.id, 'suspended')
         }
-        // RT-03 / R24 统一三态自愈状态机：suspended erc20.transfer 仍占 maxUnverified 敞口，按链上实际余额分三支自动解除全站死锁
-        if (
-          last.proposal.method === 'erc20.transfer'
-          && last.proposal.asset !== 'native'
-          && status.destination
-          && !this.#isBackedOff(op.id)
-          && !this.#journal.operations('open').some((o) => this.#journal.attempts(o.id)[0]?.proposal.index === last.proposal.index)
-        ) {
-          const depositAddress = this.#ledger?.addresses().find((a) => a.index === last.proposal.index)?.address
-            ?? (last.raw ? await recoverTransactionAddress({ serializedTransaction: last.raw as TransactionSerialized }) : undefined)
-          if (depositAddress) {
-            const [tokenBal, ethBal, market] = await Promise.all([
-              this.#sources.primary.readContract({ address: last.proposal.asset, abi: erc20Abi, functionName: 'balanceOf', args: [depositAddress] }).catch(() => null),
-              this.#sources.primary.getBalance({ address: depositAddress }),
-              this.#market(),
-            ])
-            const fees = computeInitialFees(feePolicyOf(status), market, HEADROOM_PCT)
-            if (fees) {
-              const { maxFeePerGas: maxFee, maxPriorityFeePerGas: tip } = fees
-              const opAmount = BigInt(last.proposal.amount)
-              const priced: Proposal = {
-                ...last.proposal,
-                maxFeePerGas: maxFee.toString(),
-                maxPriorityFeePerGas: tip.toString(),
-              }
-              if (tokenBal !== null && tokenBal >= opAmount) {
-                const tokenInfo = status.tokens.find((t) => t.address === last.proposal.asset)
-                if (!tokenInfo?.paused) {
-                  if (ethBal > 0n) {
-                    // 分支 A：先尝试发同 nonce 低价新 erc20.transfer 覆写高价旧签；若遇 NEEDS_GAS 再自动转入分支 B 补气
-                    const chainTime = await this.#latestTimestamp()
-                    const fresh: Proposal = {
-                      id: randomUUID(),
-                      attempt: 0,
-                      chainId: LOCAL_CHAIN_ID,
-                      method: 'erc20.transfer',
-                      index: last.proposal.index,
-                      asset: last.proposal.asset,
-                      amount: opAmount.toString(),
-                      destination: status.destination.address,
-                      maxFeePerGas: maxFee.toString(),
-                      maxPriorityFeePerGas: tip.toString(),
-                    }
-                    this.#journal.record(fresh, { chainTime })
-                    const code = await this.#sign(fresh, 0, chainTime)
-                    if (code === 'NEEDS_GAS') {
-                      const topUpCode = await this.#requestRemedialTopUp(priced, last.raw!)
-                      this.#backoffUnlessTransient(op.id, topUpCode)
-                    } else this.#backoffUnlessTransient(op.id, code)
-                  } else {
-                    // 分支 B：ethBal === 0 直接补气至当前油价需求
-                    this.#backoffUnlessTransient(op.id, await this.#requestRemedialTopUp(priced, last.raw!))
-                  }
-                }
-              } else if (tokenBal !== null && tokenBal < opAmount) {
-                // 分支 C：代币消失 -> 付得起就发 amount=0 清理 native.transfer（R25-A4）；
-                // 付不起，或估算之后 L1 费用又上涨而被拒，则先发极小额清理 gas.topUp
-                const cost = await selfCancelCost(this.#sources.primary, depositAddress, parseTransaction(last.raw!).nonce!, fees)
-                let code: string | null = 'INSUFFICIENT_BALANCE'
-                if (ethBal >= cost) {
-                  const chainTime = await this.#latestTimestamp()
-                  const cleanup: Proposal = {
-                    id: randomUUID(),
-                    attempt: 0,
-                    chainId: LOCAL_CHAIN_ID,
-                    method: 'native.transfer',
-                    index: last.proposal.index,
-                    asset: 'native',
-                    amount: '0',
-                    destination: status.destination.address,
-                    maxFeePerGas: maxFee.toString(),
-                    maxPriorityFeePerGas: tip.toString(),
-                  }
-                  this.#journal.record(cleanup, { chainTime })
-                  code = await this.#sign(cleanup, 0, chainTime)
-                }
-                if (code === 'INSUFFICIENT_BALANCE') code = await this.#requestRemedialTopUp(priced, last.raw!)
-                this.#backoffUnlessTransient(op.id, code)
-              }
-            }
-          }
-        }
-        return
+        return this.#recoverSuspended({ proposal: last.proposal, raw: last.raw }, status)
       case 'pending': {
         const sameIndexOpen = this.#journal.operations('open').filter(
           (o) => o.id !== op.id && this.#journal.attempts(o.id)[0]?.proposal.index === last.proposal.index,
         )
         const active = sameIndexOpen.find((o) => {
           const p = this.#journal.attempts(o.id)[0]?.proposal
-          if (!p) return false
-          const remedialPair = (last.proposal.method === 'gas.topUp' && p.method === 'erc20.transfer' && last.proposal.asset === p.asset)
-            || (last.proposal.method === 'erc20.transfer' && p.method === 'gas.topUp' && last.proposal.asset === p.asset)
-          return !remedialPair
+          return p !== undefined && conflicts(last.proposal.method as Method, p.method as Method)
         })
         const indexBusy = active !== undefined
         const relayed = isRelayed(last.proposal.method)
@@ -322,6 +239,8 @@ export class Dispatcher {
         )
         if (op.status !== 'open') {
           if (indexBusy && !relayed && !blocksActiveNonce) {
+            // 签名机仍把它算作未决：转为每轮必查的 suspended，否则旧块高超出复查窗口后就没人推进，地址会一直被占用
+            if (op.status !== 'suspended') this.#journal.conclude(op.id, 'suspended')
             log.warn('同地址已有活跃操作，跳过重播已挂起的旧签名', { id: op.id, method: last.proposal.method, index: last.proposal.index })
             return
           }
@@ -338,14 +257,14 @@ export class Dispatcher {
     const last = attempts.at(-1)!
     const { proposal, raw } = last
     const stale = await staleReason(proposal, raw, status)
-    const hasOpenTopUp = !isRelayed(proposal.method) && this.#journal.operations('open').some((o) => {
-      const p = this.#journal.attempts(o.id)[0]?.proposal
-      return p?.index === proposal.index && p?.method === 'gas.topUp'
-    })
-    if (hasOpenTopUp || this.#isBackedOff(proposal.id)) {
+    if (this.#awaitingTopUp(proposal) || this.#isBackedOff(proposal.id)) {
       if (!stale) await this.#broadcast(raw!)
       return
     }
+    // 已不能广播的旧签名付不付得起无关紧要，直接替换
+    const sender = stale || isRelayed(proposal.method) ? undefined : await this.#depositAddress(proposal.index, raw!)
+    const code = sender && (await unaffordable(this.#sources.primary, { proposal, raw: raw! }, sender))
+    if (code && (await this.#refused(proposal, code, status)) === null) return this.#broadcast(raw!)
     const [market, chainNowSec] = await Promise.all([this.#market(), this.#latestTimestamp()])
     const stuck = (last.createdAt > 0 && Date.now() - last.createdAt >= this.#stuckAfterMs)
       || (last.chainTime > 0 && (chainNowSec - last.chainTime) * 1000 >= this.#stuckAfterMs)
@@ -358,15 +277,10 @@ export class Dispatcher {
           this.#retryBackoff.delete(proposal.id)
           return
         }
-        // 充值地址付不起替换的手续费时自动发起补救性 gas.topUp，解除费用上涨、冷地址轮换与代币熔断造成的死锁
-        const remedy = await this.#remedy(next, raw!, code, status)
-        const topUpCode = remedy ? await this.#requestRemedialTopUp(remedy, raw!) : code
-        if (topUpCode === null) {
-          this.#retryBackoff.delete(proposal.id)
+        if ((await this.#refused(next, code, status)) === null) {
           if (!stale) await this.#broadcast(raw!)
           return
         }
-        if (topUpCode !== 'NONCE_CONSUMED') this.#backoffUnlessTransient(proposal.id, topUpCode)
       }
       // 付往旧冷地址或会调用已熔断代币的签名不再重播
       if (stale) return void alert(`${stale}:${proposal.id}`, `${STALE[stale]}且未能替换，停止广播旧签名`, { id: proposal.id })
@@ -391,51 +305,84 @@ export class Dispatcher {
     this.#retryBackoff.set(opId, { failures, nextAt: Date.now() + delayMs })
   }
 
-  /** 在途自付操作的替换因缺手续费被拒时，该以哪笔归集的名义补气；与手续费无关的拒绝返回 null。 */
-  async #remedy(next: Proposal, raw: `0x${string}`, code: string, status: SignerStatus): Promise<Proposal | null> {
-    if (isRelayed(next.method)) return null
-    if (code === 'NEEDS_GAS') return next
-    // 自取消付不起手续费时报余额不足；其他情形的余额不足是本金没了，补气无济于事
-    if (code !== 'INSUFFICIENT_BALANCE') return null
-    const cancelling = await isSelfCancelRaw(raw)
-    if (next.method === 'erc20.transfer') return cancelling || status.tokens.some((t) => t.address === next.asset && t.paused) ? next : null
-    if (!cancelling) return null
-    // 清理交易占着某笔挂起归集的 nonce，补气记在那笔归集的代币名下
-    const { nonce } = parseTransaction(raw)
-    return this.#journal.operations('suspended')
-      .map((o) => this.#journal.attempts(o.id).findLast((a) => a.raw !== null))
-      .find((a) => a && a.proposal.index === next.index && a.proposal.method === 'erc20.transfer' && parseTransaction(a.raw!).nonce === nonce)
-      ?.proposal ?? null
+  /** 最近一版签名；从未签出则为 null。 */
+  #signed(id: string): Signed | null {
+    const last = this.#journal.attempts(id).findLast((a) => a.raw !== null)
+    return last ? { proposal: last.proposal, raw: last.raw! } : null
   }
 
-  async #requestRemedialTopUp(next: Proposal, raw?: `0x${string}`): Promise<string | null> {
-    const hasOpenTopUp = this.#journal.operations('open').some((o) => {
+  /** 该地址现有的未决操作。 */
+  #open(index: number, test: (p: Proposal) => boolean = () => true): boolean {
+    return this.#journal.operations('open').some((o) => {
       const p = this.#journal.attempts(o.id)[0]?.proposal
-      return p?.index === next.index && p?.method === 'gas.topUp'
+      return p?.index === index && test(p)
     })
-    if (hasOpenTopUp) return null
-    const depositAddress = this.#ledger?.addresses().find((a) => a.index === next.index)?.address
-      ?? (raw ? await recoverTransactionAddress({ serializedTransaction: raw as TransactionSerialized }) : undefined)
-    if (!depositAddress) return 'NEEDS_GAS'
-    // RT25-03：补救性 gas.topUp 交易本身采用当前安全市场费率（与目标 erc20 替换费率解耦），避免原样抄写 >feeCap/>safeInitialTipCap 撞 FEE_TOO_HIGH
+  }
+
+  /** 同地址的补气正在路上：等它到账再换签，避免重复因缺气被拒、浪费提案配额。 */
+  #awaitingTopUp({ index, method }: Proposal): boolean {
+    return !isRelayed(method) && this.#open(index, (p) => p.method === 'gas.topUp')
+  }
+
+  /** 换签被拒后的善后：充值地址付不起手续费就补气，其余一律退避。返回 null 表示补气已在路上。 */
+  async #refused(next: Proposal, code: string, status: SignerStatus): Promise<string | null> {
+    if (this.#isBackedOff(next.id)) return code // 冷地址换签的途中已经善后过
+    const outcome = await this.#topUpFor(next, code, status)
+    if (outcome === null) this.#retryBackoff.delete(next.id)
+    else if (outcome !== 'NONCE_CONSUMED') this.#backoffUnlessTransient(next.id, outcome)
+    return outcome
+  }
+
+  /** 按拒绝原因决定是否补气；已在路上返回 null，否则返回仍然存在的拒绝码。 */
+  async #topUpFor(proposal: Proposal, code: string, status: SignerStatus): Promise<string | null> {
+    const raw = this.#signed(proposal.id)?.raw
+    const suspended = this.#journal.operations('suspended').flatMap((o) => this.#signed(o.id) ?? [])
+    const remedy = await remedyFor(proposal, raw, code, status, suspended)
+    return remedy ? this.#topUp(proposal.index, remedy, raw) : code
+  }
+
+  /** 挂起的代币归集仍占着敞口；同地址空闲时按 recoverSuspended 的判断让它有个了结。 */
+  async #recoverSuspended(stuck: Signed, status: SignerStatus): Promise<void> {
+    const { proposal, raw } = stuck
+    if (proposal.method !== 'erc20.transfer' || !status.destination || this.#isBackedOff(proposal.id) || this.#open(proposal.index)) return
+    const sender = (await this.#depositAddress(proposal.index, raw))!
+    const fees = computeInitialFees(feePolicyOf(status), await this.#market(), HEADROOM_PCT)
+    const step = fees && (await recoverSuspended(this.#sources.primary, stuck, sender, fees, status))
+    if (!step) return
+    const own = { asset: proposal.asset, amount: BigInt(proposal.amount) }
+    const cold = status.destination.address
+    let code = step === 'topUp' ? 'NEEDS_GAS'
+      : step === 'cleanup' ? await this.#start('native.transfer', proposal.index, { asset: 'native', amount: 0n }, cold, fees)
+      : await this.#start('erc20.transfer', proposal.index, own, cold, fees)
+    // 本来就付不起，或估算之后费用又上涨而被拒
+    if (code === 'NEEDS_GAS' || (step === 'cleanup' && code === 'INSUFFICIENT_BALANCE')) code = await this.#topUp(proposal.index, own, raw)
+    this.#backoffUnlessTransient(proposal.id, code)
+  }
+
+  /** 为该地址补一笔 gas；已有一笔在路上时不重复。补气交易本身用当前市场费率，与目标替换的费率解耦（RT25-03）。 */
+  async #topUp(index: number, sweep: { asset: Asset; amount: bigint }, raw?: Hex): Promise<string | null> {
+    if (this.#open(index, (p) => p.method === 'gas.topUp')) return null
+    const address = await this.#depositAddress(index, raw)
+    if (!address) return 'NEEDS_GAS'
     const [status, market] = await Promise.all([this.#signer.status(), this.#market()])
     const fees = computeInitialFees(feePolicyOf(status), market, HEADROOM_PCT)
-    if (!fees) return 'NEEDS_GAS'
-    const topUp: Proposal = {
-      id: randomUUID(),
-      attempt: 0,
-      chainId: LOCAL_CHAIN_ID,
-      method: 'gas.topUp',
-      index: next.index,
-      asset: next.asset,
-      amount: next.amount,
-      destination: depositAddress,
-      maxFeePerGas: fees.maxFeePerGas.toString(),
-      maxPriorityFeePerGas: fees.maxPriorityFeePerGas.toString(),
+    return fees ? this.#start('gas.topUp', index, sweep, address, fees) : 'NEEDS_GAS'
+  }
+
+  async #start(method: Method, index: number, { asset, amount }: { asset: Asset; amount: bigint }, destination: Address, fees: Fees): Promise<string | null> {
+    const proposal: Proposal = {
+      id: randomUUID(), attempt: 0, chainId: LOCAL_CHAIN_ID, method, index, asset, amount: amount.toString(), destination,
+      maxFeePerGas: fees.maxFeePerGas.toString(), maxPriorityFeePerGas: fees.maxPriorityFeePerGas.toString(),
     }
     const chainTime = await this.#latestTimestamp()
-    this.#journal.record(topUp, { chainTime })
-    return this.#sign(topUp, 0, chainTime)
+    this.#journal.record(proposal, { chainTime })
+    return this.#sign(proposal, 0, chainTime)
+  }
+
+  /** 账本里登记的充值地址；没有账本时从它自己签过的交易恢复。 */
+  async #depositAddress(index: number, raw?: Hex): Promise<Address | undefined> {
+    return this.#ledger?.addresses().find((a) => a.index === index)?.address
+      ?? (raw ? await recoverTransactionAddress({ serializedTransaction: raw as TransactionSerialized }) : undefined)
   }
 
   async #broadcast(raw: `0x${string}`): Promise<void> {

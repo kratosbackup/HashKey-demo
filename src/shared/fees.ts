@@ -162,9 +162,11 @@ export function checkMarketFee(
     baseMultiplier === undefined ? 0n : baseFee * baseMultiplier + fees.maxPriorityFeePerGas,
     baseBuffer === undefined ? 0n : baseFee + baseBuffer,
   )
-  const rescued = last ?? remedialFor
-  if (rescued && (rescued.coldMoved || liftsLowTip(rescued))) ceiling = max(ceiling, rescueStep(rescued.fees.maxFeePerGas))
-  else if (last && emergency) ceiling = max(ceiling, maxStep(last.fees.maxFeePerGas))
+  // 补救补气从首签到每次替换都可沿用目标操作的放宽；目标的出价不变，所以不会逐轮抬升
+  for (const rescued of [last, remedialFor]) {
+    if (rescued && (rescued.coldMoved || liftsLowTip(rescued))) ceiling = max(ceiling, rescueStep(rescued.fees.maxFeePerGas))
+  }
+  if (last && emergency) ceiling = max(ceiling, maxStep(last.fees.maxFeePerGas))
   if (fees.maxFeePerGas > ceiling) throw new Rejection('FEE_ABOVE_MARKET', `maxFeePerGas 超过当前市场动态上限 ${ceiling}`)
 }
 

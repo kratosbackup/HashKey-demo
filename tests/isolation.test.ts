@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict'
-import { readdirSync, readFileSync, statSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { mnemonicToSeedSync } from '@scure/bip39'
 import { parseEther, parseUnits } from 'viem'
 import { HDKey } from 'viem/accounts'
+import { offline, sandbox, type Engine } from '../src/agent/process.ts'
 import { CONFIRMATIONS, setup } from './harness.ts'
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url))
@@ -98,4 +101,43 @@ test('完整跑一遍后，日志、数据库、socket 目录里都找不到任�
     for (const [name, secret] of Object.entries(secrets)) assert.ok(!content.includes(secret), `${where} 含有 ${name}`)
   }
   for (const f of ['deposit.seed', 'relayer.key']) assert.equal(statSync(join(env.paths.keys, f)).mode & 0o777, 0o600)
+})
+
+test('Agent 沙箱：用真实的权限参数运行探针，读写文件、子进程、线程、WASI、调试器、SQLite、堆快照与诊断报告全部被拒', async (t) => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'sandbox-')))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const secret = join(dir, 'deposit.seed')
+  writeFileSync(secret, 'secret', { mode: 0o600 })
+  const probe = `
+const { readFileSync, writeFileSync } = require('node:fs')
+const [secret, out] = [${JSON.stringify(secret)}, ${JSON.stringify(join(dir, 'out'))}]
+const vectors = {
+  读文件: () => readFileSync(secret),
+  读仓库其他源码: () => readFileSync(${JSON.stringify(join(ROOT, 'src/signer/keystore.ts'))}),
+  写文件: () => writeFileSync(out, 'x'),
+  子进程: () => { const r = require('node:child_process').spawnSync('/bin/echo'); if (r.error) throw r.error },
+  工作线程: () => new (require('node:worker_threads').Worker)('1', { eval: true }),
+  WASI: () => new (require('node:wasi').WASI)({ version: 'preview1' }),
+  调试器: () => require('node:inspector').open(0),
+  SQLite: () => new (require('node:sqlite').DatabaseSync)(out),
+  堆快照: () => require('node:v8').writeHeapSnapshot(out),
+  诊断报告: () => process.report.writeReport(out),
+}
+const escaped = []
+for (const [name, run] of Object.entries(vectors)) {
+  try { run(); escaped.push(name) } catch (err) { if (err.code !== 'ERR_ACCESS_DENIED') escaped.push(name + ' ' + err.code + ' ' + err.message) }
+}
+readFileSync(${JSON.stringify(join(ROOT, 'src/agent/worker.ts'))})
+console.log(JSON.stringify(escaped))
+process.exit()
+`
+  const online: Engine = { kind: 'llm', systemPrompt: '', config: { provider: 'anthropic', model: 'm', baseUrl: 'https://api.anthropic.com', auth: 'api-key' } }
+  for (const engine of [offline('scheduler'), online]) {
+    const { args, env } = sandbox(engine, { MNEMONIC: 'm', PRIVATE_KEY: 'k', ANTHROPIC_API_KEY: 'a', OPENAI_API_KEY: 'o' })
+    assert.deepEqual(Object.keys(env).filter((k) => k !== 'NODE_NO_WARNINGS'), engine.kind === 'llm' ? ['ANTHROPIC_API_KEY'] : [])
+    const { status, stdout, stderr } = spawnSync(process.execPath, [...args.slice(0, -1), '-e', probe], { env, cwd: '/', encoding: 'utf8' })
+    assert.equal(status, 0, stderr)
+    assert.deepEqual(JSON.parse(stdout), [], engine.kind)
+  }
+  assert.deepEqual(readdirSync(dir), ['deposit.seed'], '没有任何文件落盘')
 })

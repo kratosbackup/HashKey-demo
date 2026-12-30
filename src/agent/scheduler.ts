@@ -43,7 +43,8 @@ export function schedule(o: Observation): Decision {
     const ahead = forecast.slice(1, 1 + Math.floor(slack)).filter((g) => g <= cap)
     return ahead.length === 0 || now <= Math.min(...ahead) * TOLERANCE
   })
-  return { proposals: batch(o, due, bid), note: `${forecast ? '采用' : '忽略'} gas 预测，归集 ${due.length} 个账户` }
+  const proposals = batch(o, due, bid)
+  return { proposals, note: `${forecast ? '采用' : '忽略'} gas 预测，归集 ${proposals.length} 个账户` }
 }
 
 /** 对照组：余额一到阈值立即归集。 */

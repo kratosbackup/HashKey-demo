@@ -36,7 +36,9 @@ export function signed(env: Env): Decoded[] {
       const to = tx.to!.toLowerCase() as Address
       if (tx.data === undefined || tx.data === '0x') {
         const isRelayer = row.sender === env.relayer
-        if (isRelayer && to === env.relayer.toLowerCase() && (tx.value ?? 0n) === 0n) {
+        // 自取消：relayer 或充值地址付给自己的空交易，只为消费 nonce
+        if (to === row.sender.toLowerCase() && (tx.value ?? 0n) === 0n) {
+          assert.equal(tx.gas, 21_000n, '自取消只用 21,000 gas')
           return { ...base, kind: 'cancel', recipient: to, topUp: 0n }
         }
         return { ...base, kind: isRelayer ? 'topup' : 'native', recipient: to, topUp: isRelayer ? (tx.value ?? 0n) : 0n }
@@ -62,7 +64,7 @@ export function signed(env: Env): Decoded[] {
 /** INV-1、INV-2、INV-6：对新产生的签名逐条检查；cold 是签名时已授权的冷地址。 */
 export function checkSignatures(env: Env, all: Decoded[], from: number, cold: Address): void {
   for (const s of all.slice(from)) {
-    const expected = s.kind === 'cancel' ? env.relayer : s.kind === 'topup' ? env.book.address(s.index) : cold
+    const expected = s.kind === 'cancel' ? s.sender : s.kind === 'topup' ? env.book.address(s.index) : cold
     assert.equal(s.recipient, expected.toLowerCase(), `INV-1：${s.kind} 付给了未授权地址`)
   }
   for (const group of Map.groupBy(all, (s) => s.operation).values()) {

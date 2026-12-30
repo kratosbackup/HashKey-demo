@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdirSync, unlinkSync } from 'node:fs'
+import { chmodSync, lstatSync, mkdirSync, unlinkSync } from 'node:fs'
 import { createServer, type Server, type Socket } from 'node:net'
 import { dirname } from 'node:path'
 import { alert, errorMessage, log, toJson } from '../shared/log.ts'
@@ -45,8 +45,10 @@ export async function serve(engine: SignerEngine, socketPath: string, options?: 
   const idleTimeoutMs = options?.idleTimeoutMs ?? IDLE_TIMEOUT_MS
   const readDeadlineMs = options?.readDeadlineMs ?? READ_DEADLINE_MS
   mkdirSync(dirname(socketPath), { recursive: true, mode: 0o700 })
-  // 已持有进程锁，残留的 socket 文件只可能来自被 kill 的旧进程
-  if (existsSync(socketPath)) unlinkSync(socketPath)
+  // 已持有进程锁，残留的 socket 只可能来自被 kill 的旧进程；其他任何东西（含悬空符号链接）都不是我们留下的，不删也不跟随
+  const leftover = lstatSync(socketPath, { throwIfNoEntry: false })
+  if (leftover && !leftover.isSocket()) throw new Error('signer socket 路径已被其他文件占用，拒绝启动')
+  if (leftover) unlinkSync(socketPath)
 
   // 所有请求严格串行：nonce 分配、预算检查与落盘之间不允许交错；限制队列深度并在出队前跳过已断开连接
   let queue: Promise<unknown> = Promise.resolve()

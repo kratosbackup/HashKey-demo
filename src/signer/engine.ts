@@ -20,7 +20,6 @@ import {
   LOCAL_CHAIN_ID,
   pinnedTo,
   rollupFee,
-  selfCancelCost,
   type Client,
   type Fees,
 } from '../shared/chain.ts'
@@ -29,6 +28,7 @@ import { checkAuthorization, deploymentId, type Authorization } from '../shared/
 import { checkFees, maxStep, minBump, type FeePolicy, type Previous } from '../shared/fees.ts'
 import { alert, errorMessage, log } from '../shared/log.ts'
 import {
+  conflicts,
   isRelayed,
   METHODS,
   Rejection,
@@ -93,15 +93,12 @@ interface Request {
   tokenPaused: boolean
   existing: Operation | undefined
   last: Signature | undefined
-  /** 为哪笔在途的充值地址自付操作补 gas。 */
-  remedialFor: Operation | undefined
   source: LocalAccount
   recipient: Address
   cold: Address
   sender: Address
   amount: bigint
   fees: Fees
-  mayCleanupNative: boolean
   fingerprint: string
   now: number
 }
@@ -110,9 +107,9 @@ interface Request {
 interface Admitted extends Request {
   snap: Snapshot
   nonce: number
-  /** 代币已消失的 suspended 归集：允许发一笔只为消费其 nonce 的清理交易。 */
-  nonceCleanup: boolean
-  /** 只够充值地址付一笔自取消的补气：清理上述 nonce，或替换已无法原样加价的在途操作。全程不碰代币合约。 */
+  /** 为哪笔在途的充值地址自付操作补 gas；首次提案与替换同一判据。 */
+  remedialFor: Operation | undefined
+  /** 只够充值地址付一笔自取消的补气：清理挂起归集的 nonce，或替换已无法原样加价的在途操作。全程不碰代币合约。 */
   cancelTopUp: boolean
 }
 
@@ -272,18 +269,12 @@ export class SignerEngine {
     }
 
     const last = signatures.at(-1)
-    const mayCleanupNative = p.method === 'native.transfer'
-      && (!existing || existing.method === 'native.transfer')
-      && this.#store.liveOperations().some((o) => o.status === 'suspended' && o.method === 'erc20.transfer' && o.index === p.index)
-    const cancelling = existing !== undefined && this.#cancelling(existing)
-    const { method, token } = this.#checkStatic(p, cold?.address, { deferNativeMin: mayCleanupNative || cancelling, replacement: existing !== undefined })
+    const { method, token } = this.#checkStatic(p, cold?.address, existing !== undefined)
     const relayed = isRelayed(method)
     const tokenPaused = token !== undefined && this.#store.paused(token.address)
-    const remedialFor = existing ? undefined : this.#remedialTarget(p, method)
-    // 已熔断代币阻断一切新操作；在途操作仍可自取消（必要时为它补 gas），否则会占住 nonce、连累其他健康资产
-    if (tokenPaused && !existing && !remedialFor) throw new Rejection('TOKEN_PAUSED', '该代币已熔断，等待人工排查')
     const fees: Fees = { maxFeePerGas: BigInt(p.maxFeePerGas), maxPriorityFeePerGas: BigInt(p.maxPriorityFeePerGas) }
-    this.#checkSequence(p, method, existing, last, remedialFor, fees)
+    if (existing) this.#checkReplacement(p, method, existing, last!, fees)
+    else if (p.attempt !== 0) throw new Rejection('ATTEMPT_OUT_OF_ORDER', '首次提案的 attempt 必须是 0')
 
     const source = this.#keys.deposit(p.index)
     const recipient = method === 'gas.topUp' ? source.address : cold!.address
@@ -294,8 +285,8 @@ export class SignerEngine {
     const snap: Snapshot = { number, hash, timestamp, baseFee: baseFeePerGas ?? 0n, chain: pinnedTo(this.#client, hash) }
     try {
       return await this.#proposeAt(snap, {
-        p, method, relayed, token, tokenPaused, existing, last, remedialFor, source, recipient, cold: cold!.address, sender,
-        amount: BigInt(p.amount), fees, mayCleanupNative, fingerprint, now,
+        p, method, relayed, token, tokenPaused, existing, last, source, recipient, cold: cold!.address, sender,
+        amount: BigInt(p.amount), fees, fingerprint, now,
       })
     } catch (err) {
       // 所依据的区块已被重组：当时得出的结论与读取错误都不成立，让调用方原样重试
@@ -310,37 +301,42 @@ export class SignerEngine {
   }
 
   async #proposeAt(snap: Snapshot, request: Request): Promise<SignedOperation> {
-    const { p, method, relayed, token, tokenPaused, existing, last, remedialFor, source, cold, sender, fees, mayCleanupNative, now } = request
+    const { p, method, relayed, token, tokenPaused, existing, last, source, cold, sender, amount, fees, now } = request
     const { chain } = snap
+    const mined = await chain.getTransactionCount({ address: source.address })
+    const remedialFor = method === 'gas.topUp' ? this.#remedialTarget(p, mined) : undefined
+    const cancelTopUp = method === 'gas.topUp' && (remedialFor
+      ? tokenPaused || this.#cancelling(remedialFor)
+      : await this.#awaitsCleanup(chain, p.index, source.address, mined, token!.address))
+    // 已熔断代币阻断一切新操作；在途操作仍可自取消，不碰代币的补气也照常放行，否则会占住 nonce、连累其他健康资产
+    if (tokenPaused && !existing && !cancelTopUp) throw new Rejection('TOKEN_PAUSED', '该代币已熔断，等待人工排查')
+    if (!existing && this.#store.pendingOperations().some((o) => o.index === p.index && (!remedialFor || (o.status === 'open' && conflicts(method, o.method))))) {
+      throw new Rejection('INDEX_BUSY', '该地址有未结算的操作')
+    }
     const nonce = existing?.nonce ?? (await this.#nextNonce(chain, sender))
     const previous = existing && last ? this.#previous(existing, last, cold, snap.timestamp) : undefined
-    const admitted: Admitted = {
-      ...request, snap, nonce,
-      nonceCleanup: mayCleanupNative && (await this.#tokensVanished(chain, p.index, sender, nonce)),
-      cancelTopUp: remedialFor
-        ? tokenPaused || this.#cancelling(remedialFor)
-        : !existing && method === 'gas.topUp'
-          && (await this.#tokensVanished(chain, p.index, source.address, await chain.getTransactionCount({ address: source.address }), token!.address)),
-    }
-    if (method === 'native.transfer' && !admitted.nonceCleanup && !previous?.selfCancel && admitted.amount < this.#policy.nativeMinSweep) {
+    const admitted: Admitted = { ...request, snap, nonce, remedialFor, cancelTopUp }
+    // 0 额原生币提案只为释放 nonce，从头到尾都是自取消；其余新提案一律不得低于最小归集额
+    if (method === 'native.transfer' && !existing && amount < this.#policy.nativeMinSweep
+      && !(amount === 0n && (await this.#awaitsCleanup(chain, p.index, sender, nonce)))) {
       throw new Rejection('BELOW_MINIMUM', '低于最小归集额')
     }
     this.#checkCooldown(admitted, now)
-    if (existing && (await chain.getTransactionCount({ address: sender })) > nonce) {
+    if (existing && (relayed ? await chain.getTransactionCount({ address: sender }) : mined) > nonce) {
       throw new Rejection('NONCE_CONSUMED', '该操作的 nonce 已上链，无法替换')
     }
 
     const remedialSig = remedialFor && this.#store.signatures(remedialFor.id).at(-1)
     // 代币已熔断就不能再调用它；授权已被外部消费但 relayer nonce 还空着时，不自取消会留下无人认领的 nonce 空洞
     const cancelNeeded = Boolean(existing && !previous?.selfCancel
-      && (tokenPaused || (await this.#authorizationTaken(chain, existing, token, source.address))))
+      && ((tokenPaused && !cancelTopUp) || (await this.#authorizationTaken(chain, existing, token, source.address))))
     const { objectiveEmergency } = checkFees(this.#feePolicy, { baseFee: snap.baseFee, marketTip: await this.#marketTip() }, {
       attempt: p.attempt, fees, last: previous, cancelNeeded,
       remedialFor: remedialFor && remedialSig ? this.#previous(remedialFor, remedialSig, cold, snap.timestamp) : undefined,
     })
 
     const sign = (plan: Plan) => this.#sign(admitted, plan)
-    if (!previous?.selfCancel && !cancelNeeded && !(admitted.nonceCleanup && admitted.amount === 0n)) {
+    if (!previous?.selfCancel && !cancelNeeded && amount > 0n) {
       try {
         return await sign(await this.#transferPlan(admitted, { emergency: objectiveEmergency, coldMoved: previous?.coldMoved ?? false }))
       } catch (err) {
@@ -434,7 +430,7 @@ export class SignerEngine {
   // ---- 准入检查 ----
 
   /** 不访问网络的检查：白名单与上限。 */
-  #checkStatic(p: Proposal, cold: Address | undefined, options: { deferNativeMin: boolean; replacement: boolean }): { method: Method; token: TokenPolicy | undefined } {
+  #checkStatic(p: Proposal, cold: Address | undefined, replacement: boolean): { method: Method; token: TokenPolicy | undefined } {
     const { limits } = this.#policy
     if (p.chainId !== LOCAL_CHAIN_ID) throw new Rejection('WRONG_CHAIN', '链 ID 不匹配')
     const method = METHODS.find((m) => m === p.method)
@@ -447,48 +443,42 @@ export class SignerEngine {
     if (token?.mode !== expected || (method === 'native.transfer') !== (p.asset === 'native')) {
       throw new Rejection('ASSET_NOT_ALLOWED', '资产不在白名单内，或不适用于该方法')
     }
-    if (!options.deferNativeMin && BigInt(p.amount) < (token?.minSweep ?? this.#policy.nativeMinSweep)) {
+    // 原生币的下限取决于是不是清理交易，稍后再查
+    if (token && BigInt(p.amount) < token.minSweep) {
       throw new Rejection('BELOW_MINIMUM', '低于最小归集额')
     }
     // 替换交易的上限取决于是否属于紧急救援，由 checkFees 判定
     const [maxFee, tip] = [BigInt(p.maxFeePerGas), BigInt(p.maxPriorityFeePerGas)]
-    if (tip > maxFee || (!options.replacement && (maxFee > limits.maxFeePerGasGwei || tip > limits.maxPriorityFeePerGasGwei))) {
+    if (tip > maxFee || (!replacement && (maxFee > limits.maxFeePerGasGwei || tip > limits.maxPriorityFeePerGasGwei))) {
       throw new Rejection('FEE_TOO_HIGH', 'gas 单价超过上限')
     }
     return { method, token }
   }
 
   /**
-   * 这笔补 gas 服务于哪笔在途操作。它用 relayer 的 nonce，与充值地址隔离，所以允许在地址被占用时补一笔：
-   * 同资产的 erc20.transfer，或占着同资产挂起归集那个 nonce 的清理交易。
+   * 这笔补 gas 服务于哪笔在途操作。它用 relayer 的 nonce，与充值地址隔离，所以允许在地址被占用时补一笔。
+   * 重组后同一地址可能同时有几笔未决操作，只有 nonce 最小且尚未上链的那笔在挡路，补给它：
+   * 同资产的 erc20.transfer，或正在为同资产挂起归集疏通 nonce 的清理交易。
    */
-  #remedialTarget(p: Proposal, method: Method): Operation | undefined {
-    if (method !== 'gas.topUp') return undefined
-    const active = this.#store.pendingOperations().filter((o) => o.index === p.index)
-    const target = active.find((o) => o.status === 'open')
-    if (!target || isRelayed(target.method) || active.some((o) => o.sender !== target.sender || o.nonce !== target.nonce)) return undefined
-    const serves = target.method === 'erc20.transfer'
-      ? target.asset === p.asset
-      : this.#cancelling(target) && this.#store.liveOperations().some((o) =>
-          o.method === 'erc20.transfer' && o.asset === p.asset && o.sender === target.sender && o.nonce === target.nonce)
-    return serves ? target : undefined
+  #remedialTarget(p: Proposal, mined: number): Operation | undefined {
+    const [head] = this.#store.pendingOperations()
+      .filter((o) => o.index === p.index && !isRelayed(o.method) && o.nonce >= mined)
+      .sort((a, b) => a.nonce - b.nonce)
+    if (!head) return undefined
+    const serves = head.method === 'erc20.transfer'
+      ? head.asset === p.asset
+      : this.#cancelling(head) && this.#suspendedErc20(p.index, head.sender).some((o) => o.asset === p.asset && o.nonce >= head.nonce)
+    return serves ? head : undefined
   }
 
-  /** 首次提案要求该地址空闲（补救补气除外），替换要求连续、同内容且加价。 */
-  #checkSequence(
-    p: Proposal, method: Method, existing: Operation | undefined, last: Signature | undefined, remedialFor: Operation | undefined, fees: Fees,
-  ): void {
-    if (!existing) {
-      if (p.attempt !== 0) throw new Rejection('ATTEMPT_OUT_OF_ORDER', '首次提案的 attempt 必须是 0')
-      if (!remedialFor && this.#store.pendingOperations().some((o) => o.index === p.index)) throw new Rejection('INDEX_BUSY', '该地址有未结算的操作')
-      return
-    }
+  /** 替换要求连续、同内容且加价。 */
+  #checkReplacement(p: Proposal, method: Method, existing: Operation, last: Signature, fees: Fees): void {
     if (existing.status !== 'open' && existing.status !== 'reorged') throw new Rejection('OPERATION_CLOSED', '操作已结束')
-    if (p.attempt !== last!.attempt + 1) throw new Rejection('ATTEMPT_OUT_OF_ORDER', 'attempt 必须连续')
+    if (p.attempt !== last.attempt + 1) throw new Rejection('ATTEMPT_OUT_OF_ORDER', 'attempt 必须连续')
     if (existing.method !== method || existing.index !== p.index || existing.asset !== p.asset || existing.amount !== BigInt(p.amount)) {
       throw new Rejection('ID_REUSED', '替换交易不能改变方法、地址、资产或数量')
     }
-    if (fees.maxFeePerGas < minBump(last!.maxFeePerGas) || fees.maxPriorityFeePerGas < minBump(last!.maxPriorityFeePerGas)) {
+    if (fees.maxFeePerGas < minBump(last.maxFeePerGas) || fees.maxPriorityFeePerGas < minBump(last.maxPriorityFeePerGas)) {
       throw new Rejection('FEE_BUMP_TOO_SMALL', '替换交易至少加价 10%')
     }
   }
@@ -496,7 +486,7 @@ export class SignerEngine {
   /** R18。替换、补救补气、清理补气，以及对 suspended 归集的同 nonce 降价覆写不受冷却限制，其余规则照常适用。 */
   #checkCooldown({ p, method, token, existing, remedialFor, cancelTopUp, source, nonce }: Admitted, now: number): void {
     const overridesSuspended = method === 'erc20.transfer'
-      && this.#suspendedErc20(p.index, source.address, nonce).some((o) => o.asset === token!.address)
+      && this.#suspendedErc20(p.index, source.address).some((o) => o.asset === token!.address && o.nonce === nonce)
     if (existing || remedialFor || cancelTopUp || overridesSuspended) return
     const lastOpened = this.#store.lastOpenedAt(p.index, p.asset, method)
     if (lastOpened !== null && now - lastOpened < this.#policy.guards.cooldownSeconds * 1000) {
@@ -504,15 +494,19 @@ export class SignerEngine {
     }
   }
 
-  #suspendedErc20(index: number, sender: Address, nonce: number): Operation[] {
+  #suspendedErc20(index: number, sender: Address): Operation[] {
     return this.#store.liveOperations().filter((o) =>
-      o.status === 'suspended' && o.method === 'erc20.transfer' && o.index === index && sameAddress(o.sender, sender) && o.nonce === nonce)
+      o.status === 'suspended' && o.method === 'erc20.transfer' && o.index === index && sameAddress(o.sender, sender))
   }
 
-  /** 该 nonce 上是否挂着代币余额已消失、再也无法执行的归集；只有这种情况才允许清理交易豁免最小额。 */
-  async #tokensVanished(chain: Client, index: number, sender: Address, nonce: number, asset?: Address): Promise<boolean> {
-    for (const op of this.#suspendedErc20(index, sender, nonce)) {
-      if (op.asset === 'native' || (asset && op.asset !== asset)) continue
+  /**
+   * 是否有挂起的归集在等这个 nonce 被消费掉：它自己就占着这个 nonce 而代币余额已消失，再也无法执行；
+   * 或它排在后面，前面留着空洞。只有这两种情况才允许 0 额清理。
+   */
+  async #awaitsCleanup(chain: Client, index: number, sender: Address, nonce: number, asset?: Address): Promise<boolean> {
+    for (const op of this.#suspendedErc20(index, sender)) {
+      if (op.asset === 'native' || (asset && op.asset !== asset) || op.nonce < nonce) continue
+      if (op.nonce > nonce) return true
       const balance = await chain.readContract({
         address: op.asset, abi: erc20Abi, functionName: 'balanceOf', args: [sender],
       }).catch(() => null)
@@ -543,7 +537,7 @@ export class SignerEngine {
   }
 
   async #transferPlan(a: Admitted, rescue: { emergency: boolean; coldMoved: boolean }): Promise<Plan> {
-    const { snap: { chain }, p, method, token, source, recipient, sender, nonce, amount, fees, nonceCleanup, cancelTopUp } = a
+    const { snap: { chain }, p, method, token, source, recipient, sender, nonce, amount, fees, existing, cancelTopUp } = a
     const draft = await this.#draft(a)
     const { basis, account, call } = draft
     const callsToken = call.data !== '0x'
@@ -556,22 +550,19 @@ export class SignerEngine {
       topUp = await this.#topUpAmount(a)
       call.value = topUp
     }
+    // 旧版本签出过低于最小额的清理交易，它们的替换也按救援处理
+    const salvage = method === 'native.transfer' && (rescue.emergency || (existing !== undefined && existing.amount < this.#policy.nativeMinSweep))
     const cost = await this.#cost(chain, method === 'native.transfer' ? { ...call, value: worstByteValue(amount) } : call, nonce, gas, fees)
     let sent = method === 'gas.topUp' ? topUp : amount
     if (method === 'native.transfer') {
-      if (nonceCleanup) {
-        sent = minBigInt(amount, basis.sourceBalance) - cost
-        // 扣掉手续费后转不出任何金额：直接自取消，不必付往会被轮换掉的冷地址
-        if (sent <= 0n) return this.#cancelPlan(a)
-      } else {
-        sent = amount - cost
-        // 紧急替换只要付得起手续费就放行：坚持最小额会让旧签名永远占住 nonce，或流向已轮换的冷地址
-        if (sent < (rescue.emergency ? 0n : this.#policy.nativeMinSweep)) throw new Rejection('BELOW_MINIMUM', '扣除手续费后低于最小归集额')
-      }
+      sent = amount - cost
+      // 紧急替换只要付得起手续费就放行：坚持最小额会让旧签名永远占住 nonce，或流向已轮换的冷地址；什么都转不出时改为自取消
+      if (salvage && sent <= 0n) return this.#cancelPlan(a)
+      if (!salvage && sent < this.#policy.nativeMinSweep) throw new Rejection('BELOW_MINIMUM', '扣除手续费后低于最小归集额')
       call.value = sent
     }
     // R13。补给会留在地址上供归集消耗，按全部花掉计算；清理与紧急救援的目的是释放 nonce 或改付新冷地址，不论是否划算
-    const exempt = nonceCleanup || cancelTopUp || rescue.coldMoved || (method === 'native.transfer' && rescue.emergency)
+    const exempt = cancelTopUp || rescue.coldMoved || salvage
     const value = method === 'native.transfer' ? sent : tokenValue(token!, amount)
     if (!exempt && value < (cost + topUp) * this.#policy.limits.minValueToCost) {
       throw new Rejection('UNECONOMIC', '归集价值没有明显高于手续费')
@@ -583,15 +574,13 @@ export class SignerEngine {
   }
 
   /** 核对链上余额并构造交易；calldata 只可能来自这里的几个分支。 */
-  async #draft({ snap, p, method, token, existing, source, recipient, nonce, amount, fees, nonceCleanup, cancelTopUp, remedialFor }: Admitted): Promise<Draft> {
+  async #draft({ snap, p, method, token, existing, source, recipient, nonce, amount, cancelTopUp, remedialFor }: Admitted): Promise<Draft> {
     const { gas } = this.#policy.limits
     const { chain } = snap
     const basis = startOf(snap)
     if (method === 'native.transfer') {
       const sourceBalance = await chain.getBalance({ address: source.address })
-      // 清理交易连最低手续费都付不起时，必须在预演之前就报余额不足：提案方据此改走补气
-      const needed = nonceCleanup ? await selfCancelCost(chain, source.address, nonce, fees) : amount
-      if (sourceBalance < needed) throw new Rejection('INSUFFICIENT_BALANCE', '原生币余额不足')
+      if (sourceBalance < amount) throw new Rejection('INSUFFICIENT_BALANCE', '原生币余额不足')
       // 手续费从余额里扣，估算阶段用 1 wei
       return { basis: { ...basis, sourceBalance }, account: source, call: { to: recipient, value: 1n, data: '0x' }, gasCap: gas.native }
     }

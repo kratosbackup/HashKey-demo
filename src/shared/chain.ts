@@ -80,6 +80,9 @@ export async function isCanonical(client: Client, { number, hash }: { number: bi
     return (await client.getBlock({ blockNumber: number })).hash === hash
   } catch (err) {
     if (err instanceof BlockNotFoundError) return false
+    if (isTransportError(err)) throw err
+    // 有的节点对超出链头的高度直接报参数错误：重组缩短了主链，该区块自然不在上面
+    if ((await client.getBlockNumber()) < number) return false
     throw err
   }
 }
@@ -145,10 +148,10 @@ export async function rollupFee(
       functionName: 'getL1Fee',
       args: [serializeTransaction({ type: 'eip1559', chainId: LOCAL_CHAIN_ID, ...tx }, ROLLUP_DUMMY_SIGNATURE)],
     }),
-    // Isthmus 升级之前没有该方法
-    client.readContract({ ...oracle, functionName: 'getOperatorFee', args: [tx.gas] }).catch((err: unknown) => {
-      if (isTransportError(err)) throw err
-      return 0n
+    // Isthmus 升级之前没有该方法，调用会回滚；节点读不到状态则必须报错重试，当成 0 会低估费用
+    client.readContract({ ...oracle, functionName: 'getOperatorFee', args: [tx.gas] }).catch(async (err: unknown) => {
+      if (await isContractFault(client, OP_GAS_PRICE_ORACLE, err)) return 0n
+      throw err
     }),
   ])
   return ((l1Fee + operatorFee) * 3n) / 2n
@@ -161,11 +164,13 @@ export async function rollupFee(
 export function receiptRollupFee(receipt: TransactionReceipt): bigint {
   const r = receipt as unknown as Record<'type' | 'l1Fee' | 'operatorFee' | 'operatorFeeScalar' | 'operatorFeeConstant' | 'daFootprintGasScalar', Hex | bigint | null | undefined>
   if (r.type === '0x7e' || (r.type as string) === 'deposit') return 0n
-  const [l1Fee, scalar, constant, daScalar] = [r.l1Fee, r.operatorFeeScalar, r.operatorFeeConstant, r.daFootprintGasScalar]
-    .map((v) => (v == null || v === '0x' ? 0n : BigInt(v))) as [bigint, bigint, bigint, bigint]
-  if (r.operatorFee != null) return l1Fee + BigInt(r.operatorFee)
-  const scaled = receipt.gasUsed * scalar
-  return l1Fee + (daScalar > 0n ? scaled * 100n : scaled / 1_000_000n) + constant
+  // 节点会用 0x 表示空值
+  const read = (v: Hex | bigint | null | undefined) => (v == null || v === '0x' ? null : BigInt(v))
+  const l1Fee = read(r.l1Fee) ?? 0n
+  const operatorFee = read(r.operatorFee)
+  if (operatorFee !== null) return l1Fee + operatorFee
+  const scaled = receipt.gasUsed * (read(r.operatorFeeScalar) ?? 0n)
+  return l1Fee + ((read(r.daFootprintGasScalar) ?? 0n) > 0n ? scaled * 100n : scaled / 1_000_000n) + (read(r.operatorFeeConstant) ?? 0n)
 }
 
 /** 自取消只是一笔付给自己的空转账。 */

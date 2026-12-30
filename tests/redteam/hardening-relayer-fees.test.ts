@@ -1404,7 +1404,7 @@ test('RT-02：封死 EIP-1559 零有效小费、attempt>=1 绕过与诚实 Sweep
 })
 
 test('RT-03：suspended erc20.transfer 自动解锁——代币消失时豁免同 nonce 清理 native.transfer 释放敞口；仅缺 ETH 时自动补气救活全站', async (t) => {
-  await t.test('(a) PoC 3A：深重组抹掉 u0 的 500 PLAIN 后，允许发往冷地址的同 nonce 清理 native.transfer 消费 nonce 释放全站敞口', async (t) => {
+  await t.test('(a) PoC 3A：深重组抹掉 u0 的 500 PLAIN 后，允许 0 额的同 nonce 清理 native.transfer 消费 nonce 释放全站敞口', async (t) => {
     const env = await setup(t, { maxIndex: 20, policy: (base) => referencePolicy(base, { guards: { cooldownSeconds: 0 } }) })
     await env.chain.setBalance({ address: env.relayer, value: parseEther('5') })
     const u0 = env.user('rt03-a0')
@@ -1429,10 +1429,10 @@ test('RT-03：suspended erc20.transfer 自动解锁——代币消失时豁免�
     await env.mine(CONFIRMATIONS + 1)
     assert.equal((await env.signer.settle(op1.id)).status, 'suspended')
 
-    // u0 发起发往冷地址的同 nonce 清理 native.transfer（0.002 < nativeMinSweep），必须放行且严格受 R5 保护
+    // u0 发起 0 额的同 nonce 清理 native.transfer：签成付给自己的自取消，不受最小归集额限制
     const cleanup: Proposal = {
       id: randomUUID(), attempt: 0, chainId: 31337, method: 'native.transfer', index: u0.index,
-      asset: 'native', amount: parseEther('0.002').toString(), destination: env.cold.address,
+      asset: 'native', amount: '0', destination: env.cold.address,
       maxFeePerGas: parseGwei('4').toString(), maxPriorityFeePerGas: parseGwei('1').toString(),
     }
     const cleaned = await env.signer.propose(cleanup)
@@ -1871,7 +1871,7 @@ test('R25-RT02/RT03/RT04/A2：费率 Catch-22 解锁、补救补气解耦、非�
   })
 })
 
-test('R25-A4：nonceCleanup 交易与 R26 固定 amount 解耦，冷地址轮换/加价替换绝不撞 BELOW_MINIMUM', async (t) => {
+test('R25-A4：清理 nonce 的 0 额交易在冷地址轮换、加价替换时绝不撞 BELOW_MINIMUM', async (t) => {
   const env2 = await setup(t, { policy: (base) => referencePolicy(base, { guards: { clock: 'chain', cooldownSeconds: 0, maxProposalsPerHour: 100 } }) })
   const user2 = env2.user('r25-a4')
   await env2.send(env2.relayer, parseEther('1'))
@@ -1889,13 +1889,13 @@ test('R25-A4：nonceCleanup 交易与 R26 固定 amount 解耦，冷地址轮换
   await env2.mine(CONFIRMATIONS + 1)
   assert.equal((await env2.signer.settle(ercId)).status, 'suspended')
 
-  // 仅给 user2 精确 21,000 * 5 gwei 的 ETH，先签 attempt=0（amount=exactEth），扣掉手续费后一无所剩，直接是付给自己的自取消
+  // 仅给 user2 精确 21,000 * 5 gwei 的 ETH，刚好够 attempt=0 付给自己的自取消
   const exactEth = 21_000n * parseGwei('5')
   await env2.send(user2.address, exactEth)
   const cleanId = randomUUID()
   const c0 = await env2.signer.propose({
     id: cleanId, attempt: 0, chainId: 31337, method: 'native.transfer', index: user2.index, asset: 'native',
-    amount: exactEth.toString(), destination: env2.cold.address,
+    amount: '0', destination: env2.cold.address,
     maxFeePerGas: parseGwei('5').toString(), maxPriorityFeePerGas: parseGwei('1').toString(),
   })
   assert.equal(c0.amount, '0')
@@ -1907,10 +1907,10 @@ test('R25-A4：nonceCleanup 交易与 R26 固定 amount 解耦，冷地址轮换
   await env2.mine(1)
   const c1 = await env2.signer.propose({
     id: cleanId, attempt: 1, chainId: 31337, method: 'native.transfer', index: user2.index, asset: 'native',
-    amount: exactEth.toString(), destination: cold2.address,
+    amount: '0', destination: cold2.address,
     maxFeePerGas: parseGwei('7').toString(), maxPriorityFeePerGas: parseGwei('1.2').toString(),
   })
-  assert.ok(c1.raw, 'nonceCleanup 加价替换绝不得因 R26 固定 amount 撞 BELOW_MINIMUM')
+  assert.equal(parseTransaction(c1.raw).to?.toLowerCase(), user2.address.toLowerCase(), '替换仍是自取消')
 })
 
 test('R26-RT02/F02（HIGH）：统一全部 Relayer 操作 21k-gas 自取消回退（GAS_NOT_NEEDED / TOKEN_PAUSED / selfCancel 再加价 / 余额回滚）彻底消除全局 Relayer Nonce 死锁', async (t) => {

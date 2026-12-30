@@ -13,8 +13,9 @@ export function isSelfCancelSignature(sig: { destination: Address; amount: bigin
 export async function isSelfCancelRaw(raw: Hex | null | undefined): Promise<boolean> {
   if (!raw) return false
   try {
-    const { to, value, data } = parseTransaction(raw)
-    if (!to || (value ?? 0n) !== 0n || (data ?? '0x') !== '0x') return false
+    // 本系统只签 EIP-1559 交易；带 EIP-7702 授权列表的「空转账」并不空
+    const { type, to, value, data } = parseTransaction(raw)
+    if (type !== 'eip1559' || !to || (value ?? 0n) !== 0n || (data ?? '0x') !== '0x') return false
     return (await recoverTransactionAddress({ serializedTransaction: raw as TransactionSerialized })).toLowerCase() === to.toLowerCase()
   } catch {
     return false

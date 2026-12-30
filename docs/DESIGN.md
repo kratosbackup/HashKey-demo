@@ -21,7 +21,7 @@ The signer's policy logic is split so that each rule has exactly one implementat
 | Module | Responsibility |
 | --- | --- |
 | `src/signer/engine.ts` | Cold-address authorization chain, proposal admission, exposure, budgets, transaction construction, and signing |
-| `src/signer/settlement.ts` | Decides what a signed operation actually did on-chain: per-transaction state verification, sender conservation, revert attribution, and EIP-3009 authorization tracking |
+| `src/signer/settlement.ts` | Decides what a signed operation actually did on-chain: per-transaction state verification, whole-block and sender conservation, revert attribution, and EIP-3009 authorization tracking |
 | `src/shared/fees.ts` | The only EIP-1559 fee policy: pricing for the Sweeper and Dispatcher, and admission checks for the signer |
 | `src/shared/self-cancel.ts` | The only definition of a self-cancel (relayer or deposit address), and of when a signature must be replaced instead of rebroadcast |
 
@@ -36,7 +36,7 @@ The last two are pure functions under `src/shared` because the online process mu
 5. **On-chain simulation**: all pre-sign reads use one client pinned to a single block hash (`pinnedTo` in `src/shared/chain.ts`), so a new block or reorg mid-check cannot look like a token fault; sufficient balance, `eth_simulateV1` succeeds without `return false`, and pre/post balances match.
 6. **Economics**: swept value is at least `minValueToCost × fee` using policy-defined prices.
 7. **Relayer budgets**: per-top-up, per-address daily, and global daily rolling caps. Across replacement attempts of one operation, `top_up` and `budget` persist the BigInt monotonic maximum so replacements can never under-count or lower reserved worst-case spend.
-8. **Mutual exclusion & replacement**: at most one open sweep per deposit address (with one concurrent remedial `gas.topUp` allowed solely for a same-address, same-asset `open erc20.transfer` on the independent relayer nonce); replacements reuse the same nonce and bump fees by ≥10%.
+8. **Mutual exclusion & replacement**: at most one open sweep per deposit address (with one concurrent remedial `gas.topUp` allowed solely for the pending self-paid op with the lowest unmined nonce, on the independent relayer nonce); replacements reuse the same nonce and bump fees by ≥10%.
 
 ## 3. Sweeping Gasless ERC-20 Deposits
 
@@ -93,7 +93,7 @@ On rotation, in-flight sweeps replace onto the new cold address using the same n
 | Pre-persist in signer | Signature never left process; re-signs cleanly |
 | Post-persist, pre-reply in signer | Retry returns persisted signature |
 
-Settlement is decided by the signer at finality. For tokens it measures the balance change of the settling transaction itself, replaying the block with `eth_simulateV1` when other transactions share it (balance probes run in a separate simulated block), and fails closed on any mismatch ([THREAT_MODEL.md](../THREAT_MODEL.md) §7.3); a reorg during the check discards the round and leaves the operation `pending`; it also requires sender balance conservation, measured from the block that was final at signing if the signing block was reorged out. Signing and settlement count logged deposits and outflows with the same function, and only token principal that is already final is signed for. Native arrivals compare the cold wallet's balance change over the block (adding back its own outflows, including OP Stack L1 data and operator fees; `receiptRollupFee` in `src/shared/chain.ts` is the single conversion shared with the ledger scanner) against signer-signed transfers. The cold wallet must never grant third-party ERC-20 allowances. `tests/crash.test.ts` halts child processes at each point and sends real `SIGKILL`, plus a randomized continuous-kill stress test.
+Settlement is decided by the signer at finality. For tokens it measures the balance change of the settling transaction itself, replaying the block with `eth_simulateV1` when other transactions share it (balance probes run through `STATICCALL` in a separate simulated block), checks whole-block conservation on the real block boundaries, and fails closed on any mismatch ([THREAT_MODEL.md](../THREAT_MODEL.md) §7.3); a reorg during the check discards the round and leaves the operation `pending`; it also requires sender balance conservation, measured from the block that was final at signing if the signing block was reorged out. Signing and settlement count logged deposits and outflows with the same function, and only token principal that is already final is signed for. Native arrivals compare the cold wallet's balance change over the block (adding back its own outflows, including OP Stack L1 data and operator fees; `receiptRollupFee` in `src/shared/chain.ts` is the single conversion shared with the ledger scanner) against signer-signed transfers. The cold wallet must never grant third-party ERC-20 allowances. `tests/crash.test.ts` halts child processes at each point and sends real `SIGKILL`, plus a randomized continuous-kill stress test.
 
 ## 7. Chain Reorgs
 
@@ -103,6 +103,7 @@ Reorgs shallower than finality never enter the ledger. Deeper reorgs are handled
 2. **Rollback**: affected movements become `orphaned` and reverse from `accounts.balance`. Re-included transactions reactivate with updated block numbers and unchanged idempotency keys.
 3. **Non-final conclusions & fault isolation**: rolled-back sweeps are re-evaluated by the signer on the new canonical chain (`settled`, reopened `pending`, or `suspended`). If an op reopens while its `idx` is held by another `open` op, the signer clears stale `settled` state into `reorged` so its nonce and budget remain reserved. Per-token contract read reverts on `suspended` EIP-3009 ops stay isolated as `suspended` without halting unrelated healthy ETH or token sweeps.
 4. **No duplicate sweeps**: native/ERC-20 retries share account nonces; EIP-3009 retries share `authNonce`. A sweep whose deposit vanished is cleared by a self-cancel on the same nonce, topped up first if the address cannot pay for it.
+5. **Nonce holes**: if a rolled-back operation is suspended and leaves its nonce empty, signed operations of the same address with higher nonces cannot mine. The signer suspends them as well, keeping their exposure and budget reserved, so the address is free to fill the hole with a sweep or a 0-value self-cancel; they become pending again as soon as it is filled. Sweeper and Dispatcher share these decisions in `src/shared/recovery.ts`.
 5. **No budget refund**: monotonic-max worst-case costs remain reserved for 24h after conclusion because rolled-back or replaced txs may still mine.
 
 Downstream systems must reverse credits on `orphaned`; production deployments should use `finalized`.

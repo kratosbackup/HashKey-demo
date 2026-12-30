@@ -60,9 +60,8 @@ export function buildSweep(o: Observation, a: AccountView, bid: Bid, amount = Bi
   }
 }
 
-/** 可以发起归集的账户，按滞留时间从长到短；同一地址每轮只选一个资产，代币优先于原生币，自动跳过退避期内的账户。 */
+/** 可以发起归集的账户，按滞留时间从长到短，代币优先于原生币，自动跳过退避期内的账户。同一地址可能有几个资产在列，由 batch 选定。 */
 export function candidates(o: Observation): AccountView[] {
-  const seen = new Set<number>()
   const nowMs = Date.parse(o.now)
   return o.accounts
     .filter((a) =>
@@ -72,10 +71,12 @@ export function candidates(o: Observation): AccountView[] {
       && (!a.retryAfter || Date.parse(a.retryAfter) <= nowMs),
     )
     .sort((a, b) => b.ageHours! - a.ageHours! || a.index - b.index || Number(a.asset === 'native') - Number(b.asset === 'native'))
-    .filter((a) => !seen.has(a.index) && seen.add(a.index))
 }
 
-/** 按单代币在途敞口上限排出本轮的批次（同时计入签名机已锁定的 open / reorged / suspended 在途敞口）。 */
+/**
+ * 按单代币在途敞口上限排出本轮的批次（同时计入签名机已锁定的 open / reorged / suspended 在途敞口）。
+ * 同一地址每轮只归集一个资产；排在前面的代币敞口已满时让位给后面的资产，否则一种代币就能拖住整个地址。
+ */
 export function batch(o: Observation, accounts: AccountView[], bid: Bid): RawProposal[] {
   const room = new Map(o.tokens.filter((t) => t.maxUnverified !== null).map((t) => {
     const pendingInFlight = o.pending
@@ -87,16 +88,21 @@ export function batch(o: Observation, accounts: AccountView[], bid: Bid): RawPro
     return [t.asset, left > 0n ? left : 0n]
   }))
   const out: RawProposal[] = []
+  const taken = new Set<number>()
   for (const a of accounts) {
+    if (taken.has(a.index)) continue
     const left = room.get(a.asset)
     const cap = left === undefined ? BigInt(a.balance) : BigInt(tokenOf(o, a.asset).maxUnverified!)
     const proposal = buildSweep(o, a, bid, min(BigInt(a.balance), cap))
-    if (left !== undefined && proposal.method !== 'gas.topUp') {
+    if (left !== undefined) {
       const amount = min(BigInt(a.balance), left)
       if (amount < BigInt(tokenOf(o, a.asset).threshold)) continue
-      proposal.amount = amount.toString()
-      room.set(a.asset, left - amount)
+      if (proposal.method !== 'gas.topUp') {
+        proposal.amount = amount.toString()
+        room.set(a.asset, left - amount)
+      }
     }
+    taken.add(a.index)
     out.push(proposal)
   }
   return out

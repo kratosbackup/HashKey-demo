@@ -120,7 +120,9 @@ for (const seed of seeds(3)) {
       await service.tick()
       inspect()
     }
-    await env.mine(CONFIRMATIONS + 1)
+    // 序列若以深回滚收尾，链可能还比游标短，先长过它再核对
+    const behind = env.store.cursor()!.number - Number(await env.chain.getBlockNumber())
+    await env.mine(Math.max(behind, 0) + CONFIRMATIONS + 1)
     await service.tick()
 
     // INV-5：主链上每笔充值恰好入账一次，消失的不计
