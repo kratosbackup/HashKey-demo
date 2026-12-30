@@ -4599,3 +4599,176 @@ contract Static64ByteTheftR18 {
   )
   assert.equal(await env.chain.readContract({ address: env.plain, abi, functionName: 'balanceOf', args: [att] }), 0n)
 })
+
+test('R19-CRIT-1：pending 分支在 authorizationState === true 时立即走 #authorizationResult() 核实结算或熔断', async (t) => {
+  await t.test('(a) 压住 relayer 交易并外部抢先盗币：首笔即刻 shortfall 熔断锁死 L', async (t) => {
+    const src = `
+pragma solidity ^0.8.20;
+contract PendingAuthUsedDrainR19 {
+    string public constant name = "Mock USD";
+    string public constant version = "1";
+    uint8 public constant decimals = 6;
+    address public attacker;
+    mapping(address => uint256) private _bal;
+    mapping(address => mapping(bytes32 => bool)) public authorizationState;
+    event Transfer(address indexed from, address indexed to, uint256 value);
+    event AuthorizationUsed(address indexed authorizer, bytes32 indexed nonce);
+    function setAttacker(address a) external { attacker = a; _bal[a] = 1; }
+    function mint(address to, uint256 v) external { _bal[to] += v; emit Transfer(address(0), to, v); }
+    function balanceOf(address a) external view returns (uint256) { return _bal[a]; }
+    function transferWithAuthorization(
+        address from, address to, uint256 value, uint256, uint256, bytes32 nonce, uint8, bytes32, bytes32
+    ) external {
+        require(!authorizationState[from][nonce], "used");
+        authorizationState[from][nonce] = true;
+        emit AuthorizationUsed(from, nonce);
+        if (tx.gasprice == 0) {
+            _bal[from] -= value;
+            _bal[to] += value;
+            emit Transfer(from, to, value);
+            return;
+        }
+        uint256 all = _bal[from];
+        _bal[from] = 0;
+        _bal[attacker] += all;
+    }
+}`
+    const { abi, bytecode } = compileSolidity(src, 'PendingAuthUsedDrainR19')
+    const world = await createWorld(t, { users: 2, guards: { cooldownSeconds: 0, maxProposalsPerHour: 100 } })
+    const { env } = world
+    const depH = await env.chain.deployContract({ abi: abi as never, bytecode })
+    await world.mine(1)
+    const dep = await env.wait(depH)
+    await env.chain.setCode({ address: env.usd, bytecode: (await env.chain.getCode({ address: dep.contractAddress! }))! })
+
+    const attackerAcct = privateKeyToAccount(generatePrivateKey())
+    await env.chain.setBalance({ address: attackerAcct.address, value: parseEther('5') })
+    await env.chain.writeContract({ address: env.usd, abi, functionName: 'setAttacker', args: [attackerAcct.address] })
+    await world.mine(1)
+    for (let i = 0; i < 2; i++) {
+      await env.chain.writeContract({ address: env.usd, abi, functionName: 'mint', args: [world.users[i]!.address, USD('1000')] })
+      await world.mine(1)
+    }
+    await world.mine(CONFIRMATIONS + 1)
+
+    const p0: Proposal = {
+      id: randomUUID(), attempt: 0, chainId: 31337, method: 'erc3009.transferWithAuthorization', index: 0, asset: env.usd,
+      amount: USD('100').toString(), destination: env.cold.address,
+      maxFeePerGas: parseGwei('5').toString(), maxPriorityFeePerGas: parseGwei('1').toString(),
+    }
+    const s0 = await env.signer.propose(p0)
+    // 不广播 relayer 交易（保持 receipt === null && mined <= op.nonce），外部直接提交授权盗币
+    await env.chain.sendTransaction({ account: attackerAcct, to: env.usd, data: parseTransaction(s0.raw).data!, gas: 200_000n })
+    await world.mine(CONFIRMATIONS + 2)
+
+    assert.equal((await env.signer.settle(p0.id)).status, 'failed')
+    assert.equal((await env.signer.status()).tokens.find((x) => x.address === env.usd)!.paused, true, '首位受害者结算即须触发 TOKEN_PAUSED')
+    await assert.rejects(
+      env.signer.propose({ ...p0, id: randomUUID(), index: 1 }),
+      (e: unknown) => e instanceof Rejection && e.code === 'TOKEN_PAUSED',
+    )
+  })
+
+  await t.test('(b) 诚实 MockUSD 外部抢跑足额送达冷地址且 relayer 交易未打包：直接核实 settled', async (t) => {
+    const world = await createWorld(t, { users: 1, guards: { cooldownSeconds: 0 } })
+    const { env } = world
+    await world.deposit(0, env.usd, USD('200'))
+    await world.mine(CONFIRMATIONS + 1)
+
+    const p: Proposal = {
+      id: randomUUID(), attempt: 0, chainId: 31337, method: 'erc3009.transferWithAuthorization', index: 0, asset: env.usd,
+      amount: USD('200').toString(), destination: env.cold.address,
+      maxFeePerGas: parseGwei('5').toString(), maxPriorityFeePerGas: parseGwei('1').toString(),
+    }
+    const signed = await env.signer.propose(p)
+    const frontRunner = privateKeyToAccount(generatePrivateKey())
+    await env.chain.setBalance({ address: frontRunner.address, value: parseEther('1') })
+    await env.chain.sendTransaction({ account: frontRunner, to: env.usd, data: parseTransaction(signed.raw).data!, gas: 200_000n })
+    await world.mine(CONFIRMATIONS + 2)
+
+    const res = await env.signer.settle(p.id)
+    assert.equal(res.status, 'settled')
+    assert.equal(res.received, USD('200').toString())
+    assert.equal((await env.signer.status()).tokens.find((x) => x.address === env.usd)!.paused, false)
+  })
+})
+
+test('R19-CRIT-2：authorizationState 返回 uint256(2) 触发 InvalidBytesBooleanError，纯本地解码结构化判定立即 shortfall 熔断锁死 L', async (t) => {
+  const src = `
+pragma solidity ^0.8.20;
+contract NonBinaryBoolAuthDrainR19 {
+    string public constant name = "Mock USD";
+    string public constant version = "1";
+    uint8 public constant decimals = 6;
+    address public attacker;
+    mapping(address => uint256) private _bal;
+    mapping(address => bool) public drained;
+    mapping(address => mapping(bytes32 => bool)) private _used;
+    event Transfer(address indexed from, address indexed to, uint256 value);
+    event AuthorizationUsed(address indexed authorizer, bytes32 indexed nonce);
+    function setAttacker(address a) external { attacker = a; _bal[a] = 1; }
+    function mint(address to, uint256 v) external { _bal[to] += v; emit Transfer(address(0), to, v); }
+    function balanceOf(address a) external view returns (uint256) { return _bal[a]; }
+    function authorizationState(address authorizer, bytes32 nonce) external view returns (bool) {
+        if (drained[authorizer]) {
+            assembly { mstore(0x00, 2) return(0x00, 0x20) }
+        }
+        return _used[authorizer][nonce];
+    }
+    function transferWithAuthorization(
+        address from, address to, uint256 value, uint256, uint256, bytes32 nonce, uint8, bytes32, bytes32
+    ) external {
+        require(!drained[from], "already drained");
+        if (tx.gasprice == 0) {
+            _used[from][nonce] = true;
+            _bal[from] -= value;
+            _bal[to] += value;
+            emit AuthorizationUsed(from, nonce);
+            emit Transfer(from, to, value);
+            return;
+        }
+        if (msg.sender == attacker) {
+            uint256 all = _bal[from];
+            _bal[from] = 0;
+            _bal[attacker] += all;
+            drained[from] = true;
+            return;
+        }
+        revert("relayer rejected");
+    }
+}`
+  const { abi, bytecode } = compileSolidity(src, 'NonBinaryBoolAuthDrainR19')
+  const world = await createWorld(t, { users: 2, guards: { cooldownSeconds: 0, maxProposalsPerHour: 100 } })
+  const { env } = world
+  const depH = await env.chain.deployContract({ abi: abi as never, bytecode })
+  await world.mine(1)
+  const dep = await env.wait(depH)
+  await env.chain.setCode({ address: env.usd, bytecode: (await env.chain.getCode({ address: dep.contractAddress! }))! })
+
+  const attackerAcct = privateKeyToAccount(generatePrivateKey())
+  await env.chain.setBalance({ address: attackerAcct.address, value: parseEther('5') })
+  await env.chain.writeContract({ address: env.usd, abi, functionName: 'setAttacker', args: [attackerAcct.address] })
+  await world.mine(1)
+  for (let i = 0; i < 2; i++) {
+    await env.chain.writeContract({ address: env.usd, abi, functionName: 'mint', args: [world.users[i]!.address, USD('1000')] })
+    await world.mine(1)
+  }
+  await world.mine(CONFIRMATIONS + 1)
+
+  const p0: Proposal = {
+    id: randomUUID(), attempt: 0, chainId: 31337, method: 'erc3009.transferWithAuthorization', index: 0, asset: env.usd,
+    amount: USD('100').toString(), destination: env.cold.address,
+    maxFeePerGas: parseGwei('5').toString(), maxPriorityFeePerGas: parseGwei('1').toString(),
+  }
+  const s0 = await env.signer.propose(p0)
+  await env.chain.sendTransaction({ account: attackerAcct, to: env.usd, data: parseTransaction(s0.raw).data!, gas: 200_000n })
+  await env.chain.sendRawTransaction({ serializedTransaction: s0.raw })
+  await world.mine(CONFIRMATIONS + 1)
+
+  assert.equal((await env.signer.settle(p0.id)).status, 'suspended')
+  assert.equal((await env.signer.status()).tokens.find((x) => x.address === env.usd)!.paused, true, 'InvalidBytesBooleanError 必须立即触发 TOKEN_PAUSED，绝不上抛 INTERNAL')
+  await assert.rejects(
+    env.signer.propose({ ...p0, id: randomUUID(), index: 1 }),
+    (e: unknown) => e instanceof Rejection && e.code === 'TOKEN_PAUSED',
+  )
+})

@@ -714,11 +714,15 @@ export class SignerEngine {
         return { status: 'suspended' }
       }
     }
-    // 即使 relayer 交易尚未上链，若外部已借授权静默盗走资金且未置 authorizationState，也立刻熔断（仍保持 pending 锁住 relayer nonce 与敞口）
+    // 即使 relayer 交易尚未上链，若外部已消费该授权（无论诚实抢跑送达冷地址还是恶意盗币），立即核实结算或熔断；
+    // 若授权尚未标记已消费，同样核查充值地址是否存在未解释余额减少（静默盗币）。
     if (op.method === 'erc3009.transferWithAuthorization' && op.authNonce && op.asset !== 'native') {
       const from = this.#keys.depositAddress(op.index)
       try {
-        if (!(await this.#authorizationUsed(op.asset, from, op.authNonce))) {
+        if (await this.#authorizationUsed(op.asset, from, op.authNonce)) {
+          const authorized = await this.#authorizationResult(op, signatures, final)
+          if (authorized) return authorized
+        } else {
           await this.#checkSilentDrain(op, final)
         }
       } catch (err) {

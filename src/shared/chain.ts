@@ -3,6 +3,8 @@ import {
   AbiDecodingZeroDataError,
   AbiErrorSignatureNotFoundError,
   BaseError,
+  CallExecutionError,
+  ContractFunctionExecutionError,
   ContractFunctionRevertedError,
   ContractFunctionZeroDataError,
   createPublicClient,
@@ -15,6 +17,7 @@ import {
   parseAbi,
   RawContractError,
   ResourceUnavailableRpcError,
+  RpcRequestError,
   serializeTransaction,
   TimeoutError,
   TransactionRejectedRpcError,
@@ -139,14 +142,16 @@ export function isTransportError(err: unknown): boolean {
 }
 
 /**
- * 同步判定明确的合约回滚或 ABI 解码故障（无需发 RPC）：
- * 凡错误链包含结构化合约回滚或 ABI 解码错误（EIP-1474 code=3 ExecutionReverted / ContractFunctionReverted /
- * ContractFunctionZeroData / RawContractError / AbiDecoding* / AbiErrorSignatureNotFound / InvalidBytesLength），
- * 100% 归咎于合约自身。严禁基于错误文本正则排除，防止恶意合约通过 `revert("missing trie node")` 伪装成节点裁剪。
+ * 同步判定明确的合约回滚或本地 ABI 输出解码故障（无需发 RPC）：
+ * 1. 错误链包含结构化合约回滚或 ABI 解码错误（EIP-1474 code=3 ExecutionReverted / ContractFunctionReverted /
+ *    ContractFunctionZeroData / RawContractError / AbiDecoding* / AbiErrorSignatureNotFound / InvalidBytesLength）；
+ * 2. 纯本地合约输出解码失败：错误链包含 ContractFunctionExecutionError 且不含任何 RPC/调用/传输层错误
+ *    （说明 eth_call 已成功取回字节，异常 100% 源自 viem 本地解码合约返回数据，永久覆盖 InvalidBytesBooleanError 等全部解码异常）。
+ * 严禁基于错误文本正则排除，防止恶意合约通过 `revert("missing trie node")` 伪装成节点裁剪。
  */
 export function isContractRevertError(err: unknown): boolean {
   if (!(err instanceof BaseError) || isTransportError(err)) return false
-  return (
+  if (
     err.walk(
       (e) =>
         e instanceof ContractFunctionRevertedError ||
@@ -158,7 +163,19 @@ export function isContractRevertError(err: unknown): boolean {
         e instanceof AbiErrorSignatureNotFoundError ||
         (e instanceof BaseError && (e.name.startsWith('AbiDecoding') || e.name === 'InvalidBytesLengthError')),
     ) !== null
-  )
+  ) {
+    return true
+  }
+  const hasContractExec = err.walk((e) => e instanceof ContractFunctionExecutionError) !== null
+  const hasRpcOrTransport =
+    err.walk(
+      (e) =>
+        e instanceof RpcRequestError ||
+        e instanceof CallExecutionError ||
+        e instanceof HttpRequestError ||
+        e instanceof TimeoutError,
+    ) !== null
+  return hasContractExec && !hasRpcOrTransport
 }
 
 /**
@@ -185,7 +202,7 @@ export async function isContractFault(
 
   if (!hasTxRejected && hasInvalidInput) {
     const msg = `${err.shortMessage ?? ''} ${err.message ?? ''}`
-    if (!/\b(out of gas|invalid opcode|execution halted|stack (limit|underflow|overflow)|max code size)\b/i.test(msg)) {
+    if (!/\b(out of gas|invalid opcode|invalid jump|write protection|call depth|memory limit|execution halted|stack (limit|underflow|overflow)|max code size)\b/i.test(msg)) {
       return false
     }
   }
