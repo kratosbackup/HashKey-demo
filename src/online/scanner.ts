@@ -331,13 +331,12 @@ export class Scanner {
 
         let priorSurplus = 0n
         const deficitBlock = this.#store.latestDeficitBlock(index, asset)
-        if (deficitBlock !== null) {
+        if (deficitBlock !== null && deficitBlock < blockNumber) {
           const baseline = await this.balanceAt(index, asset, address, deficitBlock)
           if (baseline === null) continue
           const confirmedAtBaseline = this.#store.finalBalanceUpTo(index, asset, deficitBlock)
-          const unavailableAtBaseline = this.#store.heldBalanceUpTo(index, asset, deficitBlock, 'unavailable')
-          if (baseline > confirmedAtBaseline + unavailableAtBaseline) {
-            priorSurplus = baseline - confirmedAtBaseline - unavailableAtBaseline
+          if (baseline > confirmedAtBaseline) {
+            priorSurplus = baseline - confirmedAtBaseline
           }
         }
         const lastReadable = prevActual !== null
@@ -349,23 +348,40 @@ export class Scanner {
           })
           continue
         }
+        // R24 F-02 不变量 A：严禁扣除先前尚未放行的 unavailableAtLast 来垫高新盲窗可用余额，
+        // 必须同时校验本盲窗自身区间净增 firstReadable.balance >= lastReadable.balance + finalBetween + windowDelta！
         const confirmedAtLast = this.#store.finalBalanceUpTo(index, asset, lastReadable.block)
-        const unavailableAtLast = this.#store.heldBalanceUpTo(index, asset, lastReadable.block, 'unavailable')
-        const surplusAtLast = lastReadable.balance > confirmedAtLast + unavailableAtLast
-          ? lastReadable.balance - confirmedAtLast - unavailableAtLast
-          : 0n
+        const surplusAtLast = lastReadable.balance > confirmedAtLast ? lastReadable.balance - confirmedAtLast : 0n
         if (surplusAtLast > priorSurplus) priorSurplus = surplusAtLast
 
         const confirmedAtFirst = this.#store.finalBalanceUpTo(index, asset, firstReadable.block)
-        const expectedAtFirst = confirmedAtFirst + priorSurplus + windowDelta
+        const finalBetween = confirmedAtFirst - confirmedAtLast
+        const windowBase = lastReadable.balance + finalBetween
+        const confirmedBase = confirmedAtFirst + priorSurplus
+        const baselineAtFirst = windowBase > confirmedBase ? windowBase : confirmedBase
+        const expectedAtFirst = baselineAtFirst + windowDelta
         const expectedAtCursor = confirmedNow + priorSurplus + windowDelta
         if (firstReadable.balance >= expectedAtFirst && actual >= expectedAtCursor) {
-          for (const b of windowBlocks) {
-            this.#store.releaseBlock(index, asset, b.blockNumber, 'unavailable')
-            log.info('余额查询恢复，暂挂充值核实通过并入账', { index, asset, blockNumber: b.blockNumber })
+          // R24-04 不变量 B：若为已部署合约主动制造的盲窗且进入盲窗前已持有非零余额（lastReadable.balance > 0n），
+          // 盲窗内任何正向乘法 rebase 都可凭空捏造等额增量且链上不可区分真假充值，严禁自动升格为 final，一律 fail-closed 维持 held 等待人工核查；
+          // 仅当进入盲窗前余额为 0（0 * k === 0，乘法 rebase 无法伪造余额）或为原生币时才允许自动放行。
+          let contractBlindedWithBalance = false
+          if (asset !== 'native' && lastReadable.balance > 0n) {
+            const code = await this.#sources.primary.getCode({ address: asset, blockNumber: BigInt(blockNumber) }).catch(() => undefined)
+            contractBlindedWithBalance = Boolean(code && code !== '0x')
           }
-        } else if (windowTxCount === 1 || firstReadable.balance <= confirmedAtFirst + priorSurplus) {
-          // 单笔盲窗交易不达标（如 PoC 4A）或整窗零净增（全部确证为假事件）：立即转为 deficit 隔离，彻底阻断后续正向 rebase 洗白
+          if (contractBlindedWithBalance) {
+            alert(`held-unverifiable:${accountKey(index, asset)}`, '地址持有非零余额期间代币合约制造不可读盲窗，无法排除盲窗内正向 rebase 洗白虚假事件，暂不自动放行待人工核查', {
+              index, asset, blocks: windowBlocks.map((b) => b.blockNumber), priorBalance: lastReadable.balance, actual: firstReadable.balance,
+            })
+          } else {
+            for (const b of windowBlocks) {
+              this.#store.releaseBlock(index, asset, b.blockNumber, 'unavailable')
+              log.info('余额查询恢复，暂挂充值核实通过并入账', { index, asset, blockNumber: b.blockNumber })
+            }
+          }
+        } else if (windowTxCount === 1 || firstReadable.balance <= baselineAtFirst) {
+          // 单笔盲窗交易不达标（如 PoC 4A）或整窗零净增（如 F-02 Window 2 全部确证为假事件）：立即转为 deficit 隔离，彻底阻断后续正向 rebase 洗白
           for (const b of windowBlocks) {
             this.#store.markHeldDeficitBlock(index, asset, b.blockNumber)
           }

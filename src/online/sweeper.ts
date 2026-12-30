@@ -94,10 +94,13 @@ export class Sweeper {
       return
     }
     // 只要实际 baseFee <= feeCap 即把 1.5x 缓冲夹紧至策略上限，消除 34~49 gwei 静默盲区；
-    // 初始提案小费同时预留至少一轮 +10% 替换余量（safeInitialTipCap），避免网络小费恰等于 tipCap 时冷地址轮换永久自死锁（RT-02 PoC 2C）。
+    // 初始提案在 baseFee <= safeInitialFeeCap 时双向预留至少一轮 +10% 替换余量（safeInitialFeeCap / safeInitialTipCap），
+    // 避免网络费率接近上限时首签顶死 feeCap/tipCap 触发冷地址轮换死锁（R24-01 / F-03）。
+    const safeInitialFeeCap = feeCap >= 11n ? (feeCap * 10n) / 11n : feeCap
     const safeInitialTipCap = tipCap >= 11n ? (tipCap * 10n) / 11n : tipCap
-    const maxFeePerGas = max(baseFee, min(rawFees.maxFeePerGas, feeCap))
-    const maxPriorityFeePerGas = min(rawFees.maxPriorityFeePerGas, min(safeInitialTipCap, feeCap - baseFee))
+    const effectiveInitialFeeCap = baseFee <= safeInitialFeeCap ? safeInitialFeeCap : feeCap
+    const maxFeePerGas = max(baseFee, min(rawFees.maxFeePerGas, effectiveInitialFeeCap))
+    const maxPriorityFeePerGas = min(rawFees.maxPriorityFeePerGas, min(safeInitialTipCap, maxFeePerGas - baseFee))
     const fees: Fees = { maxFeePerGas, maxPriorityFeePerGas: min(maxPriorityFeePerGas, maxFeePerGas) }
     const tokens = new Map(status.tokens.map((t) => [t.address as Asset, t]))
     const localInFlight = new Map<Asset, bigint>()
@@ -402,7 +405,7 @@ export class Sweeper {
         this.#store.suspend(op.id)
         log.warn('重组后充值消失，归集无法上链，已挂起', { id: op.id, index: op.index, asset: op.asset })
       }
-      // RT-03：suspended 的 erc20.transfer 仍占着 maxUnverified 敞口；主动区分「仅缺 ETH」与「代币消失」自动解除全站死锁
+      // RT-03 / R24 统一三态自愈状态机：suspended erc20.transfer 仍占 maxUnverified 敞口，按链上实际余额分三支自动解除全站死锁
       if (op.method === 'erc20.transfer' && op.asset !== 'native' && !this.#isBackedOff(op.id) && !this.#store.operations('open').some((o) => o.index === op.index)) {
         const last = this.#store.attempts(op.id).findLast((a) => a.raw !== null)
         if (last) {
@@ -416,22 +419,30 @@ export class Sweeper {
           const feeCap = BigInt(status.maxFeePerGas)
           const tipCap = BigInt(status.maxPriorityFeePerGas)
           if (baseFee <= feeCap && rawFees.maxPriorityFeePerGas <= tipCap) {
+            const safeInitialFeeCap = feeCap >= 11n ? (feeCap * 10n) / 11n : feeCap
             const safeInitialTipCap = tipCap >= 11n ? (tipCap * 10n) / 11n : tipCap
-            const maxFeePerGas = max(baseFee, min(rawFees.maxFeePerGas, feeCap))
-            const maxPriorityFeePerGas = min(rawFees.maxPriorityFeePerGas, min(safeInitialTipCap, feeCap - baseFee))
+            const effectiveInitialFeeCap = baseFee <= safeInitialFeeCap ? safeInitialFeeCap : feeCap
+            const maxFeePerGas = max(baseFee, min(rawFees.maxFeePerGas, effectiveInitialFeeCap))
+            const maxPriorityFeePerGas = min(rawFees.maxPriorityFeePerGas, min(safeInitialTipCap, maxFeePerGas - baseFee))
             const fees: Fees = { maxFeePerGas, maxPriorityFeePerGas: min(maxPriorityFeePerGas, maxFeePerGas) }
             const opAmount = BigInt(last.proposal.amount)
             if (tokenBal !== null && tokenBal >= opAmount) {
-              // PoC 3B：代币完好保留、仅 ETH 被重组带走 -> 绕过 room < minSweep 直接补气救活 op
               const tokenInfo = status.tokens.find((t) => t.address === op.asset)
               if (!tokenInfo?.paused) {
-                const opened = await this.#start('gas.topUp', op.index, op.asset, opAmount, address, fees, status)
+                // 分支 A（ethBal > 0）：直接发同 nonce 低价新 erc20.transfer 覆写高价旧签（若仍缺气，#rejected 自动转入分支 B 补气）；
+                // 分支 B（ethBal === 0）：直接补气至当前油价需求，下轮进分支 A 或令旧签恢复上链。
+                const method: Method = ethBal > 0n ? 'erc20.transfer' : 'gas.topUp'
+                const dest = method === 'gas.topUp' ? address : status.destination!.address
+                const opened = await this.#start(method, op.index, op.asset, opAmount, dest, fees, status)
                 if (!opened) this.#recordRetryBackoff(op.id)
               }
             } else if (tokenBal !== null && tokenBal < opAmount) {
-              // PoC 3A：代币已消失 -> 用地址上剩余 ETH 发同 nonce 清理 native.transfer 至授权冷地址，消费 nonce 释放全站敞口
+              // 分支 C（代币消失）：有 >= 21k gas ETH 直接发清理 native.transfer 消费 nonce；若连 21k gas 都没有（0 ETH / 0 token），先发极小额清理 gas.topUp
               if (ethBal >= 21_000n * fees.maxFeePerGas) {
                 const opened = await this.#start('native.transfer', op.index, 'native', ethBal, status.destination!.address, fees, status)
+                if (!opened) this.#recordRetryBackoff(op.id)
+              } else {
+                const opened = await this.#start('gas.topUp', op.index, op.asset, opAmount, address, fees, status)
                 if (!opened) this.#recordRetryBackoff(op.id)
               }
             }
@@ -498,14 +509,17 @@ function nextFees(last: Proposal, status: SignerStatus, now?: Fees, baseFee?: bi
   }
   const minFee = minBump(last.maxFeePerGas)
   const minTip = minBump(last.maxPriorityFeePerGas)
-  if (minFee > maxFeeCap || minTip > maxTipCap || minTip > maxFeeCap) return null
+  // R24-01 / F-03 紧急替换安全梯：当旧签已贴顶导致 +10% 超出常规 feeCap/tipCap 时，按最小合规步进上浮并交由签名机 R11/R14/R15 最终封顶
+  const effectiveFeeCap = max(maxFeeCap, minFee)
+  const effectiveTipCap = max(maxTipCap, minTip)
+  if (minTip > effectiveFeeCap) return null
   const bumped = raise(last)
-  const clampedNowFee = now ? min(now.maxFeePerGas, maxFeeCap) : 0n
-  const clampedNowTip = now ? min(now.maxPriorityFeePerGas, maxTipCap) : 0n
-  const maxFeePerGas = min(max(max(clampedNowFee, baseFee ?? 0n), BigInt(bumped.maxFeePerGas)), maxFeeCap)
+  const clampedNowFee = now ? min(now.maxFeePerGas, effectiveFeeCap) : 0n
+  const clampedNowTip = now ? min(now.maxPriorityFeePerGas, effectiveTipCap) : 0n
+  const maxFeePerGas = min(max(max(clampedNowFee, baseFee ?? 0n), BigInt(bumped.maxFeePerGas)), effectiveFeeCap)
   const maxPriorityFeePerGas = min(
     max(clampedNowTip, BigInt(bumped.maxPriorityFeePerGas)),
-    min(maxTipCap, maxFeePerGas),
+    min(effectiveTipCap, maxFeePerGas),
   )
   if (maxFeePerGas < minFee || maxPriorityFeePerGas < minTip) return null
   return { maxFeePerGas, maxPriorityFeePerGas }

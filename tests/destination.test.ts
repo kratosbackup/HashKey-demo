@@ -283,7 +283,7 @@ test('冷地址变更且替换被策略上限/预算拒绝时，#track 不重播
     assert.equal(await env.tokenBalance(env.usd, next.address), 0n)
   })
   await t.test('加价超过策略上限拒绝替换', async (t) => {
-    const env = await setup(t, { limits: { maxFeePerGasGwei: '50', maxPriorityFeePerGasGwei: '2' } })
+    const env = await setup(t, { limits: { maxFeePerGasGwei: '50', maxPriorityFeePerGasGwei: '2', maxCostPerTx: '0.00105' } })
     const alice = env.user('alice')
     await env.send(alice.address, parseEther('1'))
     await env.mine(CONFIRMATIONS)
@@ -333,7 +333,7 @@ test('attempt=0 未保存签名时收到 DESTINATION_SUPERSEDED：加价超上�
   await env.send(alice.address, parseEther('1'))
   await env.mine(CONFIRMATIONS)
   const service = await env.online()
-  // 模拟 attempt=0 签名机已签但在线侧未落盘（raw === null），且 maxFee=46 gwei 导致 +10% 超过 50 gwei 上限
+  // 模拟 attempt=0 签名机已签但在线侧未落盘（raw === null），且当前 baseFee=55 gwei 超过 50 gwei 上限导致无法加价替换
   const proposal: Proposal = {
     id: randomUUID(), attempt: 0, chainId: 31337, method: 'native.transfer', index: alice.index, asset: 'native',
     amount: parseEther('1').toString(), destination: env.cold.address,
@@ -342,6 +342,8 @@ test('attempt=0 未保存签名时收到 DESTINATION_SUPERSEDED：加价超上�
   await env.signer.propose(proposal)
   env.store.open('native.transfer', proposal)
   await env.signer.authorizeDestination(await env.authorization(account()))
+  await env.chain.setNextBlockBaseFeePerGas({ baseFeePerGas: parseGwei('55') })
+  await env.mine(1)
 
   for (let i = 0; i < 3; i++) await service.tick()
   const attempts = env.store.attempts(proposal.id)
@@ -349,7 +351,9 @@ test('attempt=0 未保存签名时收到 DESTINATION_SUPERSEDED：加价超上�
   assert.equal(attempts[0]!.raw, null)
   assert.equal(env.store.operations('open').length, 1)
 
-  // 可加价场景：tip=1 gwei，1.15 倍超过 1.1 gwei 但 1.1 倍恰好等于 1.1 gwei，约束在上限内成功改签新冷地址
+  // 可加价场景：恢复低 baseFee，tip=1 gwei，1.15 倍超过 1.1 gwei 但 1.1 倍恰好等于 1.1 gwei，约束在上限内成功改签新冷地址
+  await env.chain.setNextBlockBaseFeePerGas({ baseFeePerGas: parseGwei('1') })
+  await env.mine(1)
   const bob = env.user('bob')
   await env.send(bob.address, parseEther('1'))
   await env.mine(CONFIRMATIONS)

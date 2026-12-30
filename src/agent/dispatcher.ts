@@ -196,9 +196,12 @@ export class Dispatcher {
         return
       }
       case 'suspended':
-        this.#retryBackoff.delete(op.id)
-        if (op.status !== 'suspended') this.#journal.conclude(op.id, 'suspended')
-        // RT-03：suspended 的 erc20.transfer 仍占 maxUnverified 敞口；主动区分「仅缺 ETH」与「代币消失」自动解除全站死锁
+        // R24-03：仅在首次转入 suspended 时清理旧退避，避免每轮清空退避导致无限重试打爆 R19 限流
+        if (op.status !== 'suspended') {
+          this.#retryBackoff.delete(op.id)
+          this.#journal.conclude(op.id, 'suspended')
+        }
+        // RT-03 / R24 统一三态自愈状态机：suspended erc20.transfer 仍占 maxUnverified 敞口，按链上实际余额分三支自动解除全站死锁
         if (
           last.proposal.method === 'erc20.transfer'
           && last.proposal.asset !== 'native'
@@ -218,41 +221,76 @@ export class Dispatcher {
             const feeCap = BigInt(status.maxFeePerGas)
             const tipCap = BigInt(status.maxPriorityFeePerGas)
             if (baseFee <= feeCap && nowFees.maxPriorityFeePerGas <= tipCap) {
+              const safeInitialFeeCap = feeCap >= 11n ? (feeCap * 10n) / 11n : feeCap
               const safeInitialTipCap = tipCap >= 11n ? (tipCap * 10n) / 11n : tipCap
-              const maxFee = baseFee > (nowFees.maxFeePerGas < feeCap ? nowFees.maxFeePerGas : feeCap)
+              const effectiveInitialFeeCap = baseFee <= safeInitialFeeCap ? safeInitialFeeCap : feeCap
+              const maxFee = baseFee > (nowFees.maxFeePerGas < effectiveInitialFeeCap ? nowFees.maxFeePerGas : effectiveInitialFeeCap)
                 ? baseFee
-                : (nowFees.maxFeePerGas < feeCap ? nowFees.maxFeePerGas : feeCap)
-              const tipRoom = feeCap - baseFee
+                : (nowFees.maxFeePerGas < effectiveInitialFeeCap ? nowFees.maxFeePerGas : effectiveInitialFeeCap)
+              const tipRoom = maxFee - baseFee
               const cappedTip = nowFees.maxPriorityFeePerGas < safeInitialTipCap ? nowFees.maxPriorityFeePerGas : safeInitialTipCap
               const tip = (cappedTip < tipRoom ? cappedTip : tipRoom) < maxFee ? (cappedTip < tipRoom ? cappedTip : tipRoom) : maxFee
               const opAmount = BigInt(last.proposal.amount)
+              const priced: Proposal = {
+                ...last.proposal,
+                maxFeePerGas: maxFee.toString(),
+                maxPriorityFeePerGas: tip.toString(),
+              }
               if (tokenBal !== null && tokenBal >= opAmount) {
                 const tokenInfo = status.tokens.find((t) => t.address === last.proposal.asset)
                 if (!tokenInfo?.paused) {
-                  const topUpCode = await this.#requestRemedialTopUp({
-                    ...last.proposal,
+                  if (ethBal > 0n) {
+                    // 分支 A：先尝试发同 nonce 低价新 erc20.transfer 覆写高价旧签；若遇 NEEDS_GAS 再自动转入分支 B 补气
+                    const chainTime = await this.#latestTimestamp()
+                    const fresh: Proposal = {
+                      id: randomUUID(),
+                      attempt: 0,
+                      chainId: LOCAL_CHAIN_ID,
+                      method: 'erc20.transfer',
+                      index: last.proposal.index,
+                      asset: last.proposal.asset,
+                      amount: opAmount.toString(),
+                      destination: status.destination.address,
+                      maxFeePerGas: maxFee.toString(),
+                      maxPriorityFeePerGas: tip.toString(),
+                    }
+                    this.#journal.record(fresh, { chainTime })
+                    const code = await this.#sign(fresh, 0, chainTime)
+                    if (code === 'NEEDS_GAS') {
+                      const topUpCode = await this.#requestRemedialTopUp(priced, last.raw!)
+                      if (topUpCode !== null) this.#recordRetryBackoff(op.id)
+                    } else if (code !== null) {
+                      this.#recordRetryBackoff(op.id)
+                    }
+                  } else {
+                    // 分支 B：ethBal === 0 直接补气至当前油价需求
+                    const topUpCode = await this.#requestRemedialTopUp(priced, last.raw!)
+                    if (topUpCode !== null) this.#recordRetryBackoff(op.id)
+                  }
+                }
+              } else if (tokenBal !== null && tokenBal < opAmount) {
+                // 分支 C：代币消失 -> 有 >= 21k gas ETH 直接发清理 native.transfer；否则先发极小额清理 gas.topUp
+                if (ethBal >= 21_000n * maxFee) {
+                  const chainTime = await this.#latestTimestamp()
+                  const cleanup: Proposal = {
+                    id: randomUUID(),
+                    attempt: 0,
+                    chainId: LOCAL_CHAIN_ID,
+                    method: 'native.transfer',
+                    index: last.proposal.index,
+                    asset: 'native',
+                    amount: ethBal.toString(),
+                    destination: status.destination.address,
                     maxFeePerGas: maxFee.toString(),
                     maxPriorityFeePerGas: tip.toString(),
-                  }, last.raw!)
+                  }
+                  this.#journal.record(cleanup, { chainTime })
+                  const code = await this.#sign(cleanup, 0, chainTime)
+                  if (code !== null) this.#recordRetryBackoff(op.id)
+                } else {
+                  const topUpCode = await this.#requestRemedialTopUp(priced, last.raw!)
                   if (topUpCode !== null) this.#recordRetryBackoff(op.id)
                 }
-              } else if (tokenBal !== null && tokenBal < opAmount && ethBal >= 21_000n * maxFee) {
-                const chainTime = await this.#latestTimestamp()
-                const cleanup: Proposal = {
-                  id: randomUUID(),
-                  attempt: 0,
-                  chainId: LOCAL_CHAIN_ID,
-                  method: 'native.transfer',
-                  index: last.proposal.index,
-                  asset: 'native',
-                  amount: ethBal.toString(),
-                  destination: status.destination.address,
-                  maxFeePerGas: maxFee.toString(),
-                  maxPriorityFeePerGas: tip.toString(),
-                }
-                this.#journal.record(cleanup, { chainTime })
-                const code = await this.#sign(cleanup, 0, chainTime)
-                if (code !== null) this.#recordRetryBackoff(op.id)
               }
             }
           }
@@ -407,13 +445,17 @@ export function bump(p: Proposal, status: SignerStatus, baseFee: bigint, now?: F
     return n === 0n ? 1n : (n * 11n + 9n) / 10n
   }
   const [feeCap, tipCap] = [BigInt(status.maxFeePerGas), BigInt(status.maxPriorityFeePerGas)]
+  if (baseFee > feeCap) return null
   const minTip = raise(p.maxPriorityFeePerGas)
   const floor = raise(p.maxFeePerGas)
-  if (floor > feeCap || minTip > tipCap || baseFee > feeCap || minTip > feeCap) return null
-  const clampedNowTip = now ? min(now.maxPriorityFeePerGas, tipCap) : 0n
-  const tip = min(max(clampedNowTip, minTip), min(tipCap, feeCap))
+  // R24-01 / F-03 紧急替换安全梯：当旧签已贴顶导致 +10% 超出常规 feeCap/tipCap 时，按最小合规步进上浮并交由签名机 R11/R14/R15 最终封顶
+  const effectiveFeeCap = max(feeCap, floor)
+  const effectiveTipCap = max(tipCap, minTip)
+  if (minTip > effectiveFeeCap) return null
+  const clampedNowTip = now ? min(now.maxPriorityFeePerGas, effectiveTipCap) : 0n
+  const tip = min(max(clampedNowTip, minTip), min(effectiveTipCap, effectiveFeeCap))
   const wanted = (baseFee * 5n) / 4n + tip
-  const maxFeePerGas = min(max(max(wanted, floor), baseFee), feeCap)
+  const maxFeePerGas = min(max(max(wanted, floor), baseFee), effectiveFeeCap)
   const finalTip = min(tip, maxFeePerGas)
   if (finalTip < minTip) return null
   return {

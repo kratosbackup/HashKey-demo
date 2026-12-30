@@ -1,5 +1,5 @@
 import type { Address } from 'viem'
-import { erc20Abi, mapLimit, type Client } from '../shared/chain.ts'
+import { erc20Abi, isTransportError, mapLimit, type Client } from '../shared/chain.ts'
 import { alert, errorMessage } from '../shared/log.ts'
 import type { Asset } from '../shared/protocol.ts'
 import { SLA_MAX_HOURS, SLA_WARN_HOURS } from '../shared/sla.ts'
@@ -7,7 +7,7 @@ import { Database, META_SCHEMA } from '../shared/sqlite.ts'
 
 const SCHEMA = `${META_SCHEMA}
 CREATE TABLE IF NOT EXISTS watch (
-  idx INTEGER NOT NULL, asset TEXT NOT NULL, since INTEGER NOT NULL, level INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (idx, asset)
+  idx INTEGER NOT NULL, asset TEXT NOT NULL, since INTEGER NOT NULL, level INTEGER NOT NULL DEFAULT 0, pruned INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (idx, asset)
 ) STRICT;
 `
 
@@ -38,6 +38,11 @@ export class SlaWatchdog {
     this.#client = client
     this.#target = target
     this.#db = new Database(statePath, SCHEMA)
+    // 兼容既有 watch 数据库表：按需补齐 pruned 字段，允许历史恢复可读时向更早 since 自愈校正
+    const cols = this.#db.all('PRAGMA table_info(watch)').map((r) => String(r.name))
+    if (!cols.includes('pruned')) {
+      this.#db.run('ALTER TABLE watch ADD COLUMN pruned INTEGER NOT NULL DEFAULT 0')
+    }
   }
 
   /** 返回本次新触发的告警：每段滞留在告警线和 H 各报一次，资金离开后重新计时。 */
@@ -96,7 +101,14 @@ export class SlaWatchdog {
           }
           let exitAt: number | null = null
           let exitPruned = false
-          if (exit.kind === 'found') {
+          if (exit.kind === 'transient') {
+            alert(
+              `watchdog-history-unreadable:${index}:${asset}`,
+              'Watchdog 离场边界历史查询遭遇瞬态传输错误，暂保留 watch 待下轮核查以免漏报 SLA 违约',
+              { index, asset, symbol, since: Number(row.since), head },
+            )
+            return
+          } else if (exit.kind === 'found') {
             exitAt = exit.at
           } else if (exit.kind === 'pruned') {
             exitPruned = true
@@ -123,14 +135,14 @@ export class SlaWatchdog {
       }
       let historyPruned = false
       if (balance !== null) {
-        const existing = this.#db.get('SELECT since FROM watch WHERE idx = ? AND asset = ?', index, asset)
-        if (!existing) {
-          // 仅当上一轮区块仍在当前主链、prevBlock < head 且主链上 prevBlock 余额确证低于阈值时，才允许夹紧下界至 prevBlock + 1；
-          // 否则完整回溯确认真实入账起点，防止 1 块浅重组抹除历史滞留时长
+        const existing = this.#db.get('SELECT since, pruned FROM watch WHERE idx = ? AND asset = ?', index, asset)
+        if (!existing || Number(existing.pruned) === 1) {
+          // 仅当无现有记录、上一轮区块仍在当前主链、prevBlock < head 且主链上 prevBlock 余额确证低于阈值时，才允许夹紧下界至 prevBlock + 1；
+          // 否则完整回溯确认真实入账起点，防止 1 块浅重组或既往裁剪记录抹除历史滞留时长
           let canClampToPrev = false
-          if (prevCanonical && prevBlock !== null && prevBlock < head) {
+          if (!existing && prevCanonical && prevBlock !== null && prevBlock < head) {
             const prevBal = await this.#balanceQuiet(address, asset, BigInt(prevBlock))
-            if (prevBal !== null && prevBal < threshold) canClampToPrev = true
+            if (prevBal.kind === 'ok' && prevBal.value < threshold) canClampToPrev = true
           }
           const searchLo = canClampToPrev ? prevBlock! + 1 : Math.max(0, head - 50_000)
           const found = searchLo <= head
@@ -143,18 +155,23 @@ export class SlaWatchdog {
               'Watchdog 历史区块读取失败，暂不写入 watch 以免重置滞留计时，下轮继续完整回溯',
               { index, asset, symbol, searchLo, head },
             )
-            return
+            if (!existing) return
+          } else {
+            const since = existing ? Math.min(Number(existing.since), found.since) : found.since
+            if (found.pruned) {
+              historyPruned = true
+              alert(
+                `watchdog-history-pruned:${index}:${asset}:${since}`,
+                'Watchdog 历史状态被节点裁剪或不可读，无法确认更早低于阈值时刻，按 fail-closed 保留最早达标时刻并告警',
+                { index, asset, symbol, earliestAboveBlock: found.earliestAboveBlock, since, head },
+              )
+            }
+            if (!existing) {
+              this.#db.run('INSERT OR IGNORE INTO watch (idx, asset, since, pruned) VALUES (?, ?, ?, ?)', index, asset, since, found.pruned ? 1 : 0)
+            } else {
+              this.#db.run('UPDATE watch SET since = ?, pruned = ? WHERE idx = ? AND asset = ?', since, found.pruned ? 1 : 0, index, asset)
+            }
           }
-          const since = found.since
-          if (found.pruned) {
-            historyPruned = true
-            alert(
-              `watchdog-history-pruned:${index}:${asset}:${since}`,
-              'Watchdog 历史状态被节点裁剪或不可读，无法确认更早低于阈值时刻，按 fail-closed 保留最早达标时刻并告警',
-              { index, asset, symbol, earliestAboveBlock: found.earliestAboveBlock, since, head },
-            )
-          }
-          this.#db.run('INSERT OR IGNORE INTO watch (idx, asset, since) VALUES (?, ?, ?)', index, asset, since)
         }
       }
       const row = this.#db.get('SELECT since, level FROM watch WHERE idx = ? AND asset = ?', index, asset)
@@ -193,16 +210,18 @@ export class SlaWatchdog {
     while (above > lo) {
       const probe = Math.max(lo, above - step)
       const bal = await this.#balanceQuiet(address, asset, BigInt(probe))
-      if (bal === null) {
-        // 历史在 probe 处不可读：在 (probe, above) 内二分定位真实低于阈值块或裁剪边界上最早可读达标块
+      if (bal.kind === 'transient') return null
+      if (bal.kind === 'pruned') {
+        // 历史在 probe 处被非 archive 节点裁剪：在 (probe, above) 内二分定位真实低于阈值块或裁剪边界上最早可读达标块
         let low = probe
         let high = above
         while (low + 1 < high) {
           const mid = Math.floor((low + high) / 2)
           const midBal = await this.#balanceQuiet(address, asset, BigInt(mid))
-          if (midBal === null) {
+          if (midBal.kind === 'transient') return null
+          if (midBal.kind === 'pruned') {
             low = mid
-          } else if (midBal < threshold) {
+          } else if (midBal.value < threshold) {
             below = mid
             above = high
             break
@@ -216,7 +235,7 @@ export class SlaWatchdog {
         }
         break
       }
-      if (bal < threshold) {
+      if (bal.value < threshold) {
         below = probe
         break
       }
@@ -232,11 +251,12 @@ export class SlaWatchdog {
     while (left < right) {
       const mid = Math.floor((left + right) / 2)
       const bal = await this.#balanceQuiet(address, asset, BigInt(mid))
-      if (bal === null) {
+      if (bal.kind === 'transient') return null
+      if (bal.kind === 'pruned') {
         const ts = await this.#blockTimestamp(right)
         return ts === null ? null : { since: ts, pruned: true, earliestAboveBlock: right }
       }
-      if (bal >= threshold) right = mid
+      if (bal.value >= threshold) right = mid
       else left = mid + 1
     }
     const ts = await this.#blockTimestamp(left)
@@ -272,18 +292,20 @@ export class SlaWatchdog {
     threshold: bigint,
     lo: number,
     hi: number,
-  ): Promise<{ kind: 'found'; at: number } | { kind: 'below' } | { kind: 'pruned' }> {
+  ): Promise<{ kind: 'found'; at: number } | { kind: 'below' } | { kind: 'pruned' } | { kind: 'transient' }> {
     if (lo > hi) return { kind: 'below' }
     let left = lo
     let right = hi
     const startBal = await this.#balanceQuiet(address, asset, BigInt(lo))
-    if (startBal !== null && startBal < threshold) return { kind: 'below' }
-    if (startBal === null) {
+    if (startBal.kind === 'transient') return { kind: 'transient' }
+    if (startBal.kind === 'ok' && startBal.value < threshold) return { kind: 'below' }
+    if (startBal.kind === 'pruned') {
       const hiBal = await this.#balanceQuiet(address, asset, BigInt(hi))
-      if (hiBal === null) return { kind: 'pruned' }
-      if (hiBal >= threshold) {
+      if (hiBal.kind === 'transient') return { kind: 'transient' }
+      if (hiBal.kind === 'pruned') return { kind: 'pruned' }
+      if (hiBal.value >= threshold) {
         const ts = await this.#blockTimestamp(hi)
-        return ts === null ? { kind: 'pruned' } : { kind: 'found', at: ts }
+        return ts === null ? { kind: 'transient' } : { kind: 'found', at: ts }
       }
       let low = lo
       let high = hi
@@ -291,9 +313,10 @@ export class SlaWatchdog {
       while (low + 1 < high) {
         const mid = Math.floor((low + high) / 2)
         const midBal = await this.#balanceQuiet(address, asset, BigInt(mid))
-        if (midBal === null) {
+        if (midBal.kind === 'transient') return { kind: 'transient' }
+        if (midBal.kind === 'pruned') {
           low = mid
-        } else if (midBal >= threshold) {
+        } else if (midBal.value >= threshold) {
           foundAbove = mid
           break
         } else {
@@ -307,12 +330,13 @@ export class SlaWatchdog {
     while (left < right) {
       const mid = Math.ceil((left + right) / 2)
       const bal = await this.#balanceQuiet(address, asset, BigInt(mid))
-      if (bal === null) return { kind: 'pruned' }
-      if (bal >= threshold) left = mid
+      if (bal.kind === 'transient') return { kind: 'transient' }
+      if (bal.kind === 'pruned') return { kind: 'pruned' }
+      if (bal.value >= threshold) left = mid
       else right = mid - 1
     }
     const ts = await this.#blockTimestamp(left)
-    return ts === null ? { kind: 'pruned' } : { kind: 'found', at: ts }
+    return ts === null ? { kind: 'transient' } : { kind: 'found', at: ts }
   }
 
   async #blockTimestamp(number: number): Promise<number | null> {
@@ -323,22 +347,35 @@ export class SlaWatchdog {
     }
   }
 
-  async #balanceQuiet(address: Address, asset: Asset, blockNumber: bigint): Promise<bigint | null> {
+  /**
+   * 区分三种历史余额探测结果（F-05）：
+   * - ok：成功读到余额（或确证该高度合约尚未部署，余额为 0n）
+   * - transient：瞬态传输/HTTP/超时/限流错误，调用方严禁写入或删除 watch，下轮恢复后继续完整回溯
+   * - pruned：非 archive 历史状态裁剪或合约只读故障
+   */
+  async #balanceQuiet(
+    address: Address,
+    asset: Asset,
+    blockNumber: bigint,
+  ): Promise<{ kind: 'ok'; value: bigint } | { kind: 'pruned' } | { kind: 'transient' }> {
     try {
-      return asset === 'native'
+      const value = asset === 'native'
         ? await this.#client.getBalance({ address, blockNumber })
         : await this.#client.readContract({ address: asset, abi: erc20Abi, functionName: 'balanceOf', args: [address], blockNumber })
-    } catch {
+      return { kind: 'ok', value }
+    } catch (err) {
+      if (isTransportError(err)) return { kind: 'transient' }
       if (asset !== 'native') {
-        // 仅当 eth_getCode 成功返回且确认为空代码（合约尚未部署）时返回 0n；若 getCode 抛错（非 archive 裁剪或 RPC 失败）一律返回 null
+        // 仅当 eth_getCode 成功返回且确认为空代码（合约尚未部署）时返回 0n；传输错误返回 transient，其余返回 pruned
         try {
           const code = await this.#client.getCode({ address: asset, blockNumber })
-          if (!code || code === '0x') return 0n
-        } catch {
-          return null
+          if (!code || code === '0x') return { kind: 'ok', value: 0n }
+        } catch (codeErr) {
+          if (isTransportError(codeErr)) return { kind: 'transient' }
+          return { kind: 'pruned' }
         }
       }
-      return null
+      return { kind: 'pruned' }
     }
   }
 
