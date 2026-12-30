@@ -1,8 +1,10 @@
+import { resolve } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { z } from 'zod'
 import { loadConfig } from '../online/config.ts'
 import { LedgerStore } from '../online/store.ts'
 import { localRpcUrl } from '../shared/chain.ts'
+import { checked } from '../shared/input.ts'
 import { alert, errorMessage, log } from '../shared/log.ts'
 import { SignerUnavailable } from '../shared/protocol.ts'
 import { acquireLock } from '../shared/sqlite.ts'
@@ -24,9 +26,10 @@ const Env = z.object({
 async function main(): Promise<void> {
   const config = loadConfig()
   // 与 loadConfig 一致：留空等于没有配置
-  const env = Env.parse(Object.fromEntries(Object.entries(process.env).filter(([, v]) => v?.trim())))
+  const env = checked(Env, Object.fromEntries(Object.entries(process.env).filter(([, v]) => v?.trim())), '配置错误')
   const llm = llmConfig()
-  const release = acquireLock(config.dbPath)
+  // 两个数据库都要独占：共用同一份日志的另一个 Agent 会各自推进同一笔操作
+  const releases = [...new Set([config.dbPath, env.AGENT_JOURNAL].map((p) => resolve(p)))].map(acquireLock)
   const [ledger, journal] = [new LedgerStore(config.dbPath), new Journal(env.AGENT_JOURNAL)]
   const stop = new AbortController()
   for (const signal of ['SIGINT', 'SIGTERM'] as const) process.once(signal, () => stop.abort())
@@ -39,18 +42,20 @@ async function main(): Promise<void> {
   while (!stop.signal.aborted) {
     try {
       service ??= await AgentService.create(config, agent, ledger, journal)
-      const round = await service.tick()
+      const round = await service.tick(stop.signal)
       if (round && round.decision.proposals.length > 0) {
         log.info('本轮决策', { note: round.decision.note, accepted: round.accepted, rejected: round.rejected })
       }
     } catch (err) {
+      if (stop.signal.aborted) break
       alert('agent-service', err instanceof SignerUnavailable ? '签名机不可用，等待其启动' : '本轮执行失败，稍后重试', { error: errorMessage(err) })
     }
     await sleep(config.pollIntervalMs, undefined, { signal: stop.signal }).catch(() => {})
   }
   journal.close()
   ledger.close()
-  release()
+  for (const release of releases) release()
+  log.info('已停止')
 }
 
 main().catch((err: unknown) => {

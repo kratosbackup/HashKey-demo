@@ -72,6 +72,12 @@ export class SlaWatchdog {
     const pairs = this.#target.addresses.flatMap((a) => this.#target.assets.map((t) => ({ ...a, ...t })))
     await mapLimit(pairs, 16, async ({ index, address, asset, symbol, threshold }) => {
       const balance = await this.#balance(address, asset, block.number)
+      if (balance === 'transient') {
+        // 资金可能早已离开，也可能仍在滞留：不升级告警，也不推进 last_block，恢复后从原处完整回溯
+        hadTransient = true
+        alert(`watchdog-blind:${index}:${asset}`, 'Watchdog 与节点通信失败，该账户的 SLA 状态未知，下轮重查', { index, asset, symbol })
+        return
+      }
       // 余额读不出来时不清零计时：代币可能借此躲过告警
       if (balance !== null && balance < threshold) {
         const row = this.#db.get('SELECT since, level FROM watch WHERE idx = ? AND asset = ?', index, asset)
@@ -399,12 +405,14 @@ export class SlaWatchdog {
     }
   }
 
-  async #balance(address: Address, asset: Asset, blockNumber: bigint): Promise<bigint | null> {
+  /** 区块最新余额；null 表示合约自己读不出来，transient 表示节点或网络故障，此时对余额一无所知。 */
+  async #balance(address: Address, asset: Asset, blockNumber: bigint): Promise<bigint | 'transient' | null> {
     try {
       return asset === 'native'
         ? await this.#client.getBalance({ address, blockNumber })
         : await this.#client.readContract({ address: asset, abi: erc20Abi, functionName: 'balanceOf', args: [address], blockNumber })
     } catch (err) {
+      if (isTransportError(err)) return 'transient'
       alert(`watchdog-balance:${asset}`, 'Watchdog 读取余额失败，沿用原计时', { asset, error: errorMessage(err) })
       return null
     }

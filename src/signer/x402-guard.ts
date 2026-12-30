@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto'
 import type { Address, Hash, Hex } from 'viem'
-import { eip3009Abi, erc20Abi, finalHeight, type Client } from '../shared/chain.ts'
+import { eip3009Abi, erc20Abi, eventsFrom, finalHeight, type Client } from '../shared/chain.ts'
 import { crashpoint } from '../shared/crashpoint.ts'
 import { alert, log } from '../shared/log.ts'
 import { Rejection, type RejectionCode, type X402Request, type X402Settlement, type X402Status } from '../shared/protocol.ts'
@@ -22,7 +22,6 @@ const MAX_PAYLOAD_HEADER_CHARS = 8_190
  */
 const DELIVERY_GRACE_MS = 45_000
 const HEX64 = /^[0-9a-f]{64}$/
-const REORG_MARGIN = 512
 /** 只认识这些 extra 字段。splits 等未知字段可能改变付款含义，一律视为不支持。 */
 const KNOWN_EXTRA = new Set(['assetTransferMethod', 'paymentFlow', 'name', 'version', 'requestBindingProfile', 'requestBindingParams', 'requestHash'])
 
@@ -216,7 +215,7 @@ export class X402Guard {
   async #settlementHash(token: Address, payment: X402Payment, toBlock: bigint): Promise<Hash | null> {
     const [event] = await this.#client.getContractEvents({
       address: token, abi: eip3009Abi, eventName: 'AuthorizationUsed', args: { authorizer: this.#keys.buyer!.address, nonce: payment.nonce },
-      fromBlock: BigInt(Math.max(payment.startBlock - REORG_MARGIN, 0)), toBlock,
+      fromBlock: eventsFrom(payment.startBlock, toBlock), toBlock,
     })
     return event?.transactionHash ?? null
   }

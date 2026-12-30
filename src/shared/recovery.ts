@@ -1,5 +1,5 @@
-import { parseTransaction, type Address, type Hex } from 'viem'
-import { erc20Abi, isContractFault, requiredBalance, selfCancelCost, type Client, type Fees } from './chain.ts'
+import { parseTransaction, recoverTransactionAddress, type Address, type Hex, type TransactionSerialized } from 'viem'
+import { erc20Abi, isContractFault, plainTransferCost, requiredBalance, type Client, type Fees } from './chain.ts'
 import { isRelayed, type Asset, type Method, type Proposal, type SignerStatus } from './protocol.ts'
 import { CANCEL_FALLBACK_CODES, isSelfCancelRaw, staleReason } from './self-cancel.ts'
 
@@ -10,6 +10,15 @@ export interface Signed { proposal: Proposal; raw: Hex }
 
 const nonceOf = (raw: Hex): number => parseTransaction(raw).nonce ?? 0
 const paused = (status: SignerStatus, asset: Asset): boolean => status.tokens.some((t) => t.address === asset && t.paused)
+
+/**
+ * 这份签名的 nonce 在最新区块上是否已被消费：同 nonce 的某一版已经上链，只等它终结即可，
+ * 再提替换必被 NONCE_CONSUMED 拒绝，还要白白占用提案配额。
+ */
+export async function nonceSpent(client: Client, raw: Hex): Promise<boolean> {
+  const sender = await recoverTransactionAddress({ serializedTransaction: raw as TransactionSerialized })
+  return (await client.getTransactionCount({ address: sender })) > nonceOf(raw)
+}
 
 /**
  * 轮到它上链，余额却已付不起它自己的签名时，返回等价的拒绝码，照常走补气；否则返回 null。
@@ -48,49 +57,50 @@ export async function remedyFor(
 /** 发起一笔新提案；返回拒绝码，成功或已有同类操作在途则为 null。 */
 export type Start = (method: Method, sweep: { asset: Asset; amount: bigint }, destination: Address) => Promise<string | null>
 
+/** 重试多少次都不会变的拒绝：代币再也发不出去，或足额补气走不通。余额不足则等充值终结，已有足够的 gas 则下一轮直接重发。 */
+const isHopeless = (code: string): boolean =>
+  CANCEL_FALLBACK_CODES.has(code) && code !== 'INSUFFICIENT_BALANCE' && code !== 'GAS_NOT_NEEDED'
+
 /**
- * 挂起的自付归集一直占着敞口与手续费预算，按链上实况决定怎样让它有个了结：
- * cleanup 发 0 额原生币提案消费掉挡路的 nonce；sweep 用同一 nonce 按当前市场价重发；
- * topUp 先补手续费；null 表示现在无事可做。
+ * 挂起的自付归集一直占着敞口与手续费预算，按链上实况让它有个了结；一步走不通就换下一步，返回仍然存在的拒绝码：
+ * - 还能发：用同一 nonce 按当前市场价重发，缺手续费就先补气；
+ * - 发不出去，或补不起足额的气：发 0 额原生币提案消费掉挡路的 nonce，连清理的手续费都不够时再补气。
  */
-export async function recoveryStep(
-  client: Client, { proposal, raw }: Signed, sender: Address, fees: Fees, status: SignerStatus,
-): Promise<'cleanup' | 'sweep' | 'topUp' | null> {
-  const { method, asset, amount } = proposal
-  if (isRelayed(method)) return null
+export async function recoverSuspended(
+  client: Client, { proposal, raw }: Signed, sender: Address, fees: Fees, status: SignerStatus, start: Start,
+): Promise<string | null> {
+  const { asset } = proposal
+  if (isRelayed(proposal.method)) return null
   const [mined, native] = await Promise.all([client.getTransactionCount({ address: sender }), client.getBalance({ address: sender })])
   const nonce = nonceOf(raw)
   if (nonce < mined) return null
-  const reserve = await selfCancelCost(client, sender, mined, fees)
-  // 余额够常规归集时，它会用同一个 nonce 覆盖旧签名，不必多花一笔清理；旧签名若付往已轮换的冷地址，则要抢在下一笔充值之前作废
-  if (asset === 'native' && native >= BigInt(status.nativeMinSweep) + reserve && !(await staleReason(proposal, raw, status))) return null
-  // 前面留有空洞、归集的是原生币（余额已付不起任何一版签名），或代币已不能再碰：只剩清理一途
-  const hopeless = nonce > mined || asset === 'native' || paused(status, asset) || !((await held(client, asset, sender)) >= BigInt(amount))
-  if (!hopeless) return native > 0n ? 'sweep' : 'topUp'
-  if (native >= reserve) return 'cleanup'
-  // 补气只能以代币归集的名义；原生币归集的地址等下一笔入账，哪怕只够付清理的手续费
-  return asset === 'native' ? null : 'topUp'
-}
-
-/** 按 recoveryStep 的判断执行，一步走不通就换下一步；返回仍然存在的拒绝码。 */
-export async function recoverSuspended(
-  client: Client, stuck: Signed, sender: Address, fees: Fees, status: SignerStatus, start: Start,
-): Promise<string | null> {
-  const step = await recoveryStep(client, stuck, sender, fees, status)
-  if (!step) return null
-  const own = { asset: stuck.proposal.asset, amount: BigInt(stuck.proposal.amount) }
+  const reserve = await plainTransferCost(client, sender, mined, fees)
   const cold = status.destination!.address
+  const own = { asset, amount: BigInt(proposal.amount) }
   const topUp = () => start('gas.topUp', own, sender)
   const cleanup = async () => {
+    // 补气只能以代币归集的名义；原生币归集的地址等下一笔入账，哪怕只够付清理的手续费
+    if (native < reserve) return asset === 'native' ? null : topUp()
     const code = await start('native.transfer', { asset: 'native', amount: 0n }, cold)
     // 估算之后 L1 费用又上涨，清理交易付不起了
-    return code === 'INSUFFICIENT_BALANCE' && own.asset !== 'native' ? topUp() : code
+    return code === 'INSUFFICIENT_BALANCE' && asset !== 'native' ? topUp() : code
   }
-  if (step !== 'sweep') return step === 'topUp' ? topUp() : cleanup()
+
+  if (asset === 'native') {
+    // 余额够常规归集时，它会用同一个 nonce 覆盖旧签名，不必多花一笔清理；旧签名若付往已轮换的冷地址，则要抢在下一笔充值之前作废。
+    // 带金额的转账比清理多几个字节的 L1 费用：按清理的费用判断，余额恰好落在两者之间时会一直等一笔发不出去的归集
+    const minimum = BigInt(status.nativeMinSweep) + (await plainTransferCost(client, cold, mined, fees, native))
+    return native >= minimum && !(await staleReason(proposal, raw, status)) ? null : cleanup()
+  }
+  // 前面留有空洞，或代币已不能再碰：只剩清理一途
+  if (nonce > mined || paused(status, asset) || (await held(client, asset, sender)) < own.amount) return cleanup()
+  if (native === 0n) return topUp()
   const code = await start('erc20.transfer', own, cold)
-  if (code === 'NEEDS_GAS') return topUp()
-  // 代币还在却再也发不出去（例如该地址被代币拉黑）；余额不足则是充值尚未终结，等它终结即可
-  return code !== null && code !== 'INSUFFICIENT_BALANCE' && CANCEL_FALLBACK_CODES.has(code) ? cleanup() : code
+  if (code === 'NEEDS_GAS') {
+    const refused = await topUp()
+    return refused !== null && isHopeless(refused) && native >= reserve ? cleanup() : refused
+  }
+  return code !== null && isHopeless(code) ? cleanup() : code
 }
 
 /** 代币余额；合约自己读不出来时为 -1，节点错误原样抛出，不能把正常的归集误当成无可救药。 */

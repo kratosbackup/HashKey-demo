@@ -1,6 +1,7 @@
 import {
   decodeFunctionData,
   encodeFunctionData,
+  numberToHex,
   parseEventLogs,
   parseTransaction,
   TransactionReceiptNotFoundError,
@@ -11,19 +12,18 @@ import {
   type TransactionReceipt,
 } from 'viem'
 import {
-  eip3009Abi, erc20Abi, finalHeight, isCanonical, isContractFault, isTransportError, mapLimit, pinnedTo, receiptRollupFee, requiredBalance, type Client,
+  eip3009Abi, erc20Abi, eventsFrom, finalHeight, isCanonical, isContractFault, isTransportError, mapLimit, pinnedTo, receiptRollupFee, requiredBalance,
+  type Client,
 } from '../shared/chain.ts'
 import { alert, errorMessage, log } from '../shared/log.ts'
-import type { Settlement } from '../shared/protocol.ts'
+import { Rejection, type Settlement } from '../shared/protocol.ts'
 import { isSelfCancelSignature } from '../shared/self-cancel.ts'
 import type { Clock } from './clock.ts'
-import type { Flows } from './flows.ts'
+import { transfersIn, type Flows, type Transfer } from './flows.ts'
 import type { Keystore } from './keystore.ts'
 import type { Policy } from './policy.ts'
 import type { FaultKind, Operation, Signature, SignerStore } from './store.ts'
 
-/** 重组后交易可能落在比签名时更低的高度，查找事件时往前多看这么多块。 */
-const REORG_MARGIN = 512
 /** 重放后每次只读查询的固定 gas：互不挤占，也不受原区块剩余 gas 影响。 */
 const PROBE_GAS = 200_000n
 /** 重放时临时放置探针转发器的地址，链上没有代码。 */
@@ -162,19 +162,18 @@ export class Settler {
     return result
   }
 
-  /** 核验途中遇到重组时，读到的状态和报出的错误都不可信：整轮作废，下次从头核验。 */
+  /** 核验途中遇到重组时，读到的状态和报出的错误都不可信：整轮作废，既不结案也不重开任何操作，由调用方原样重试。 */
   async #evaluateOnOneChain(op: Operation): Promise<Settlement> {
     const final = await finalHeight(this.#client, this.#policy.finality)
     if (final < 0) return { status: 'pending' }
     this.#anchor = await this.#client.getBlock({ blockNumber: BigInt(final) })
     try {
       const result = await this.#evaluate(op, this.#store.signatures(op.id), final)
-      if (result.status !== 'pending') await this.#requireAnchor()
+      await this.#requireAnchor()
       return result
     } catch (err) {
       if (await isCanonical(this.#client, this.#anchor)) throw err
-      log.warn('结算途中发生重组，本轮核验作废', { id: op.id, block: final })
-      return { status: 'pending' }
+      throw new Rejection('BUSY', '结算途中发生重组，本轮核验作废，请稍后重试')
     }
   }
 
@@ -345,9 +344,7 @@ export class Settler {
       auths: siblings.map((s) => s.auth),
     })
     if (!seen) return null
-    // 充值地址签过授权时，任何人都可能在本区块里执行它，减少的部分由各自的区间守恒核对
-    const authorizers = new Set([...(op.authNonce ? [from] : []), ...siblings.map((s) => s.auth.authorizer)].map(lower))
-    const broken = await this.#unbalanced(token, block, seen, (owner) => !authorizers.has(lower(owner)))
+    const broken = await this.#unbalanced(token, block, seen)
     if (broken.some((owner) => !sameAddress(owner, from))) {
       alert(`block-unbalanced:${receipt.transactionHash}`, '整块核对：有地址的实际增减与日志和签名对不上，按未到账处理', { token, block: block.number, owners: broken })
       return null
@@ -386,33 +383,67 @@ export class Settler {
     const unique = new Map(auths.map((a) => [authKey(a), a]))
     if (own) unique.delete(own)
     return [...unique.values()].flatMap((auth) => {
-      const signatures = this.#store.operationsByAuthNonce(token, auth.nonce)
-        .filter((o) => sameAddress(this.#from(o), auth.authorizer))
-        .flatMap((o) => this.#store.signatures(o.id).filter((s) => this.#deliversToken(o, s)))
+      const signatures = this.#authorized(token, auth)
       return signatures.length === 0 ? [] : [{ auth, signatures }]
     })
   }
 
+  /** 共用这份授权的全部可交付签名；不是本系统签的授权则为空。 */
+  #authorized(token: Address, { authorizer, nonce }: Auth): Signature[] {
+    return this.#store.operationsByAuthNonce(token, nonce)
+      .filter((o) => sameAddress(this.#from(o), authorizer))
+      .flatMap((o) => this.#store.signatures(o.id).filter((s) => this.#deliversToken(o, s)))
+  }
+
   /**
-   * 整块守恒，只看区块两端的真实余额：净增 + 本人签名转出 ≥ 有日志的入账。返回不满足的被观测地址。
-   * 本系统的每笔交付都必须留下付给收款地址的日志，所以同一笔入账无论被谁拿来冒充第二笔交付都会露馅；
-   * 充值地址同理，被多扣或被别的操作顺手盗走，都会少于它应有的余额。
-   * 外人的入账只认有余额佐证的部分（见 Flows），否则一条假日志就能让诚实归集误熔断。
+   * 本区块里确实执行了的本系统交付：自己签的交易，或在本区块内由未用变为已用的授权（谁提交的都算），
+   * 且同一笔交易里留有与签名逐字段吻合的 Transfer。一笔交易、一份授权各至多算一次；没有执行过的授权不在其列。
    */
-  async #unbalanced(token: Address, block: FullBlock, { start, end }: Observed, applies: (owner: Address) => boolean): Promise<Address[]> {
-    const transfers = await this.#flows.transfers(token, block.hash)
-    const own = new Set([start.owner, ...start.balances.keys()])
-    const total = (list: typeof transfers) => list.reduce((sum, t) => sum + t.value, 0n)
+  async #deliveries(token: Address, block: FullBlock, logs: Log[], transfers: (Transfer & { hash: Hash })[]): Promise<(Transfer & { authorized: boolean })[]> {
+    const found = new Map<string, Transfer & { authorized: boolean }>()
+    const match = (key: string, from: Address, hash: Hash, signatures: Signature[], authorized: boolean): void => {
+      const sig = signatures.find((s) =>
+        transfers.some((t) => t.hash === hash && sameAddress(t.from, from) && sameAddress(t.to, s.destination) && t.value === s.amount))
+      if (sig) found.set(key, { from, to: sig.destination, value: sig.amount, authorized })
+    }
+    for (const { hash } of block.transactions) {
+      const own = this.#store.operationByHash(hash)
+      if (!own || own.operation.asset !== token || !this.#deliversToken(own.operation, own.signature)) continue
+      const { operation: op, signature } = own
+      const from = this.#from(op)
+      match(op.authNonce ? authKey({ authorizer: from, nonce: op.authNonce }) : hash, from, hash, [signature], op.authNonce !== null)
+    }
+    for (const { address, args, transactionHash } of parseEventLogs({ abi: eip3009Abi, eventName: 'AuthorizationUsed', logs })) {
+      const signatures = sameAddress(address, token) && !found.has(authKey(args)) ? this.#authorized(token, args) : []
+      if (signatures.length === 0) continue
+      const [was, now] = await Promise.all([block.parentHash, block.hash].map((at) => this.#used(token, args.authorizer, args.nonce, at)))
+      if (!was && now) match(authKey(args), args.authorizer, transactionHash, signatures, true)
+    }
+    return [...found.values()]
+  }
+
+  /**
+   * 整块守恒，只看区块两端的真实余额：净增 + 本人签名转出 + 本区块执行的授权转出 ≥ 有日志的入账。返回不满足的被观测地址。
+   * 本系统的每笔交付都必须留下付给收款地址的日志，所以同一笔入账无论被谁拿来冒充第二笔交付都会露馅；
+   * 充值地址同理，被多扣或被别的操作顺手盗走，都会少于它应有的余额。签过授权的地址也不例外：没有执行的授权解释不了任何减少。
+   * 其余入账只认有余额佐证的部分（见 Flows），否则一条假日志就能让诚实归集误熔断。
+   */
+  async #unbalanced(token: Address, block: FullBlock, { start, end }: Observed): Promise<Address[]> {
+    const logs = await this.#client.getLogs({ address: token, blockHash: block.hash })
+    const transfers = transfersIn(token, logs)
+    const deliveries = await this.#deliveries(token, block, logs, transfers)
+    const total = (list: Transfer[]) => list.reduce((sum, t) => sum + t.value, 0n)
     const broken: Address[] = []
-    for (const owner of [...own].map((o) => o as Address).filter(applies)) {
+    for (const owner of new Set([start.owner, ...start.balances.keys()]) as Set<Address>) {
       const [was, now] = [balanceIn(start, owner), balanceIn(end, owner)]
       // 被裁剪的历史改由签发基准核对，不可读的余额已按多扣处理
       if (typeof was !== 'bigint' || typeof now !== 'bigint') continue
       const spent = block.transactions.filter((tx) => sameAddress(tx.from, owner)).reduce((sum, tx) =>
         sum + minOf(signedTransfer(tx, token), total(transfers.filter((t) => t.hash === tx.hash && sameAddress(t.from, owner)))), 0n)
+        + total(deliveries.filter((d) => d.authorized && sameAddress(d.from, owner)))
       const gained = now - was + spent
       if (gained < total(transfers.filter((t) => sameAddress(t.to, owner)))
-        && gained < (await this.#flows.proven(token, owner, block, transfers, own))) broken.push(owner)
+        && gained < (await this.#flows.proven(token, owner, block, transfers, deliveries))) broken.push(owner)
     }
     return broken
   }
@@ -458,12 +489,13 @@ export class Settler {
   async #replayAround(
     token: Address, block: FullBlock, index: number, probes: Probes,
   ): Promise<Observed | 'diverged' | 'unavailable'> {
-    const [parent, receipts] = await Promise.all([
+    const [parent, blobBaseFee, receipts] = await Promise.all([
       this.#client.getBlock({ blockHash: block.parentHash }),
+      this.#blobBaseFee(block),
       mapLimit(block.transactions, 8, async (tx) => (await this.#receipt(tx.hash))!),
     ])
     // 每次只在末尾读余额：探针若插在交易之间，恶意代币的 balanceOf 可以借机改写状态，让重放与真实执行分叉
-    const upTo = (count: number) => this.#replay(token, block, parent.timestamp, receipts.slice(0, count), probes)
+    const upTo = (count: number) => this.#replay(token, block, { parentTime: parent.timestamp, blobBaseFee }, receipts.slice(0, count), probes)
     try {
       const [start, before, after, replayed, end] = await Promise.all([
         this.#readState(token, { ...probes, auths: [] }, block.parentHash, true),
@@ -481,9 +513,25 @@ export class Settler {
     }
   }
 
+  /**
+   * 该区块的 blob base fee。换算系数随硬分叉变化，所以问节点而不自己算；
+   * 未启用 blob 的链，或节点答不上来时为 null，由重放节点自行推导。
+   */
+  async #blobBaseFee(block: FullBlock): Promise<bigint | null> {
+    if (block.excessBlobGas == null) return null
+    try {
+      const history = await this.#client.request({ method: 'eth_feeHistory', params: ['0x1', numberToHex(block.number), []] }) as { baseFeePerBlobGas?: Hex[] }
+      return history.baseFeePerBlobGas?.[0] ? BigInt(history.baseFeePerBlobGas[0]) : null
+    } catch (err) {
+      if (isTransportError(err)) throw err
+      return null
+    }
+  }
+
   /** 在父区块上重放前 receipts.length 笔交易后读取状态；任何一笔与真实收据不同则返回 null。 */
   async #replay(
-    token: Address, block: FullBlock, parentTime: bigint, receipts: TransactionReceipt[], probes: Probes,
+    token: Address, block: FullBlock, { parentTime, blobBaseFee }: { parentTime: bigint; blobBaseFee: bigint | null },
+    receipts: TransactionReceipt[], probes: Probes,
   ): Promise<Snapshot | null> {
     const reads = [
       ...[probes.sender, ...probes.owners].map((owner) => encodeFunctionData({ abi: erc20Abi, functionName: 'balanceOf', args: [owner] })),
@@ -491,7 +539,10 @@ export class Settler {
     ]
     // 重放接口要求时间戳严格递增；同一秒内连续出块的链（Anvil 与部分 L2）上只能取允许的最小值
     const time = maxOf(block.timestamp, parentTime + 1n)
-    const baseFee = block.baseFeePerGas === null ? {} : { baseFeePerGas: block.baseFeePerGas }
+    const fees = {
+      ...(block.baseFeePerGas === null ? {} : { baseFeePerGas: block.baseFeePerGas }),
+      ...(blobBaseFee === null ? {} : { blobBaseFee }),
+    }
     // 只读查询单独放在下一块：接近满的区块没有余下的 gas 给它们，而改大原区块的上限又会让代币识别出重放。
     // 下一块沿用原区块的上限与 base fee：随查询条数变化的环境量会告诉代币正在结算哪一笔
     const [executed, probed] = await pinnedTo(this.#client, block.parentHash).simulateBlocks({
@@ -502,11 +553,11 @@ export class Settler {
           feeRecipient: block.miner,
           gasLimit: block.gasLimit,
           prevRandao: BigInt(block.mixHash),
-          ...baseFee,
+          ...fees,
         },
         calls: block.transactions.slice(0, receipts.length).map(replayCall) as { to: Address; data: Hex }[],
       }, {
-        blockOverrides: { number: block.number + 1n, time: time + 1n, gasLimit: block.gasLimit, ...baseFee },
+        blockOverrides: { number: block.number + 1n, time: time + 1n, gasLimit: block.gasLimit, ...fees },
         stateOverrides: [{ address: PROBE_ADDRESS, code: probeCode(token) }],
         calls: reads.map((data) => ({ to: PROBE_ADDRESS, data, gas: PROBE_GAS })),
       }],
@@ -683,7 +734,7 @@ export class Settler {
     const failed = (reason: string): Settlement => ({ status: 'failed', reason, blockNumber: final })
     const [event] = await this.#client.getContractEvents({
       address: token, abi: eip3009Abi, eventName: 'AuthorizationUsed', args: { authorizer: this.#from(op), nonce: op.authNonce },
-      fromBlock: BigInt(Math.min(Math.max(op.startBlock - REORG_MARGIN, 0), final)), toBlock: BigInt(final),
+      fromBlock: eventsFrom(op.startBlock, BigInt(final)), toBlock: BigInt(final),
     })
     if (!event) {
       if (!consumed.atFinal) return { status: 'pending' }

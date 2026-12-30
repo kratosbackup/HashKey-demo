@@ -93,6 +93,8 @@ async function drive(t: TestContext, env: Env, driver: Driver, { rpcUrl = env.rp
   const attempts = (id: string) => (service ? env.store.attempts(id) : journal.attempts(id))
   return {
     attempts,
+    /** 只记下提案、没存到签名：在 before-store-signature 崩溃时留下的状态。 */
+    unsigned: (p: Proposal) => void (service ? env.store.addAttempt(p) : journal.record(p)),
     open: (index: number, method: Method) => (service ? env.store.operations('open') : journal.operations('open'))
       .map((o) => ({ id: o.id, proposal: attempts(o.id)[0]!.proposal }))
       .find((o) => o.proposal.index === index && o.proposal.method === method),
@@ -552,4 +554,72 @@ test('R35-F9：同一地址上更早的代币敞口已满时让位给后面的�
   // 更早的代币还不到归集时机，不能占掉同地址已临近截止的资产
   const waiting = { ...observe(0n, [account(2, 'PLAIN', eth('200'), 1), account(2, 'native', eth('0.2'), 9)]), baseFeePerGas: parseGwei('30').toString() }
   assert.deepEqual(picks(waiting), ['2:native:native.transfer'])
+})
+
+// ---- R37 ----
+
+for (const driver of DRIVERS) {
+  test(`R37-L3-BUG1（${driver}）：替换在落盘签名前崩溃，旧版随后上链、冷地址又轮换，重启后照常结算，不空转耗尽全站 R19`, async (t) => {
+    const env = await setup(t, { policy: (base) => referencePolicy(base, { guards: { cooldownSeconds: 0, maxProposalsPerHour: 12, clock: 'chain' } }) })
+    const [user, other] = [env.user('crashed'), env.user('healthy')]
+    await env.call(env.plain, 'mint', [user.address, PLAIN('200')])
+    for (const u of [user, other]) await env.send(u.address, parseEther('0.02'))
+    await mineAt(env, '2')
+    const d = await drive(t, env, driver, { stuckAfterMs: 10 })
+    await env.chain.setAutomine(false)
+    const id = await d.start(user, 'erc20.transfer', PLAIN('200'))
+    const [first] = d.attempts(id)
+    const higher = (v: string) => (BigInt(v) * 6n / 5n).toString()
+    const next = {
+      ...first!.proposal, attempt: 1,
+      maxFeePerGas: higher(first!.proposal.maxFeePerGas), maxPriorityFeePerGas: higher(first!.proposal.maxPriorityFeePerGas),
+    }
+    await env.signer.propose(next)
+    d.unsigned(next)
+    await env.chain.setAutomine(true)
+    await mineAt(env, '2')
+    assert.equal(await env.tokenBalance(env.plain, env.cold.address), PLAIN('200'), '前提：首版已上链')
+    const cold = privateKeyToAccount(generatePrivateKey())
+    await env.signer.authorizeDestination(await env.authorization(cold))
+    for (let i = 0; i < 15; i++) await d.step()
+    assert.equal(d.open(user.index, 'erc20.transfer'), undefined, '操作已了结')
+    assert.equal((await plainStatus(env)).unverified, '0')
+    await env.call(env.plain, 'mint', [other.address, PLAIN('200')])
+    await mineAt(env, '2')
+    await env.signer.propose(propose(env, other, 'erc20.transfer', { destination: cold.address }))
+  })
+}
+
+test('R37-L1-F4（INV-6）：深重组让挂起的 eip3009 操作重新占有 relayer nonce，新操作必须避开它，两笔都能上链', async (t) => {
+  const env = await setup(t, { policy })
+  await env.send(env.relayer, parseEther('5'))
+  const [late, other] = [env.user('late'), env.user('other')]
+  const usd = (user: User) => propose(env, user, 'erc3009.transferWithAuthorization', { asset: env.usd, amount: USD('200').toString() })
+  await env.call(env.usd, 'mint', [other.address, USD('200')])
+  await mineAt(env, '2')
+  const unfunded = await env.chain.snapshot()
+  await env.call(env.usd, 'mint', [late.address, USD('200')])
+  await mineAt(env, '2')
+  const first = usd(late)
+  const { raw } = await env.signer.propose(first)
+
+  // 充值被重组掉，这笔授权上链即回滚：nonce 已消费，授权仍有效，于是挂起
+  await fork(env, unfunded)
+  const reverted = await env.chain.snapshot()
+  await env.chain.waitForTransactionReceipt({ hash: await env.chain.sendRawTransaction({ serializedTransaction: raw }) })
+  await mineAt(env, '2')
+  assert.equal((await env.signer.settle(first.id)).status, 'suspended')
+  // 再一次深重组把回滚的那笔也撤销，relayer 的 nonce 0 重新空出来
+  await fork(env, reverted)
+  await mineAt(env, '2')
+  assert.equal(await env.chain.getTransactionCount({ address: env.relayer }), 0)
+
+  const second = usd(other)
+  const signed = await env.signer.propose(second)
+  assert.deepEqual([raw, signed.raw].map((r) => parseTransaction(r).nonce ?? 0), [0, 1])
+  await env.call(env.usd, 'mint', [late.address, USD('200')])
+  assert.equal((await env.signer.settle(first.id)).status, 'pending')
+  for (const r of [raw, signed.raw]) await env.wait(await env.chain.sendRawTransaction({ serializedTransaction: r }))
+  await mineAt(env, '2')
+  for (const { id } of [first, second]) assert.equal((await env.signer.settle(id)).status, 'settled')
 })

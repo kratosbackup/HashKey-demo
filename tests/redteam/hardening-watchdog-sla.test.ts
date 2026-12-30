@@ -499,3 +499,49 @@ test('R26-RT01（HIGH）：SlaWatchdog.#blockTimestamp 区分瞬态 503，exit.k
   const recovered = await watchdog.check()
   assert.ok(recovered.some((a) => a.level === 'breach'), 'eth_getBlockByNumber 瞬态 503 恢复后必须发出 12h breach 告警')
 })
+
+for (const { label, error, blind } of [
+  { label: '节点 503', error: null, blind: true },
+  { label: '合约自己回滚', error: { code: 3, message: 'execution reverted' }, blind: false },
+]) {
+  test(`R37-L3-BUG4：读余额遇到${label}时${blind ? '不对早已归集的资金误报违约，恢复后照常判断' : '沿用原计时，仍按时告警'}`, async (t) => {
+    const env = await setup(t)
+    const asset = blind ? 'native' as const : env.plain
+    let failing = false
+    const proxy = createServer((req, res) => {
+      const chunks: Buffer[] = []
+      req.on('data', (c: Buffer) => chunks.push(c)).on('end', () => {
+        const raw = Buffer.concat(chunks)
+        const { id, method, params } = JSON.parse(raw.toString()) as { id: number; method: string; params: [{ data?: string }?] }
+        if (failing && error === null && method === 'eth_getBalance') return void res.writeHead(503).end('unavailable')
+        if (failing && error !== null && method === 'eth_call' && params[0]?.data?.startsWith('0x70a08231')) {
+          return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ jsonrpc: '2.0', id, error }))
+        }
+        httpRequest(env.rpcUrl, { method: 'POST', headers: req.headers }, (r) => r.pipe(res.writeHead(r.statusCode!, r.headers)))
+          .on('error', () => res.destroy()).end(raw)
+      })
+    })
+    await new Promise<void>((r) => proxy.listen(0, '127.0.0.1', r))
+    t.after(() => { proxy.closeAllConnections(); proxy.close() })
+    const user = env.user('u0')
+    const watchdog = new SlaWatchdog(
+      connect(`http://127.0.0.1:${(proxy.address() as AddressInfo).port}`),
+      { addresses: [user], assets: [{ asset, symbol: 'X', threshold: parseEther('0.03') }] }, join(env.paths.dir, 'wd.db'),
+    )
+    t.after(() => watchdog.close())
+    if (asset === 'native') await env.send(user.address, parseEther('0.5'))
+    else await env.call(asset, 'mint', [user.address, parseEther('0.5')])
+    assert.deepEqual(await watchdog.check(), [])
+    await env.chain.increaseTime({ seconds: 1800 })
+    if (blind) await env.chain.setBalance({ address: user.address, value: 0n })
+    await env.mine(1)
+    await env.chain.increaseTime({ seconds: 12 * 3600 })
+    await env.mine(1)
+    failing = true
+    const during = await watchdog.check()
+    failing = false
+    assert.equal(during.some((a) => a.level === 'breach'), !blind)
+    if (!blind) return
+    assert.equal((await watchdog.check()).some((a) => a.level === 'breach'), false, '恢复后查明资金早已离开')
+  })
+}

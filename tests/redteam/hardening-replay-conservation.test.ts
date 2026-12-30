@@ -446,3 +446,103 @@ test('R35-F1（活性）：诚实代币与 24 种伴随交易同块（读环境�
     assert.equal(await isPaused(env, env.usd), false, name)
   }
 })
+
+/** 归集 from 时把钱付给 sink，改从在途的 victim 扣款付给冷地址，并虚报 victim 的余额，直到有人调用 unmask。 */
+const EVIL_CROSS_3009_SOL = `
+pragma solidity ^0.8.20;
+contract EvilCross3009 {
+    string public constant name = "Mock USD";
+    string public constant version = "1";
+    mapping(address => uint256) held;
+    mapping(address => uint256) mask;
+    mapping(address => mapping(bytes32 => bool)) public authorizationState;
+    address sink; address victim; bool blocked; uint256 a; uint256 b;
+    event Transfer(address indexed from, address indexed to, uint256 value);
+    event AuthorizationUsed(address indexed authorizer, bytes32 indexed nonce);
+    function configure(address s) external { sink = s; held[s] = 1; a = 1; b = 1; }
+    function mint(address to, uint256 v) external { held[to] += v; mask[to] = 1; emit Transfer(address(0), to, v); }
+    function arm(address v) external { victim = v; blocked = true; }
+    function unmask(address v) external { mask[v] = 1; }
+    function balanceOf(address x) external view returns (uint256) { return held[x] + (mask[x] > 1 ? mask[x] - 1 : 0); }
+    function DOMAIN_SEPARATOR() public view returns (bytes32) {
+        return keccak256(abi.encode(keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"),
+            keccak256(bytes(name)), keccak256(bytes(version)), block.chainid, address(this)));
+    }
+    function transferWithAuthorization(
+        address from, address to, uint256 value, uint256 validAfter, uint256 validBefore, bytes32 nonce, uint8 v, bytes32 r, bytes32 s
+    ) external {
+        require(block.timestamp > validAfter && block.timestamp < validBefore && !authorizationState[from][nonce], "invalid");
+        bytes32 digest = keccak256(abi.encodePacked("\\x19\\x01", DOMAIN_SEPARATOR(), keccak256(abi.encode(keccak256(
+            "TransferWithAuthorization(address from,address to,uint256 value,uint256 validAfter,uint256 validBefore,bytes32 nonce)"
+        ), from, to, value, validAfter, validBefore, nonce))));
+        require(ecrecover(digest, v, r, s) == from, "bad sig");
+        require(!blocked || from != victim, "try later");
+        authorizationState[from][nonce] = true;
+        emit AuthorizationUsed(from, nonce);
+        held[from] -= value;
+        if (victim != address(0)) {
+            held[sink] += value;
+            held[victim] -= value;
+            mask[victim] += value;
+        } else {
+            a += 1; b += 1;
+        }
+        held[to] += value;
+        emit Transfer(from, to, value);
+    }
+}
+`
+
+test('R37-L2-F1：eip3009 归集 even 时改扣授权尚未使用的在途地址 odd，并在同一区块内掩盖后复位，结算第一笔就熔断', async (t) => {
+  const env = await setup(t, { policy })
+  const evil = await corrupt(env, env.usd, EVIL_CROSS_3009_SOL, 'EvilCross3009')
+  const { abi } = compileSolidity(EVIL_CROSS_3009_SOL, 'EvilCross3009')
+  const sink = outsider(env).account.address
+  await evil('configure', sink)
+  await env.send(env.relayer, parseEther('5'))
+  const [odd, even, next] = [env.user('odd'), env.user('even'), env.user('next')]
+  await evil('mint', odd.address, USD('1000'))
+  for (const u of [even, next]) await evil('mint', u.address, USD('300'))
+  await env.mine(CONFIRMATIONS + 1)
+  const waiting = sweep(env, odd, env.usd, USD('100'))
+  const { raw: stuck } = await env.signer.propose(waiting)
+  await evil('arm', odd.address)
+  await env.chain.sendRawTransaction({ serializedTransaction: stuck })
+  await env.mine(CONFIRMATIONS + 1)
+  assert.equal((await env.signer.settle(waiting.id)).status, 'suspended', '前提：odd 的授权一直没有用掉')
+
+  const p = sweep(env, even, env.usd, USD('300'))
+  const { raw } = await env.signer.propose(p)
+  await together(env,
+    () => env.chain.sendRawTransaction({ serializedTransaction: raw }),
+    () => env.chain.writeContract({
+      address: env.usd, abi, functionName: 'unmask', args: [odd.address], maxFeePerGas: parseGwei('4'), maxPriorityFeePerGas: parseGwei('0.5'),
+    } as never))
+  assert.equal(await env.tokenBalance(env.usd, sink), USD('300') + 1n, '前提：偷盗确实发生')
+  await env.signer.settle(p.id)
+  assert.equal(await isPaused(env, env.usd), true)
+  await assert.rejects(env.signer.propose(sweep(env, next, env.usd, USD('300'))), { code: 'TOKEN_PAUSED' })
+})
+
+test('R37-L2-F3：重放区块与随后的探针块都沿用原区块的 blob base fee，不让代币或无关交易据此分辨出重放', async (t) => {
+  const env = await setup(t, { policy })
+  await env.send(env.relayer, parseEther('5'))
+  const user = env.user('blob')
+  await env.call(env.usd, 'mint', [user.address, USD('100')])
+  await env.mine(CONFIRMATIONS + 1)
+  const p = sweep(env, user, env.usd, USD('100'))
+  const { raw } = await env.signer.propose(p)
+  await together(env,
+    () => env.chain.sendRawTransaction({ serializedTransaction: raw }),
+    () => env.chain.sendTransaction({ to: user.address, value: 1n, maxFeePerGas: parseGwei('4'), maxPriorityFeePerGas: parseGwei('0.5') }))
+  const overrides: { blobBaseFee?: Hex }[] = []
+  await signerBehindProxy(t, env, async (method, [body]) => {
+    if (method === 'eth_feeHistory') return { result: { oldestBlock: '0x1', baseFeePerGas: ['0x1', '0x1'], gasUsedRatio: [0], baseFeePerBlobGas: ['0x7b', '0x7b'], blobGasUsedRatio: [0] } }
+    if (method !== 'eth_simulateV1') return
+    overrides.push(...(body as { blockStateCalls: { blockOverrides?: object }[] }).blockStateCalls.map((b) => b.blockOverrides ?? {}))
+  })
+  assert.equal((await env.signer.settle(p.id)).status, 'settled')
+  const replays = overrides.filter((o) => 'prevRandao' in o || 'time' in o || 'number' in o)
+  assert.ok(replays.length >= 2, '前提：确实做过重放')
+  assert.deepEqual([...new Set(replays.map((o) => o.blobBaseFee))], ['0x7b'])
+})

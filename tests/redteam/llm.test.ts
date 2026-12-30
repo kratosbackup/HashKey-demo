@@ -305,7 +305,7 @@ process.exit(state.exitCode ?? 0)
   assert.equal(flagVal(claudeRec.argv, '--output-format'), 'json')
   assert.equal(flagVal(claudeRec.argv, '--tools'), '')
   assert.ok(claudeRec.argv.includes('--no-session-persistence'))
-  assert.equal(flagVal(claudeRec.argv, '--model'), 'claude-opus-5-6')
+  assert.ok(claudeRec.argv.includes('--model=claude-opus-5-6'), '模型名同样不能被当成另一个参数')
   assert.equal(flagVal(claudeRec.argv, '--effort'), 'medium')
 
   // 以 "-" 开头的系统提示词必须通过 --system-prompt=... 透传，避免被解析为 CLI 旗标（LOW-4）

@@ -10,9 +10,9 @@
   "scripts": {
     "demo": "node scripts/demo.ts",
     "signer": "node src/signer/main.ts",
-    "online": "node --env-file=.env src/online/main.ts",
+    "online": "node --env-file-if-exists=.env src/online/main.ts",
     "authorize": "node src/offline/authorize.ts",
-    "agent": "node --env-file=.env src/agent/main.ts",
+    "agent": "node --env-file-if-exists=.env src/agent/main.ts",
     "watchdog": "node src/watchdog/main.ts",
     "simulate": "node src/sim/main.ts",
     "redteam": "node src/redteam/main.ts",

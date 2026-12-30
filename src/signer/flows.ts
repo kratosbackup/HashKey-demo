@@ -1,8 +1,7 @@
-import { parseEventLogs, type Address, type Hash } from 'viem'
+import { parseEventLogs, type Address, type Hash, type Log } from 'viem'
 import { erc20Abi, isTransportError, mapLimit, pinnedTo, type Client } from '../shared/chain.ts'
-import type { Keystore } from './keystore.ts'
 
-interface Transfer { from: Address; to: Address; value: bigint }
+export interface Transfer { from: Address; to: Address; value: bigint }
 
 /** 一段区间内有 Transfer 日志可查的收支；自转不算。 */
 export interface LoggedFlows {
@@ -22,17 +21,13 @@ const clamp = (value: bigint, limit: bigint): bigint => (value < 0n ? 0n : value
  * 按 Transfer 日志核算代币收支。签发前（#finalBasis）、整块守恒与区间守恒必须共用这一口径：
  * 任何一边漏算一项，没有日志的收支就能互相抵消，成为盗币的掩护；
  * 而有的诚实代币谁都能让它发一条假的 Transfer，照单全收又会让一条假日志误熔断它。
- * 所以日志只是线索：核对不过时，外人的入账只认付款方余额真实减少、又没有付给别人的部分。
+ * 所以日志只是线索：核对不过时，入账只认付款方余额真实减少、又没有付给别人的部分，不论付款方是谁。
  */
 export class Flows {
   readonly #client: Client
-  readonly #keys: Keystore
-  readonly #maxIndex: number
 
-  constructor(client: Client, keys: Keystore, maxIndex: number) {
+  constructor(client: Client) {
     this.#client = client
-    this.#keys = keys
-    this.#maxIndex = maxIndex
   }
 
   /** (after, upTo] 内 owner 的收支。 */
@@ -61,33 +56,25 @@ export class Flows {
     if (change === null) return claimed
     const gained = clamp(change + sent, claimed)
     if (gained === claimed) return claimed
-    const proven = await this.proven(token, owner, { hash, parentHash }, await this.transfers(token, hash))
+    const proven = await this.proven(token, owner, { hash, parentHash }, transfersIn(token, await this.#client.getLogs({ address: token, blockHash: hash })))
     return gained > proven ? gained : proven
   }
 
-  /** 一个区块里该代币的全部 Transfer，自转除外。 */
-  async transfers(token: Address, blockHash: Hash) {
-    const logs = await this.#client.getLogs({ address: token, blockHash })
-    return parseEventLogs({ abi: erc20Abi, eventName: 'Transfer', logs })
-      .filter(({ args }) => !same(args.from, args.to))
-      .map((l) => ({ ...l.args, hash: l.transactionHash }))
-  }
-
   /**
-   * 一个区块里付给 owner、且有付款方余额佐证的入账。
-   * 本系统的地址（trusted 与全部充值地址）只会发出签过名的转账，日志照单全收，同一笔入账才无法冒充两次交付；
-   * 其余付款方只认「余额净减少 − 付给别人的」，零地址铸币也一样，否则一条假日志就能让诚实归集误熔断。
+   * 一个区块里付给 owner、且有付款方余额佐证的入账：只认「余额净减少 − 付给别人的」，零地址铸币也一样。
+   * 任何付款地址都不例外，包括冷地址与充值地址：日志谁都能伪造，凭地址免检就等于让一条假日志误熔断诚实代币。
+   * delivered 是本区块里确实执行了的本系统交付，这部分照单全收：否则代币谎报付款方余额，就能用一笔入账冒充两次交付。
    */
   async proven(
-    token: Address, owner: Address, block: { hash: Hash; parentHash: Hash }, transfers: Transfer[], trusted = new Set<string>(),
+    token: Address, owner: Address, block: { hash: Hash; parentHash: Hash }, transfers: Transfer[], delivered: Transfer[] = [],
   ): Promise<bigint> {
     const payers = new Map(transfers.filter((t) => same(t.to, owner)).map((t) => [t.from.toLowerCase(), t.from]))
-    const parts = await mapLimit([...payers], 8, async ([key, payer]) => {
+    const parts = await mapLimit([...payers.values()], 8, async (payer) => {
       const paid = transfers.filter((t) => same(t.from, payer))
       const claimed = total(paid.filter((t) => same(t.to, owner)))
-      if (trusted.has(key) || (await this.#keys.hasDepositAddressAsync(payer, this.#maxIndex))) return claimed
+      const signed = clamp(total(delivered.filter((t) => same(t.from, payer) && same(t.to, owner))), claimed)
       const change = await this.#change(token, payer, block)
-      return change === null ? claimed : clamp(-change - (total(paid) - claimed), claimed)
+      return change === null ? claimed : signed + clamp(-change - (total(paid) - claimed) - signed, claimed - signed)
     })
     return parts.reduce((sum, part) => sum + part, 0n)
   }
@@ -102,4 +89,11 @@ export class Flows {
         })))
     return was == null || now == null ? null : now - was
   }
+}
+
+/** 该代币的全部 Transfer，自转除外。 */
+export function transfersIn(token: Address, logs: Log[]): (Transfer & { hash: Hash })[] {
+  return parseEventLogs({ abi: erc20Abi, eventName: 'Transfer', logs })
+    .filter(({ address, args }) => same(address, token) && !same(args.from, args.to))
+    .map((l) => ({ ...l.args, hash: l.transactionHash! }))
 }

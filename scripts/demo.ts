@@ -2,13 +2,11 @@
 import type { TestContext } from 'node:test'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { formatEther, formatUnits, parseEther, parseUnits } from 'viem'
+import { withCleanup } from '../src/sim/cleanup.ts'
 import { CONFIRMATIONS, setup } from '../tests/harness.ts'
 
-const cleanups: (() => void)[] = []
-const context = { after: (fn: () => void) => void cleanups.unshift(fn) } as unknown as TestContext
-
-try {
-  const env = await setup(context)
+await withCleanup(async (t) => {
+  const env = await setup(t as unknown as TestContext)
   const [alice, bob] = [env.user('alice'), env.user('bob')]
   console.log(`冷地址（2-of-3 离线授权）  ${env.cold.address}`)
   console.log(`relayer / gas 站          ${env.relayer}`)
@@ -31,6 +29,4 @@ try {
   console.log(`\n冷地址余额：${formatEther(await env.balance(env.cold.address))} ETH，`
     + `${formatUnits(await env.tokenBalance(env.usd, env.cold.address), 6)} mUSD，`
     + `${formatEther(await env.tokenBalance(env.plain, env.cold.address))} PLAIN`)
-} finally {
-  for (const fn of cleanups) fn()
-}
+})

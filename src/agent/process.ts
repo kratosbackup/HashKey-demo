@@ -1,5 +1,5 @@
-import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
+import { runChild } from './child.ts'
 import { askCliLlm, isCliProvider } from './cli-llm.ts'
 import type { CliEffort, Decision, GeminiThinkingLevel, LlmConfig, LlmProvider, Observation, Strategy, WorkerInput } from './types.ts'
 
@@ -158,29 +158,20 @@ export function sandbox(engine: Engine, env: NodeJS.ProcessEnv = process.env): {
   return { args: [...args, `${AGENT_DIR}worker.ts`], env: childEnv }
 }
 
-/** 运行一次决策。超时、崩溃、输出过大或格式不对都按「没有提案」处理并抛错，由调用方告警。 */
-export async function decide(engine: Engine, observation: Observation, timeoutMs = engine.kind === 'llm' ? 120_000 : 10_000): Promise<Decision> {
+/** 运行一次决策。超时、崩溃、输出过大或格式不对都按「没有提案」处理并抛错，由调用方告警；signal 中止时抛出中止原因。 */
+export async function decide(
+  engine: Engine, observation: Observation, timeoutMs = engine.kind === 'llm' ? 120_000 : 10_000, signal?: AbortSignal,
+): Promise<Decision> {
   if (engine.kind === 'llm' && isCliProvider(engine.config.provider)) {
-    return askCliLlm(engine.config, engine.systemPrompt, observation, timeoutMs)
+    return askCliLlm(engine.config, engine.systemPrompt, observation, timeoutMs, signal)
   }
   const { args, env } = sandbox(engine)
-  const child = spawn(process.execPath, args, { env, cwd: '/', stdio: ['pipe', 'pipe', 'pipe'] })
-  let output = ''
-  let errors = ''
-  child.stdout.setEncoding('utf8').on('data', (chunk: string) => {
-    output += chunk
-    if (output.length > MAX_OUTPUT_BYTES) child.kill('SIGKILL')
+  const { code, stdout, stderr, stopped } = await runChild({
+    bin: process.execPath, args, env, cwd: '/', input: JSON.stringify({ engine, observation } satisfies WorkerInput),
+    timeoutMs, maxOutput: MAX_OUTPUT_BYTES, signal,
   })
-  child.stderr.setEncoding('utf8').on('data', (chunk: string) => { errors = (errors + chunk).slice(-2_000) })
-  child.stdin.on('error', () => {})
-  child.stdin.end(JSON.stringify({ engine, observation } satisfies WorkerInput))
-  const timer = setTimeout(() => child.kill('SIGKILL'), timeoutMs)
-  const code = await new Promise<number | null>((resolve, reject) => {
-    child.once('error', reject)
-    child.once('close', resolve)
-  }).finally(() => clearTimeout(timer))
-  if (code !== 0) throw new Error(`Agent 进程异常退出: ${/^\w*Error.*$/m.exec(errors)?.[0] ?? '超时或被终止'}`)
-  const parsed = JSON.parse(output) as Partial<Decision> | null
+  if (code !== 0 || stopped) throw new Error(`Agent 进程异常退出: ${/^\w*Error.*$/m.exec(stderr)?.[0] ?? '超时或被终止'}`)
+  const parsed = JSON.parse(stdout) as Partial<Decision> | null
   if (!Array.isArray(parsed?.proposals)) throw new Error('Agent 输出格式不正确')
   return {
     proposals: parsed.proposals.slice(0, MAX_PROPOSALS),

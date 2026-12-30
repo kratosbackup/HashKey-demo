@@ -1,5 +1,5 @@
 import { ECDH } from 'node:crypto'
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { chmodSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { generateMnemonic, mnemonicToSeedSync, validateMnemonic } from '@scure/bip39'
 import { wordlist } from '@scure/bip39/wordlists/english.js'
@@ -109,13 +109,13 @@ export class Keystore {
       return key as Hex
     }
     const relayerKey = readKey(RELAYER_FILE)
-    return new Keystore(read(SEED_FILE), relayerKey, existsSync(join(dir, BUYER_FILE)) ? readKey(BUYER_FILE) : undefined)
+    return new Keystore(read(SEED_FILE), relayerKey, present(dir, BUYER_FILE) ? readKey(BUYER_FILE) : undefined)
   }
 
   /** 生成全新的测试密钥；已存在时拒绝覆盖。 */
   static init(dir: string): Keystore {
     mkdirSync(dir, { recursive: true, mode: 0o700 })
-    if (existsSync(join(dir, SEED_FILE)) || existsSync(join(dir, RELAYER_FILE))) throw new Error('密钥已存在，拒绝覆盖')
+    if ([SEED_FILE, RELAYER_FILE, BUYER_FILE].some((name) => present(dir, name))) throw new Error('密钥已存在，拒绝覆盖')
     writeSecret(dir, SEED_FILE, generateMnemonic(wordlist, 256))
     writeSecret(dir, RELAYER_FILE, generatePrivateKey())
     return Keystore.initBuyer(dir)
@@ -123,10 +123,16 @@ export class Keystore {
 
   /** 为已有的密钥目录补一个 x402 付款账户；已存在时拒绝覆盖。 */
   static initBuyer(dir: string): Keystore {
+    if (present(dir, BUYER_FILE)) throw new Error('付款账户密钥已存在，拒绝覆盖')
     Keystore.load(dir)
     writeSecret(dir, BUYER_FILE, generatePrivateKey())
     return Keystore.load(dir)
   }
+}
+
+/** 目录项是否存在。悬空的符号链接也算：当成不存在，就会把配置错误说成没有配置。 */
+function present(dir: string, name: string): boolean {
+  return lstatSync(join(dir, name), { throwIfNoEntry: false }) !== undefined
 }
 
 function writeSecret(dir: string, name: string, content: string): void {

@@ -1,5 +1,6 @@
 import { z } from 'zod'
 import { localRpcUrl } from '../shared/chain.ts'
+import { checked, intervalMs } from '../shared/input.ts'
 
 /**
  * 在线服务的全部配置，没有一项是秘密，也没有冷地址：
@@ -14,9 +15,9 @@ const Env = z.object({
   DB_PATH: z.string().default('./data/online/ledger.db'),
   MAX_USERS: z.coerce.number().int().min(1).default(10_000),
   START_BLOCK: z.coerce.number().int().min(0).optional(),
-  POLL_INTERVAL_MS: z.coerce.number().int().min(50).default(2_000),
-  RECONCILE_INTERVAL_MS: z.coerce.number().int().min(100).default(600_000),
-  STUCK_AFTER_MS: z.coerce.number().int().min(100).default(120_000),
+  POLL_INTERVAL_MS: intervalMs(50).default(2_000),
+  RECONCILE_INTERVAL_MS: intervalMs(100).default(600_000),
+  STUCK_AFTER_MS: intervalMs(100).default(120_000),
 })
 
 export interface Config {
@@ -31,16 +32,20 @@ export interface Config {
   stuckAfterMs: number
 }
 
+/** 只允许回环地址，所以主机名怎么写都是本机：协议、端口与路径相同就是同一个节点。只防误配，防不了代理转发到同一个节点。 */
+function endpoint(url: string): string {
+  const { protocol, port, pathname, search } = new URL(url)
+  return [protocol, port, pathname, search].join()
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const present = Object.fromEntries(Object.entries(env).filter(([, v]) => v !== undefined && v.trim() !== ''))
   // 只报告变量名，不回显值：防止有人把助记词填错地方
   const forbidden = Object.keys(present).filter((k) => /MNEMONIC|PRIVATE_KEY|SEED|XPRV|PRIVKEY|SECRET_KEY/i.test(k))
   if (forbidden.length > 0) throw new Error(`在线服务的环境中不允许出现密钥变量: ${forbidden.join(', ')}`)
 
-  const parsed = Env.safeParse(present)
-  if (!parsed.success) throw new Error(`配置错误:\n${z.prettifyError(parsed.error)}`)
-  const e = parsed.data
-  if (new Set(e.RPC_URLS).size < 2 && !e.ALLOW_SINGLE_RPC) {
+  const e = checked(Env, present, '配置错误')
+  if (new Set(e.RPC_URLS.map(endpoint)).size < 2 && !e.ALLOW_SINGLE_RPC) {
     throw new Error('RPC_URLS 需要至少两个独立节点；本地单节点演示请显式设置 ALLOW_SINGLE_RPC=true')
   }
   return {

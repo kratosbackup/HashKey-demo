@@ -109,6 +109,14 @@ export async function finalHeight(client: Client, finality: Finality): Promise<n
   return Math.max(Math.min(confirmed, Number(tagged.number)), -1)
 }
 
+/** 重组后交易可能落在比签名时更低的高度，查找事件时往前多看这么多块。 */
+const REORG_MARGIN = 512
+
+/** 查找签名之后事件的起始区块。最终高度可能远远落后于签名高度，起点越过终点时节点会拒绝整个查询。 */
+export function eventsFrom(startBlock: number, toBlock: bigint): bigint {
+  return BigInt(Math.min(Math.max(startBlock - REORG_MARGIN, 0), Number(toBlock)))
+}
+
 export interface Fees {
   maxFeePerGas: bigint
   maxPriorityFeePerGas: bigint
@@ -137,19 +145,15 @@ const ROLLUP_DUMMY_SIGNATURE = {
 
 type Unsigned = { nonce: number; to: Address; value: bigint; data: Hex; gas: bigint } & Fees
 
-/** OP Stack 按当前价格在 gas * price 之外收取的 L1 数据费与 operator fee；其他链为 0。 */
-async function rollupCharge(client: Client, tx: Unsigned): Promise<bigint> {
+/** OP Stack 按当前价格在 gas * price 之外为这笔已序列化的交易收取的 L1 数据费与 operator fee；其他链为 0。 */
+async function rollupCharge(client: Client, raw: Hex, gas: bigint): Promise<bigint> {
   const code = await client.getCode({ address: OP_GAS_PRICE_ORACLE })
   if (code === undefined || code === '0x') return 0n
   const oracle = { address: OP_GAS_PRICE_ORACLE, abi: opOracleAbi } as const
   const [l1Fee, operatorFee] = await Promise.all([
-    client.readContract({
-      ...oracle,
-      functionName: 'getL1Fee',
-      args: [serializeTransaction({ type: 'eip1559', chainId: LOCAL_CHAIN_ID, ...tx }, ROLLUP_DUMMY_SIGNATURE)],
-    }),
+    client.readContract({ ...oracle, functionName: 'getL1Fee', args: [raw] }),
     // Isthmus 升级之前没有该方法，调用会回滚；节点读不到状态则必须报错重试，当成 0 会低估费用
-    client.readContract({ ...oracle, functionName: 'getOperatorFee', args: [tx.gas] }).catch(async (err: unknown) => {
+    client.readContract({ ...oracle, functionName: 'getOperatorFee', args: [gas] }).catch(async (err: unknown) => {
       if (await isContractFault(client, OP_GAS_PRICE_ORACLE, err)) return 0n
       throw err
     }),
@@ -159,7 +163,8 @@ async function rollupCharge(client: Client, tx: Unsigned): Promise<bigint> {
 
 /** 为一笔新交易预留的 rollup 费用：实际收费之外再留 50% 余量，等待上链期间还可能涨价。 */
 export async function rollupFee(client: Client, tx: Unsigned): Promise<bigint> {
-  return ((await rollupCharge(client, tx)) * 3n) / 2n
+  const raw = serializeTransaction({ type: 'eip1559', chainId: LOCAL_CHAIN_ID, ...tx }, ROLLUP_DUMMY_SIGNATURE)
+  return ((await rollupCharge(client, raw, tx.gas)) * 3n) / 2n
 }
 
 /**
@@ -167,8 +172,8 @@ export async function rollupFee(client: Client, tx: Unsigned): Promise<bigint> {
  * 原生币归集签的是「余额 − 含余量的手续费」，若连余量也要求，费用稍涨就会把付得起的交易误判为付不起。
  */
 export async function requiredBalance(client: Client, raw: Hex): Promise<bigint> {
-  const { nonce = 0, to, value = 0n, data = '0x', gas = 0n, maxFeePerGas = 0n, maxPriorityFeePerGas = 0n } = parseTransaction(raw)
-  return value + gas * maxFeePerGas + (await rollupCharge(client, { nonce, to: to!, value, data, gas, maxFeePerGas, maxPriorityFeePerGas }))
+  const { value = 0n, gas = 0n, maxFeePerGas = 0n } = parseTransaction(raw)
+  return value + gas * maxFeePerGas + (await rollupCharge(client, raw, gas))
 }
 
 /**
@@ -187,12 +192,18 @@ export function receiptRollupFee(receipt: TransactionReceipt): bigint {
   return l1Fee + ((read(r.daFootprintGasScalar) ?? 0n) > 0n ? scaled * 100n : scaled / 1_000_000n) + (read(r.operatorFeeConstant) ?? 0n)
 }
 
+/** 与 n 等字节长度的全 0xff 上界值，确保 native.transfer 的 L1 数据费预估不低于最终实际发送值的编码成本。 */
+export function worstByteValue(n: bigint): bigint {
+  if (n <= 0n) return 0n
+  return BigInt(`0x${'ff'.repeat(Math.ceil(n.toString(16).length / 2))}`)
+}
+
 /** 自取消只是一笔付给自己的空转账。 */
 export const CANCEL_GAS = 21_000n
 
-/** 自取消交易的完整成本，含 OP Stack 的 L1 费用。 */
-export async function selfCancelCost(client: Client, sender: Address, nonce: number, fees: Fees): Promise<bigint> {
-  return CANCEL_GAS * fees.maxFeePerGas + (await rollupFee(client, { nonce, to: sender, value: 0n, data: '0x', gas: CANCEL_GAS, ...fees }))
+/** 一笔不带数据的原生币转账的完整成本，含 OP Stack 的 L1 费用；自取消即 value 为 0。L1 费用随金额的字节数略有增加。 */
+export async function plainTransferCost(client: Client, to: Address, nonce: number, fees: Fees, value = 0n): Promise<bigint> {
+  return CANCEL_GAS * fees.maxFeePerGas + (await rollupFee(client, { nonce, to, value: worstByteValue(value), data: '0x', gas: CANCEL_GAS, ...fees }))
 }
 
 /** 节点或网络层面的失败（应重试），区别于合约执行失败。 */

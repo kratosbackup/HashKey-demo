@@ -1,7 +1,7 @@
-import { readFileSync } from 'node:fs'
 import { parseArgs } from 'node:util'
 import { assertLocalChain, connect } from '../shared/chain.ts'
 import { authorizationSchema, checksumAddress, deploymentId } from '../shared/destination.ts'
+import { readJsonFile } from '../shared/input.ts'
 import { errorMessage } from '../shared/log.ts'
 import { SignerClient } from '../shared/protocol.ts'
 import { acquireLock } from '../shared/sqlite.ts'
@@ -50,7 +50,7 @@ async function main(): Promise<void> {
       return
     }
     case 'authorize': {
-      const authorization = authorizationSchema.parse(JSON.parse(readFileSync(need('authorization'), 'utf8')))
+      const authorization = readJsonFile(need('authorization'), '--authorization', authorizationSchema)
       console.log(JSON.stringify(await new SignerClient(need('socket')).authorizeDestination(authorization), null, 2))
       return
     }
@@ -74,9 +74,11 @@ async function main(): Promise<void> {
       const engine = new SignerEngine(client, store, policy, Keystore.load(need('keys')))
       await engine.destination()
       const server = await serve(engine, need('socket'))
-      const stop = () => server.close(() => {
+      // 签名先落盘才离开进程，所以限时内没答完的请求可以直接放弃：调用方会用同一 id 重试
+      const stop = () => void server.shutdown().then(() => {
         store.close()
         release()
+        process.exit(0)
       })
       process.once('SIGINT', stop)
       process.once('SIGTERM', stop)

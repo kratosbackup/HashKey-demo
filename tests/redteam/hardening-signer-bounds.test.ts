@@ -3401,7 +3401,7 @@ for (const { trigger, method, companion } of [
       await env.chain.increaseTime({ seconds: 7 })
       await env.mine(CONFIRMATIONS + 3)
     }
-    assert.equal((await env.signer.settle(op.id)).status, 'pending')
+    await assert.rejects(env.signer.settle(op.id), { code: 'BUSY' })
     assert.ok(running, '测试前提：重组确实发生在结算途中')
     if (!native) assert.equal(await lab.paused(asset as Address), false)
 
@@ -3410,6 +3410,32 @@ for (const { trigger, method, companion } of [
     if (!native) assert.equal(await lab.paused(asset as Address), false)
   })
 }
+
+test('R37-L2-F2：复查已结算的归集时锚点被重组，只作废本轮；结论、敞口与地址占用都不变', async (t) => {
+  const lab = await settlementLab(t, { evil: false })
+  const { env } = lab
+  const user = await lab.funded('u0', USD('100'))
+  const op = await lab.sweep(user.index, USD('100'))
+  await lab.sameBlock(op.raw)
+  assert.equal((await env.signer.settle(op.id)).status, 'settled')
+  await env.mine(2)
+  const snapshot = await env.chain.snapshot()
+  await env.mine(CONFIRMATIONS + 2)
+  let pendingReorg = true
+  await signerBehindProxy(t, env, async (rpc) => {
+    if (!pendingReorg || rpc !== 'eth_getTransactionReceipt') return
+    pendingReorg = false
+    await env.chain.revert({ id: snapshot })
+    await env.chain.increaseTime({ seconds: 10 })
+    await env.mine(CONFIRMATIONS + 3)
+  })
+  await assert.rejects(env.signer.settle(op.id), { code: 'BUSY' })
+  assert.equal(pendingReorg, false, '前提：重组确实发生在结算途中')
+  assert.equal((await env.signer.status()).tokens.find((x) => x.address === env.usd)!.unverified, '0')
+  await lab.funded('u0', USD('100'))
+  await lab.sweep(user.index, USD('100'))
+  assert.equal((await env.signer.settle(op.id)).status, 'settled')
+})
 
 for (const robbed of [false, true]) {
   test(`R31-F6：深重组后同一笔 Multicall 付往三个冷地址，${robbed ? '其中一笔被盗仍首笔熔断' : '全部足额到账时不因配对顺序误熔断'}`, async (t) => {

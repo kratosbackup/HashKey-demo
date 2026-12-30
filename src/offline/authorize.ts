@@ -1,7 +1,8 @@
-import { chmodSync, existsSync, lstatSync, readFileSync, writeFileSync } from 'node:fs'
+import { chmodSync, lstatSync, readFileSync, writeFileSync } from 'node:fs'
 import { parseArgs } from 'node:util'
 import { recoverTypedDataAddress, zeroAddress, type Hex } from 'viem'
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
+import { z } from 'zod'
 import {
   authorizationSchema,
   changeTypedData,
@@ -9,6 +10,7 @@ import {
   type Authorization,
   type DestinationChange,
 } from '../shared/destination.ts'
+import { checked, readJsonFile } from '../shared/input.ts'
 
 /**
  * 冷地址变更的离线工具。应在不联网的机器上运行：不访问网络，不依赖在线服务或签名机。
@@ -20,6 +22,8 @@ const USAGE = `用法: node src/offline/authorize.ts <命令>
   sign    --request <文件> --key <key 文件> --out <签名文件>
   combine --request <文件> --signature <文件>（可重复）--out <授权文件>`
 
+const signatureFile = z.object({ signature: z.string().regex(/^0x[0-9a-fA-F]{130}$/, '不是 65 字节的签名').transform((s) => s as Hex) })
+
 export async function combine(change: DestinationChange, signatures: Hex[]): Promise<Authorization> {
   const guardianSignatures: Hex[] = []
   let destinationSignature: Hex | undefined
@@ -28,7 +32,7 @@ export async function combine(change: DestinationChange, signatures: Hex[]): Pro
     if (signer === change.newDestination) destinationSignature = signature
     else guardianSignatures.push(signature)
   }
-  return authorizationSchema.parse({ change, guardianSignatures, destinationSignature })
+  return checked(authorizationSchema, { change, guardianSignatures, destinationSignature }, '签名不完整')
 }
 
 function readKey(path: string): Hex {
@@ -67,13 +71,13 @@ async function main(): Promise<void> {
     if (typeof value !== 'string') throw new Error(`缺少 --${name}\n${USAGE}`)
     return value
   }
-  const readChange = () => destinationChangeSchema.parse(JSON.parse(readFileSync(need('request'), 'utf8')))
+  const readChange = () => readJsonFile(need('request'), '--request', destinationChangeSchema)
   const write = (value: unknown) => writeFileSync(need('out'), `${JSON.stringify(value, null, 2)}\n`)
 
   switch (positionals[0]) {
     case 'keygen': {
       const out = need('out')
-      if (existsSync(out)) throw new Error('输出文件已存在，拒绝覆盖')
+      if (lstatSync(out, { throwIfNoEntry: false })) throw new Error('输出文件已存在，拒绝覆盖')
       const key = generatePrivateKey()
       writeFileSync(out, `${key}\n`, { mode: 0o600, flag: 'wx' })
       chmodSync(out, 0o600)
@@ -88,13 +92,13 @@ async function main(): Promise<void> {
         throw new Error('--hours 必须是大于 0 的有限数字')
       }
       write(
-        destinationChangeSchema.parse({
+        checked(destinationChangeSchema, {
           deployment: need('deployment'),
           previousDestination: previous === 'none' ? zeroAddress : previous,
           newDestination: need('new'),
           nonce: Number(need('nonce')),
           expiresAt: Math.floor(Date.now() / 1000) + ttlSeconds,
-        }),
+        }, '参数错误'),
       )
       return
     }
@@ -107,7 +111,7 @@ async function main(): Promise<void> {
       return
     }
     case 'combine': {
-      const signatures = (values.signature ?? []).map((path) => JSON.parse(readFileSync(path, 'utf8')).signature as Hex)
+      const signatures = (values.signature ?? []).map((path) => readJsonFile(path, '--signature', signatureFile).signature)
       write(await combine(readChange(), signatures))
       return
     }

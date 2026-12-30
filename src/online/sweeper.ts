@@ -5,7 +5,7 @@ import { crashpoint } from '../shared/crashpoint.ts'
 import { buildReplacement, computeInitialFees, feePolicyOf, type Market } from '../shared/fees.ts'
 import { alert, errorMessage, log } from '../shared/log.ts'
 import { isRelayed, Rejection, type Asset, type Method, type Proposal, type SignerClient, type SignerStatus } from '../shared/protocol.ts'
-import { recoverSuspended, remedyFor, unaffordable, type Signed } from '../shared/recovery.ts'
+import { nonceSpent, recoverSuspended, remedyFor, unaffordable, type Signed } from '../shared/recovery.ts'
 import { STALE, staleReason } from '../shared/self-cancel.ts'
 import type { Config } from './config.ts'
 import type { Attempt, DepositAddress, LedgerStore, Operation } from './store.ts'
@@ -118,7 +118,11 @@ export class Sweeper {
       if (amount < minSweep) continue
       const method: Method = !token ? 'native.transfer' : token.mode === 'eip3009' ? 'erc3009.transferWithAuthorization' : 'erc20.transfer'
       if (blocked.blockedRelayer && method === 'erc3009.transferWithAuthorization') continue
-      if ((await this.#start(method, index, asset, amount, status.destination!.address, fees, status)).occupied) {
+      let { occupied, rejected } = await this.#start(method, index, asset, amount, status.destination!.address, fees, status)
+      if (rejected === 'NEEDS_GAS' && !blocked.blockedRelayer) {
+        ({ occupied } = await this.#start('gas.topUp', index, asset, amount, this.#address(index).address, fees, status))
+      }
+      if (occupied) {
         busy.add(index)
         if (token && this.#store.operations('open').some((o) => o.index === index && o.asset === asset && o.method !== 'gas.topUp')) {
           const left = (room.get(asset) ?? 0n) - amount
@@ -205,15 +209,8 @@ export class Sweeper {
       return
     }
     this.#store.fail(op.id, err.code)
-    if (err.code === 'NEEDS_GAS') {
-      const { address } = this.#address(op.index)
-      await this.#start('gas.topUp', op.index, op.asset, BigInt(proposal.amount), address, {
-        maxFeePerGas: BigInt(proposal.maxFeePerGas),
-        maxPriorityFeePerGas: BigInt(proposal.maxPriorityFeePerGas),
-      }, status)
-      return
-    }
-    if (err.code === 'GAS_NOT_NEEDED') return
+    // 缺手续费由发起方决定怎样补；补气时发现已经不缺，下一轮直接归集
+    if (err.code === 'NEEDS_GAS' || err.code === 'GAS_NOT_NEEDED') return
     if (err.code === 'INSUFFICIENT_BALANCE') this.#onBalanceMismatch?.()
     this.#store.backoff(op.index, op.asset)
     // 金额太小是正常情况，不需要人工处理
@@ -255,7 +252,8 @@ export class Sweeper {
   async #track(op: Operation, status: SignerStatus): Promise<void> {
     const attempts = this.#store.attempts(op.id)
     const last = attempts.at(-1)!
-    if (last.raw === null) return this.#resume(op, last, status)
+    // 只要有一版签过名，它就可能早已上链：先问结论，再谈续签最新的一版
+    if (attempts.every((a) => a.raw === null)) return this.#resume(op, last, status)
 
     const result = await this.#signer.settle(op.id)
     if (result.status === 'settled') {
@@ -289,6 +287,12 @@ export class Sweeper {
   async #push(op: Operation, status: SignerStatus): Promise<void> {
     const attempts = this.#store.attempts(op.id)
     const last = attempts.findLast((a) => a.raw !== null)!
+    if (await nonceSpent(this.#sources.primary, last.raw!)) return
+    const latest = attempts.at(-1)!
+    if (latest.raw === null) {
+      await this.#resume(op, latest, status)
+      return this.#broadcast(op, status)
+    }
     const stale = await staleReason(last.proposal, last.raw, status)
     const ready = !this.#awaitingTopUp(op) && !this.#isBackedOff(op.id)
     // 已不能广播的旧签名付不付得起无关紧要，直接替换
@@ -323,8 +327,6 @@ export class Sweeper {
     if (result.status === 'pending') {
       const reopened = this.#store.reopen(op)
       const attempts = this.#store.attempts(op.id)
-      const latestAttempt = attempts.at(-1)
-      if (latestAttempt?.raw === null) return this.#resume(op, latestAttempt, status)
       const last = attempts.findLast((a) => a.raw !== null)
       const relayed = isRelayed(op.method)
       const active = reopened
@@ -358,8 +360,7 @@ export class Sweeper {
     if (!fees) return
     const code = await recoverSuspended(this.#sources.primary, stuck, address, fees, status, async (method, { asset, amount }, to) => {
       const { occupied, rejected } = await this.#start(method, op.index, asset, amount, to, fees, status)
-      // 缺手续费时 #start 已顺带试过补气，不必再试一次
-      return occupied ? null : rejected === null || rejected === 'NEEDS_GAS' ? 'INTERNAL' : rejected
+      return occupied ? null : rejected ?? 'INTERNAL'
     })
     if (code !== null) this.#recordRetryBackoff(op.id)
   }

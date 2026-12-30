@@ -12,7 +12,8 @@ export async function boundedText(response: Response): Promise<string> {
     text += decoder.decode(chunk as Uint8Array, { stream: true })
     if (text.length > MAX_TEXT_CHARS) break // 退出循环会取消剩余的下载
   }
-  return text.slice(0, MAX_TEXT_CHARS)
+  // 截断可能正好落在一个代理对中间
+  return text.slice(0, MAX_TEXT_CHARS).toWellFormed()
 }
 
 export async function readJson(req: IncomingMessage, maxBytes = 65_536): Promise<unknown> {

@@ -12,7 +12,7 @@ import { ContextBuilder, readFeed } from './context.ts'
 import { Dispatcher, type Outcome } from './dispatcher.ts'
 import type { Journal } from './journal.ts'
 import { decide, type Engine } from './process.ts'
-import { candidates, tokenOf } from './proposals.ts'
+import { candidates, min, tokenOf } from './proposals.ts'
 import { schedule } from './scheduler.ts'
 import type { Decision, Observation } from './types.ts'
 
@@ -137,8 +137,8 @@ export class AgentService {
     return status
   }
 
-  /** 一轮决策：观测 → 不可信 Agent → 原样提交。Agent 失败时默认无提案（由 Watchdog 兜住 SLA）；若显式开启 fallback: 'scheduler' 则告警并降级至确定性调度器。 */
-  async decide(status: SignerStatus): Promise<Round> {
+  /** 一轮决策：观测 → 不可信 Agent → 原样提交。Agent 失败时默认无提案（由 Watchdog 兜住 SLA）；若显式开启 fallback: 'scheduler' 则告警并降级至确定性调度器。signal 中止时整轮放弃，不算 Agent 失败。 */
+  async decide(status: SignerStatus, signal?: AbortSignal): Promise<Round> {
     const observation = await this.#context.build(status)
 
     // 已进入降级接管窗口（例如上一轮遭遇 R19 洪泛或临近 SLA 碎片化拖延）：优先由确定性调度器接管，避免叛变 LLM 抢先耗尽新一小时 R19
@@ -150,8 +150,9 @@ export class AgentService {
     let decision: Decision
     let agentError: string | null = null
     try {
-      decision = await decide(this.#engine, observation)
+      decision = await decide(this.#engine, observation, undefined, signal)
     } catch (err) {
+      signal?.throwIfAborted()
       agentError = errorMessage(err)
       alert('agent-failed', 'Agent 决策失败，本轮没有提案', { error: agentError })
       decision = { proposals: [], note: agentError }
@@ -325,32 +326,28 @@ export class AgentService {
     // R7-MED-1 / R8-MED-1：按 (index, asset) 检查临近 SLA 账户是否被跨币种占槽或最小额碎片化局部归集拖延
     const partialStarved: number[] = []
     if (approaching.length > 0 && outcome.accepted > 0) {
-      const plannedByAccount = new Map<string, bigint>()
-      for (const raw of getPlanned().proposals) {
-        if (typeof raw !== 'object' || raw === null) continue
-        const p = raw as { index?: unknown; asset?: unknown; method?: unknown; amount?: unknown }
-        if (typeof p.index === 'number' && typeof p.asset === 'string' && p.method !== 'gas.topUp' && typeof p.amount === 'string') {
-          plannedByAccount.set(`${p.index}:${p.asset}`, BigInt(p.amount))
-        }
-      }
+      const opened = new Map(openOps.flatMap(({ id, proposal }) => (proposal && !beforeOpenIds.has(id) ? [[proposal.index, proposal]] : [])))
+      const near = (index: number, asset: string) => approaching.some((b) => b.index === index && b.asset === asset)
       for (const a of approaching) {
-        const opened = openOps.find((o) => !beforeOpenIds.has(o.id) && o.proposal?.index === a.index)
-        if (!opened?.proposal) continue
-        if (opened.proposal.asset !== a.asset) {
+        const own = opened.get(a.index)
+        if (!own) continue
+        if (own.asset !== a.asset) {
           // 本轮占住该地址的是不临近 SLA 的资产（含对它的补气），临近 SLA 的 a.asset 实质 0 覆盖；
           // 一个地址一次只能归集一种，几种资产同时临近时先归集哪一种都是进展
-          if (!approaching.some((b) => b.index === a.index && b.asset === opened.proposal?.asset)) partialStarved.push(a.index)
+          if (!near(own.index, own.asset)) partialStarved.push(a.index)
           continue
         }
-        if (opened.proposal.method === 'gas.topUp') continue
-        const target = plannedByAccount.get(`${a.index}:${a.asset}`)
-        if (!target || target <= 0n) continue
-        const swept = BigInt(opened.proposal.amount)
-        const remaining = BigInt(a.balance) - swept
-        const threshold = BigInt(tokenOf(observation, a.asset).threshold)
-        if (remaining >= threshold && swept * 10n < target * 9n) {
-          partialStarved.push(a.index)
-        }
+        if (own.method === 'gas.topUp') continue
+        // 该归多少只看余额与剩余敞口，不看调度器这一轮挑了哪种资产：同地址几种资产都临近时它只会列出一种，另一种就成了盲区。
+        // 剩余敞口只让给同轮其他临近 SLA 的归集；被不临近的账户占去的部分不算借口
+        const { threshold, maxUnverified, unverified } = tokenOf(observation, a.asset)
+        const balance = BigInt(a.balance)
+        const others = [...opened.values()]
+          .filter((p) => p.index !== a.index && p.asset === a.asset && p.method !== 'gas.topUp' && near(p.index, p.asset))
+          .reduce((sum, p) => sum + BigInt(p.amount), 0n)
+        const target = maxUnverified === null ? balance : min(balance, BigInt(maxUnverified) - BigInt(unverified ?? '0') - others)
+        const swept = BigInt(own.amount)
+        if (balance - swept >= BigInt(threshold) && swept * 10n < target * 9n) partialStarved.push(a.index)
       }
     }
 
@@ -475,8 +472,8 @@ export class AgentService {
     return { reason, proposals: filtered.length, accepted: fbOutcome.accepted }
   }
 
-  async tick(): Promise<Round | null> {
+  async tick(signal?: AbortSignal): Promise<Round | null> {
     const status = await this.settle()
-    return status && this.decide(status)
+    return status && this.decide(status, signal)
   }
 }

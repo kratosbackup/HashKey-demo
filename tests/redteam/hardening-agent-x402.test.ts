@@ -6,7 +6,7 @@ import { createServer, request as httpRequest } from 'node:http'
 import { connect as connectSocket, type AddressInfo, type Socket } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { test } from 'node:test'
+import { test, type TestContext } from 'node:test'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { generateMnemonic, mnemonicToSeedSync } from '@scure/bip39'
@@ -34,7 +34,7 @@ import { startFacilitator } from '../../src/x402/facilitator.ts'
 import { createMarket, type Market } from '../../src/x402/market.ts'
 import { CONFIRMATIONS, runNode, setup } from '../harness.ts'
 import { agentWith, broadcast, createWorld, PLAIN, rejects, relay, round, USD } from './support.ts'
-import { compileSolidity } from './hardening-helpers.ts'
+import { compileSolidity, signerBehindProxy } from './hardening-helpers.ts'
 
 test('HIGH-5：AgentService / Dispatcher 在短分叉重组下正确重开操作，并在复查失败时返回 null 跳过本轮决策', async (t) => {
   const world = await createWorld(t, { users: 2, guards: { cooldownSeconds: 0 } })
@@ -1798,4 +1798,68 @@ test('基线：在线账本与 Agent 日志被任意篡改时，签名机只认�
   const alerts = await world.watchdog.check()
   assert.ok(alerts.some((a) => a.level === 'breach' && a.index === 0 && a.asset === env.usd), '独立 Watchdog 不受在线 SQLite 篡改影响，精准报出 12h breach')
   assert.equal(await env.tokenBalance(env.usd, env.cold.address), 0n)
+})
+
+// ---- R37 ----
+
+/** 每次都回答同一份归集清单的 LLM。 */
+async function stubbornLlm(t: TestContext, sweeps: () => object[]) {
+  const server = createServer((_req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' })
+      .end(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ sweeps: sweeps(), note: '' }) } }] }))
+  })
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r))
+  t.after(() => { server.closeAllConnections(); server.close() })
+  const saved = { ...process.env }
+  t.after(() => { process.env = saved })
+  Object.assign(process.env, { OPENAI_API_KEY: 'sk-test', NO_PROXY: '127.0.0.1,localhost' })
+  return {
+    kind: 'llm' as const, systemPrompt: 'x',
+    config: { provider: 'openai' as const, model: 'stub', baseUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, auth: 'api-key' as const },
+  }
+}
+
+for (const { label, amount, takeover } of [
+  { label: '每轮只挤出刚过门槛的一点次选资产，由调度器接管', amount: '0.035', takeover: true },
+  { label: '每轮都足额归集，不误判为拖延', amount: '0.35', takeover: false },
+]) {
+  test(`R37-L3-BUG3：同一地址两种资产都临近 SLA，LLM ${label}`, async (t) => {
+    const world = await createWorld(t, { users: 1, guards: { cooldownSeconds: 0 } })
+    const { env } = world
+    await world.jump(0, 2)
+    await world.deposit(0, env.usd, USD('500'))
+    await world.deposit(0, 'native', parseEther('0.35'))
+    await world.mine(CONFIRMATIONS + 1)
+    const engine = await stubbornLlm(t, () => [{ index: 0, asset: 'native', amount: parseEther(amount).toString(), maxFeeGwei: 5, tipGwei: 1 }])
+    const service = await world.agent(engine, { fallback: 'scheduler', fallbackAfterRounds: 1 })
+    let takeovers = 0
+    for (const hour of takeover ? [8, 9, 10, 11] : [8]) {
+      await world.jump(hour, 2)
+      await world.mine(CONFIRMATIONS + 1)
+      if ((await service.decide((await service.settle())!)).fallback) takeovers++
+      await world.mine(CONFIRMATIONS + 1)
+      await service.settle()
+    }
+    assert.equal(takeovers > 0, takeover)
+    if (takeover) assert.equal(await env.tokenBalance(env.usd, env.cold.address), USD('500'), '主要资产在违约之前已归集')
+  })
+}
+
+test('R37-L2-F4：重组后付款落在比签名时低得多的高度，查找结算事件的区间也不会颠倒，照常记为已结算', async (t) => {
+  const m = await createMarket(t)
+  const { env } = m
+  const low = await env.chain.snapshot()
+  await env.mine(700)
+  const id = randomUUID()
+  const payment = await m.authorize(id)
+  await env.chain.revert({ id: low })
+  await signerBehindProxy(t, env, async (method, [filter]) => {
+    if (method !== 'eth_getLogs') return
+    const { fromBlock, toBlock } = filter as { fromBlock: Hex; toBlock: Hex }
+    if (BigInt(fromBlock) > BigInt(toBlock)) return { error: { code: -32602, message: 'invalid block range params' } }
+  })
+  await env.chain.setNextBlockTimestamp({ timestamp: BigInt(payment.payload.authorization.validBefore) - 30n })
+  await m.preempt(payment)
+  await env.mine(CONFIRMATIONS + 1)
+  assert.equal((await env.signer.x402Settle(id)).status, 'settled')
 })

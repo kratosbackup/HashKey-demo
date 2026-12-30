@@ -7,9 +7,9 @@ import { crashpoint } from '../shared/crashpoint.ts'
 import { buildReplacement, computeInitialFees, feePolicyOf, type Market } from '../shared/fees.ts'
 import { alert, errorMessage, log } from '../shared/log.ts'
 import { conflicts, isRelayed, proposalSchema, Rejection, type Asset, type Method, type Proposal, type SignerClient, type SignerStatus } from '../shared/protocol.ts'
-import { recoverSuspended, remedyFor, unaffordable, type Signed } from '../shared/recovery.ts'
+import { nonceSpent, recoverSuspended, remedyFor, unaffordable, type Signed } from '../shared/recovery.ts'
 import { STALE, staleReason } from '../shared/self-cancel.ts'
-import type { Journal, JournalAttempt, JournalOperation } from './journal.ts'
+import type { Journal, JournalOperation } from './journal.ts'
 
 /** 结论所在区块比上次全部复查完毕时的游标早这么多块以上，才不再复查是否被重组。 */
 const RECHECK_DEPTH = 512
@@ -198,12 +198,9 @@ export class Dispatcher {
   }
 
   async #settle(op: JournalOperation, status: SignerStatus, cursor: number): Promise<void> {
-    const attempts = this.#journal.attempts(op.id)
-    const last = attempts.at(-1)!
-    if (last.raw === null) {
-      if (!this.#awaitingTopUp(last.proposal) && !this.#isBackedOff(op.id)) await this.#sign(last.proposal, 0, undefined, false, true)
-      return
-    }
+    // 只要有一版签过名，它就可能早已上链：先问结论，再谈续签最新的一版
+    const last = this.#signed(op.id)
+    if (!last) return this.#resume(this.#journal.attempts(op.id).at(-1)!.proposal)
 
     const result = await this.#signer.settle(op.id)
     switch (result.status) {
@@ -227,7 +224,7 @@ export class Dispatcher {
           this.#retryBackoff.delete(op.id)
           this.#journal.conclude(op.id, 'suspended')
         }
-        return this.#recoverSuspended({ proposal: last.proposal, raw: last.raw }, status)
+        return this.#recoverSuspended(last, status)
       case 'pending': {
         const sameIndexOpen = this.#journal.operations('open').filter(
           (o) => o.id !== op.id && this.#journal.attempts(o.id)[0]?.proposal.index === last.proposal.index,
@@ -240,7 +237,7 @@ export class Dispatcher {
         const relayed = isRelayed(last.proposal.method)
         const activeLast = active ? this.#journal.attempts(active.id).findLast((a) => a.raw !== null) : undefined
         const blocksActiveNonce = Boolean(
-          indexBusy && !relayed && last.raw && activeLast?.raw &&
+          indexBusy && !relayed && activeLast?.raw &&
           (activeLast.proposal.method === 'native.transfer' || activeLast.proposal.method === 'erc20.transfer') &&
           parseTransaction(last.raw).nonce! < parseTransaction(activeLast.raw).nonce!,
         )
@@ -254,16 +251,24 @@ export class Dispatcher {
           // 接下来会重播或加价替换它，它就重新成为未决操作
           this.#journal.conclude(op.id, 'open')
         }
-        return this.#push(attempts, status)
+        return this.#push(op.id, status)
       }
     }
   }
 
   /** 仍未上链：必要时用同一 nonce 加价替换（价格过低、超时卡单、冷地址已变更或代币已熔断），否则重播。 */
-  async #push(attempts: JournalAttempt[], status: SignerStatus): Promise<void> {
-    const last = attempts.at(-1)!
+  async #push(id: string, status: SignerStatus): Promise<void> {
+    const attempts = this.#journal.attempts(id)
+    const last = attempts.findLast((a) => a.raw !== null)!
     const { proposal, raw } = last
+    if (await nonceSpent(this.#sources.primary, raw!)) return
     const stale = await staleReason(proposal, raw, status)
+    const latest = attempts.at(-1)!
+    if (latest.raw === null) {
+      await this.#resume(latest.proposal)
+      if (!stale) await this.#broadcast(raw!)
+      return
+    }
     if (this.#awaitingTopUp(proposal) || this.#isBackedOff(proposal.id)) {
       if (!stale) await this.#broadcast(raw!)
       return
@@ -293,6 +298,11 @@ export class Dispatcher {
       if (stale) return void alert(`${stale}:${proposal.id}`, `${STALE[stale]}且未能替换，停止广播旧签名`, { id: proposal.id })
     }
     await this.#broadcast(raw!)
+  }
+
+  /** 重提一版尚未拿到签名的提案（崩溃恢复，或冷地址已变更后的换签）。 */
+  async #resume(proposal: Proposal): Promise<void> {
+    if (!this.#awaitingTopUp(proposal) && !this.#isBackedOff(proposal.id)) await this.#sign(proposal, 0, undefined, false, true)
   }
 
   #isBackedOff(opId: string): boolean {

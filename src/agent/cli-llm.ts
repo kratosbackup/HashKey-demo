@@ -1,7 +1,4 @@
-import { spawn } from 'node:child_process'
-import { mkdtempSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { runChild } from './child.ts'
 import { expand } from './llm.ts'
 import type { Decision, LlmConfig, Observation } from './types.ts'
 
@@ -42,7 +39,7 @@ export function cliInvocation(
       '--output-format', 'json',
       '--tools', '',
       '--no-session-persistence',
-      ...(config.model && config.model !== 'default' ? ['--model', config.model] : []),
+      ...(config.model && config.model !== 'default' ? [`--model=${config.model}`] : []),
       '--effort', config.effort ?? 'medium',
     ]
     return { bin: config.bin || 'claude', args, env: cliEnv(env), input: userJson }
@@ -60,65 +57,22 @@ export async function askCliLlm(
   systemPrompt: string,
   observation: Observation,
   timeoutMs = 120_000,
+  signal?: AbortSignal,
 ): Promise<Decision> {
-  const { bin, args, env, input } = cliInvocation(config, systemPrompt, observation)
-  const cwd = mkdtempSync(join(tmpdir(), 'agent-cli-'))
-  try {
-    const detached = process.platform !== 'win32'
-    const child = spawn(bin, args, { cwd, env, detached, stdio: ['pipe', 'pipe', 'pipe'] })
-    const terminate = () => {
-      if (detached && child.pid) {
-        try {
-          process.kill(-child.pid, 'SIGKILL')
-        } catch {
-          child.kill('SIGKILL')
-        }
-      } else {
-        child.kill('SIGKILL')
-      }
-      child.stdout.destroy()
-      child.stderr.destroy()
-    }
-    child.stdin.on('error', () => {})
-    child.stdin.end(input)
-    let stdout = ''
-    let stderr = ''
-    let overflow = false
-    child.stdout.setEncoding('utf8').on('data', (chunk: string) => {
-      stdout += chunk
-      if (stdout.length > MAX_CLI_OUTPUT_BYTES) {
-        overflow = true
-        terminate()
-      }
-    })
-    child.stderr.setEncoding('utf8').on('data', (chunk: string) => {
-      stderr = (stderr + chunk).slice(-2_000)
-    })
-    let timedOut = false
-    const timer = setTimeout(() => {
-      timedOut = true
-      terminate()
-    }, timeoutMs)
-    const code = await new Promise<number | null>((resolve, reject) => {
-      child.once('error', reject)
-      child.once('close', resolve)
-    }).finally(() => clearTimeout(timer))
-
-    if (overflow) throw new Error(`${config.provider} 输出超过上限`)
-    if (timedOut) throw new Error(`${config.provider} 调用超时`)
-    if (code !== 0) {
-      const detail = stderr.trim().split('\n').at(-1) || stdout.trim().slice(0, 200) || `exit ${code}`
-      throw new Error(`${config.provider} 进程退出异常 (${code}): ${detail}`)
-    }
-    const text = extractCliResponse(config.provider, stdout)
-    const decision = expand(text, observation)
-    return {
-      proposals: decision.proposals.slice(0, MAX_PROPOSALS),
-      note: decision.note.slice(0, 500),
-      ...(decision.parseError === true ? { parseError: true } : {}),
-    }
-  } finally {
-    rmSync(cwd, { recursive: true, force: true })
+  const { code, stdout, stderr, stopped } = await runChild({
+    ...cliInvocation(config, systemPrompt, observation), timeoutMs, maxOutput: MAX_CLI_OUTPUT_BYTES, signal,
+  })
+  if (stopped === 'overflow') throw new Error(`${config.provider} 输出超过上限`)
+  if (stopped === 'timeout') throw new Error(`${config.provider} 调用超时`)
+  if (code !== 0) {
+    const detail = stderr.trim().split('\n').at(-1) || stdout.trim().slice(0, 200) || `exit ${code}`
+    throw new Error(`${config.provider} 进程退出异常 (${code}): ${detail}`)
+  }
+  const decision = expand(extractCliResponse(config.provider, stdout), observation)
+  return {
+    proposals: decision.proposals.slice(0, MAX_PROPOSALS),
+    note: decision.note.slice(0, 500),
+    ...(decision.parseError === true ? { parseError: true } : {}),
   }
 }
 

@@ -1,8 +1,8 @@
-import { readFileSync } from 'node:fs'
 import { parseEther, parseGwei, parseUnits, zeroAddress } from 'viem'
 import { z } from 'zod'
 import { finalitySchema, LOCAL_CHAIN_ID, localRpcUrl } from '../shared/chain.ts'
 import { checksumAddress, GUARDIAN_COUNT } from '../shared/destination.ts'
+import { readJsonFile } from '../shared/input.ts'
 import { canonicalUrl } from '../shared/x402.ts'
 
 const nonZeroAddress = checksumAddress.refine((v) => v !== zeroAddress, '不能为零地址')
@@ -133,9 +133,7 @@ export type PolicyInput = z.input<typeof policySchema>
 export type TokenPolicy = Policy['tokens'][number]
 
 export function loadPolicy(path: string): Policy {
-  const parsed = policySchema.safeParse(JSON.parse(readFileSync(path, 'utf8')))
-  if (!parsed.success) throw new Error(`策略文件错误:\n${z.prettifyError(parsed.error)}`)
-  return parsed.data
+  return readJsonFile(path, '--policy', policySchema)
 }
 
 /** 按策略里的固定价格折算成原生币。 */

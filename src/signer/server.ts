@@ -1,6 +1,7 @@
 import { chmodSync, lstatSync, mkdirSync, unlinkSync } from 'node:fs'
 import { createServer, type Server, type Socket } from 'node:net'
 import { dirname } from 'node:path'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { alert, errorMessage, log, toJson } from '../shared/log.ts'
 import { Rejection, requestSchema, type Response } from '../shared/protocol.ts'
 import type { SignerEngine } from './engine.ts'
@@ -8,6 +9,10 @@ import type { SignerEngine } from './engine.ts'
 const MAX_REQUEST_BYTES = 64 * 1024
 const IDLE_TIMEOUT_MS = 10_000
 const READ_DEADLINE_MS = 10_000
+/** 应答写完后留给客户端读走并关闭连接的时间。 */
+const CLOSING_DEADLINE_MS = 1_000
+/** 停机时留给已受理请求处理完并送达应答的时间。 */
+const SHUTDOWN_GRACE_MS = 10_000
 const MAX_CONNECTIONS = 64
 const MAX_QUEUE_DEPTH = 64
 const RATE_WINDOW_MS = 60_000
@@ -40,8 +45,11 @@ export interface ServeOptions {
   readDeadlineMs?: number
 }
 
+/** shutdown：不再接受连接，断开还没发完请求的连接，限时等已受理的请求答完；可重复调用。返回之后不会再有应答送出。 */
+export type SignerServer = Server & { shutdown: () => Promise<void> }
+
 /** 只监听 Unix socket（0600，目录 0700），没有任何网络端口。调用方须先持有进程锁。 */
-export async function serve(engine: SignerEngine, socketPath: string, options?: ServeOptions): Promise<Server> {
+export async function serve(engine: SignerEngine, socketPath: string, options?: ServeOptions): Promise<SignerServer> {
   const idleTimeoutMs = options?.idleTimeoutMs ?? IDLE_TIMEOUT_MS
   const readDeadlineMs = options?.readDeadlineMs ?? READ_DEADLINE_MS
   mkdirSync(dirname(socketPath), { recursive: true, mode: 0o700 })
@@ -70,7 +78,10 @@ export async function serve(engine: SignerEngine, socketPath: string, options?: 
     return result
   }
 
+  /** 每个连接只经过三个阶段：读请求（限时）、处理（不限时，签名机串行，可能要排队）、送达应答（限时）；值为是否已受理。 */
+  const connections = new Map<Socket, boolean>()
   const server = createServer((socket: Socket) => {
+    connections.set(socket, false)
     let buffer = ''
     let done = false
     let closed = false
@@ -90,18 +101,23 @@ export async function serve(engine: SignerEngine, socketPath: string, options?: 
     socket.on('end', markClosed)
     socket.on('close', () => {
       closed = true
+      connections.delete(socket)
       clearDeadline()
     })
     socket.on('data', (chunk: string) => {
-      if (done || closed) return
+      if (done || closed) return // 一问一答，多余的数据读出即弃，否则收不到对端断开的通知
       buffer += chunk
       if (buffer.length > MAX_REQUEST_BYTES) return markClosed()
       const end = buffer.indexOf('\n')
       if (end < 0) return
       done = true
+      connections.set(socket, true)
       clearDeadline()
       void enqueue(socket, () => closed, buffer.slice(0, end)).then((response) => {
-        if (response !== null && !closed && !socket.destroyed && socket.writable) socket.end(`${toJson(response)}\n`)
+        if (response === null || closed || socket.destroyed || !socket.writable) return socket.destroy()
+        // 对端可以一直不读、也不关自己那一半：不主动断开，这样的连接占满名额后，签名机就再也不受理任何请求
+        socket.end(`${toJson(response)}\n`, () => socket.destroy())
+        setTimeout(() => socket.destroy(), CLOSING_DEADLINE_MS).unref()
       })
     })
   })
@@ -114,7 +130,16 @@ export async function serve(engine: SignerEngine, socketPath: string, options?: 
   }
   chmodSync(socketPath, 0o600)
   log.info('签名机就绪')
-  return server
+
+  let stopping: Promise<void> | undefined
+  const shutdown = () => (stopping ??= (async () => {
+    const closed = new Promise<void>((resolve) => server.close(() => resolve()))
+    for (const [socket, accepted] of connections) if (!accepted) socket.destroy()
+    await Promise.race([closed, sleep(SHUTDOWN_GRACE_MS, undefined, { ref: false })])
+    for (const socket of connections.keys()) socket.destroy()
+    await closed
+  })())
+  return Object.assign(server, { shutdown })
 }
 
 async function handle(engine: SignerEngine, line: string, limiter: SlidingLimiter): Promise<Response> {

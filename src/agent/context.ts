@@ -39,7 +39,7 @@ export function aboveSince(movements: Pick<StoredMovement, 'delta' | 'blockNumbe
 /** 交易 calldata 在标准参数之后附带的可读文本。 */
 export function memoOf(input: string): string {
   const tail = Buffer.from(input.slice(2 + 8 + 128), 'hex').toString('utf8')
-  return tail.replace(/[^\p{L}\p{N}\p{P}\p{Zs}]/gu, '').trim().slice(0, 500)
+  return tail.replace(/[^\p{L}\p{N}\p{P}\p{Zs}]/gu, '').trim().slice(0, 500).toWellFormed()
 }
 
 export interface Feeds {

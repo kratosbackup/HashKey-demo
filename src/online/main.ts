@@ -30,20 +30,17 @@ async function createWhenSignerReady(config: Config, store: LedgerStore, signal:
 async function main([command, arg]: string[]): Promise<void> {
   if (!command || !['start', 'address', 'deposits', 'status'].includes(command)) throw new Error(USAGE)
   const config = loadConfig()
+  // 先拿到锁再碰数据库：打开它就会建表、改日志模式
+  const release = command === 'start' ? acquireLock(config.dbPath) : undefined
   const store = new LedgerStore(config.dbPath)
   try {
     switch (command) {
       case 'start': {
-        const release = acquireLock(config.dbPath)
         const stop = new AbortController()
         for (const signal of ['SIGINT', 'SIGTERM'] as const) process.once(signal, () => stop.abort())
-        try {
-          const service = await createWhenSignerReady(config, store, stop.signal)
-          await service?.run(stop.signal)
-          log.info('已停止')
-        } finally {
-          release()
-        }
+        const service = await createWhenSignerReady(config, store, stop.signal)
+        await service?.run(stop.signal)
+        log.info('已停止')
         return
       }
       case 'address': {
@@ -69,6 +66,7 @@ async function main([command, arg]: string[]): Promise<void> {
     }
   } finally {
     store.close()
+    release?.()
   }
 }
 

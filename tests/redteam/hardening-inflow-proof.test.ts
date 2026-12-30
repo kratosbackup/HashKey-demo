@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { test } from 'node:test'
-import { createWalletClient, http, parseEther, parseGwei, zeroAddress, type Address } from 'viem'
+import { createWalletClient, http, parseEther, parseGwei, zeroAddress, type Address, type Hex } from 'viem'
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
 import { foundry } from 'viem/chains'
 import type { Proposal } from '../../src/shared/protocol.ts'
@@ -41,7 +41,7 @@ async function scene(t: Parameters<typeof setup>[0]) {
   const by = (functionName: string, ...args: unknown[]) => () => payer.writeContract({
     address: env.plain, abi, functionName, args, gas: 200_000n, maxFeePerGas: parseGwei('20'), maxPriorityFeePerGas: parseGwei('5'),
   } as never)
-  return { env, user, payer: payer.account.address, by }
+  return { env, user, bystander: env.user('bystander').address, payer: payer.account.address, by }
 }
 
 const sweep = (env: Env, user: User, over: Partial<Proposal> = {}): Proposal => ({
@@ -65,6 +65,12 @@ for (const { label, attack: build } of [
   { label: '真转给别人，再谎称付给冷地址', attack: ({ env, payer, by }: Scene) => [by('transfer', other, 1n), by('fake', payer, env.cold.address, 1n)] },
   { label: '谎称铸币给冷地址', attack: ({ env, by }: Scene) => [by('fake', zeroAddress, env.cold.address, PLAIN('5'))] },
   { label: '真付 1 个最小单位，日志谎称更多', attack: ({ env, payer, by }: Scene) => [by('transfer', env.cold.address, 1n), by('fake', payer, env.cold.address, PLAIN('5'))] },
+  // 系统自己的地址同样只是日志里的一个名字
+  { label: '冒充冷地址付给付款地址', attack: ({ env, user, by }: Scene) => [by('fake', env.cold.address, user.address, 1n)] },
+  { label: '冒充付款地址多付给冷地址', attack: ({ env, user, by }: Scene) => [by('fake', user.address, env.cold.address, 1n)] },
+  { label: '冒充另一个充值地址付给冷地址', attack: ({ env, bystander, by }: Scene) => [by('fake', bystander, env.cold.address, 1n)] },
+  { label: '冒充另一个充值地址付给付款地址', attack: ({ user, bystander, by }: Scene) => [by('fake', bystander, user.address, 1n)] },
+  { label: '冒充付款地址付给外人', attack: ({ user, by }: Scene) => [by('fake', user.address, other, PLAIN('5'))] },
 ]) {
   test(`R36-L1-01：归集同块里的假入账日志（${label}）不能熔断诚实代币`, async (t) => {
     const s = await scene(t)
@@ -83,6 +89,7 @@ for (const { label, attack: build } of [
 
 for (const { label, paused, sends } of [
   { label: '假日志不能熔断诚实代币', paused: false, sends: (s: Scene) => [s.by('fake', s.payer, s.user.address, 1n), s.by('fake', zeroAddress, s.user.address, 1n)] },
+  { label: '冒充冷地址或另一个充值地址也不能熔断', paused: false, sends: (s: Scene) => [s.by('fake', s.env.cold.address, s.user.address, 1n), s.by('fake', s.bystander, s.user.address, 1n)] },
   { label: '外人真付的入账被同块静默盗走，仍要熔断', paused: true, sends: (s: Scene) => [s.by('transfer', s.user.address, PLAIN('50')), s.by('drain', s.user.address, PLAIN('50'))] },
 ]) {
   test(`R36-L1-01（区间守恒）：签发之后付给充值地址的入账，${label}`, async (t) => {
@@ -106,8 +113,10 @@ for (const { label, paused, sends } of [
 }
 
 test('R36-L1-01（签发侧）：每块一条假入账日志不能让已终结的本金一直签不出来；真实的未终结入账照旧不算本金', async (t) => {
-  const { env, user, payer, by } = await scene(t)
-  await by('fake', payer, user.address, 1n)()
+  const { env, user, payer, bystander, by } = await scene(t)
+  for (const [from, to] of [[payer, user.address], [bystander, user.address], [env.cold.address, user.address], [user.address, payer]]) {
+    await env.wait((await by('fake', from, to, PLAIN('5'))()) as Hex)
+  }
   await env.signer.propose(sweep(env, user))
   const other = env.user('unfinal')
   await env.send(other.address, parseEther('0.05'))

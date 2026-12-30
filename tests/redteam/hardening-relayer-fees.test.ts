@@ -3129,3 +3129,31 @@ for (const driver of DRIVERS) {
     assert.equal((await env.signer.status()).tokens.find((x) => x.address === env.plain)!.paused, false)
   })
 }
+
+test('R37-F5（R8/R8b）：首签小费须留出一轮 +10%，只有贴近费用上限且市场小费更高时才可用满；补救补气只随真正需要救援的目标放宽', () => {
+  const market = (baseFee: number, tip: number): Market => ({ baseFee: gwei(baseFee), marketTip: gwei(tip) })
+  const first = (m: Market, max: bigint, tip: bigint, remedialFor?: Previous) => () => checkFees(REFERENCE_FEES, m, {
+    attempt: 0, fees: { maxFeePerGas: max, maxPriorityFeePerGas: tip }, cancelNeeded: false, remedialFor,
+  })
+  const room = REFERENCE_FEES.tipCap * 10n / 11n
+  assert.doesNotThrow(first(market(1, 1), gwei(5), room))
+  assert.throws(first(market(1, 1), gwei(5), room + 1n), { code: 'FEE_TOO_HIGH' })
+  assert.doesNotThrow(first(market(47, 2), gwei(50), gwei(2)))
+
+  const target = (over: Partial<Previous>, tip = gwei(1)) =>
+    ({ fees: { maxFeePerGas: gwei(20), maxPriorityFeePerGas: tip }, selfCancel: false, coldMoved: false, expiredAuth: false, ...over }) as Previous
+  assert.throws(first(market(1, 1), gwei(20), gwei(1), target({})), { code: 'FEE_ABOVE_MARKET' })
+  assert.doesNotThrow(first(market(1, 1), gwei(20), gwei(1), target({ coldMoved: true })))
+  assert.doesNotThrow(first(market(1, 1), gwei(20), gwei(1), target({}, 0n)))
+})
+
+test('R37-F5c：核对已签交易付不付得起时，L1 费用按它真正的字节计算，不用替代签名估算', async (t) => {
+  const env = await setup(t)
+  const { runtime } = compileSolidity(
+    'pragma solidity ^0.8.20; contract O { function getL1Fee(bytes calldata d) external pure returns (uint256) { return uint256(keccak256(d)) >> 192; } }', 'O')
+  await env.chain.setCode({ address: OP_GAS_PRICE_ORACLE, bytecode: runtime })
+  const raw = await privateKeyToAccount(generatePrivateKey()).signTransaction({
+    type: 'eip1559', chainId: 31337, nonce: 3, to: env.relayer, value: 5n, gas: 21_000n, maxFeePerGas: 7n, maxPriorityFeePerGas: 1n,
+  })
+  assert.equal(await chainHelpers.requiredBalance(chainHelpers.connect(env.rpcUrl), raw), 5n + 21_000n * 7n + (BigInt(keccak256(raw)) >> 192n))
+})

@@ -619,7 +619,12 @@ async function traceBlock(client: Client, hash: Hash): Promise<CallFrame[]> {
 
 /** 启动前确认节点支持 trace；不支持就拒绝启动，而不是悄悄漏记合约内部转账。 */
 export async function assertTraceSupport(client: Client): Promise<void> {
-  const { hash } = await client.getBlock({ blockTag: 'latest' })
+  const { hash, number } = await client.getBlock({ blockTag: 'latest' })
+  if (number === 0n) {
+    // 创世区块没有交易，节点不允许追踪它。此时无从判断，也不妨碍安全：真正扫块时追踪不了照样报错，不会漏单
+    log.warn('链上还没有任何区块，跳过 debug_traceBlockByHash 检查')
+    return
+  }
   try {
     await traceBlock(client, hash)
   } catch (err) {
