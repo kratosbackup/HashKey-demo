@@ -10,7 +10,7 @@ import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
 import { Rejection, type Proposal, type RejectionCode } from '../src/shared/protocol.ts'
 import { fileURLToPath } from 'node:url'
 import { loadPolicy } from '../src/signer/policy.ts'
-import { setup, type Env, type Options } from './harness.ts'
+import { CONFIRMATIONS, setup, type Env, type Options } from './harness.ts'
 
 const USD = (v: string) => parseUnits(v, 6)
 
@@ -27,6 +27,7 @@ async function attacker(t: Parameters<typeof setup>[0], options?: Options) {
     await env.call(env.plain, 'mint', [u.address, parseEther('1000')])
   }
   await env.send(users[0]!.address, parseEther('1'))
+  await env.mine(CONFIRMATIONS)
   const relay = (overrides: Partial<Proposal> = {}): Proposal => ({
     id: randomUUID(), attempt: 0, chainId: 31337, method: 'erc3009.transferWithAuthorization', index: 0, asset: env.usd,
     amount: USD('100').toString(), destination: env.cold.address,

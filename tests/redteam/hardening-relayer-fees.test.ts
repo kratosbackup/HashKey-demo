@@ -1551,6 +1551,7 @@ test('R24-01 / F-03：紧急替换安全梯与首签双向留白彻底解除 Rel
     // 2) 手填首签 50 gwei 后冷地址轮换 -> 紧急替换安全梯放行 55 gwei 改签 cold2
     await env.chain.setAutomine(true)
     await env.call(env.usd, 'mint', [u1.address, USD('200')])
+    await env.mine(CONFIRMATIONS)
     await env.chain.setNextBlockBaseFeePerGas({ baseFeePerGas: parseGwei('20') })
     await env.mine(1)
     const cold2 = privateKeyToAccount(generatePrivateKey())
@@ -1877,7 +1878,7 @@ test('R25-A4：nonceCleanup 交易与 R26 固定 amount 解耦，冷地址轮换
   const snap2 = await (env2.chain.request as (a: { method: string; params: unknown[] }) => Promise<Hex>)({ method: 'evm_snapshot', params: [] })
   await env2.call(env2.plain, 'mint', [user2.address, PLAIN('200')])
   await env2.send(user2.address, parseEther('0.01'))
-  await env2.mine(1)
+  await env2.mine(CONFIRMATIONS)
   const ercId = randomUUID()
   await env2.signer.propose({
     id: ercId, attempt: 0, chainId: 31337, method: 'erc20.transfer', index: user2.index, asset: env2.plain,
@@ -2091,6 +2092,7 @@ test('R27-RT05（HIGH）：切断 selfCancel 污染 coldMoved 棘轮，且 L2 �
   const u0 = env.user('r27-05a')
   const snap = await (env.chain.request as (a: { method: string; params: unknown[] }) => Promise<Hex>)({ method: 'evm_snapshot', params: [] })
   await env.call(env.usd, 'mint', [u0.address, USD('150')])
+  await env.mine(CONFIRMATIONS)
   await env.chain.setAutomine(false)
   await env.chain.setNextBlockBaseFeePerGas({ baseFeePerGas: parseGwei('1') })
   await env.chain.mine({ blocks: 1 })
@@ -2122,6 +2124,7 @@ test('R27-RT06B（MEDIUM）：baseFee == maxFeePerGasGwei（50 gwei）且旧签 
   await env.send(env.relayer, parseEther('2'))
   const u0 = env.user('r27-06b')
   await env.call(env.usd, 'mint', [u0.address, USD('200')])
+  await env.mine(CONFIRMATIONS)
   await env.chain.setAutomine(false)
   await env.chain.setNextBlockBaseFeePerGas({ baseFeePerGas: parseGwei('20') })
   await env.chain.mine({ blocks: 1 })
@@ -2275,6 +2278,7 @@ test('R29-F3：自取消在途时冷地址轮换叠加 base fee 飙升，Dispatc
   await env.send(racer.address, parseEther('1'))
   const user = env.user('u0')
   await env.call(env.usd, 'mint', [user.address, USD('200')])
+  await env.mine(CONFIRMATIONS)
   const journal = new Journal(join(env.paths.dir, 'agent.db'))
   t.after(() => journal.close())
   const dispatcher = new Dispatcher(new Sources([env.rpcUrl]), journal, env.signer, env.store, 100)
@@ -2369,6 +2373,7 @@ test('RT29-06：base fee 47 gwei、市场小费 2 gwei 时，挂起的 erc20.tra
   const user = env.user('u0')
   await env.send(user.address, parseEther('0.01'))
   await env.call(env.plain, 'mint', [user.address, PLAIN('500')])
+  await env.mine(CONFIRMATIONS)
   const proxy = await listenLocal(async (req, res) => {
     const body = await readJson(req) as { id?: unknown; method?: string }
     const reply = body.method === 'eth_maxPriorityFeePerGas'
@@ -2521,6 +2526,7 @@ test('费率恶意序列（真实签名机）：base fee 持续飙升时反复�
     const native = method === 'native.transfer'
     if (native) await env.send(user.address, parseEther('1'))
     else await env.call(env.usd, 'mint', [user.address, USD('100')])
+    await env.mine(CONFIRMATIONS)
     await atBaseFee(env, '30')
     let worst = 0n
     let p: Proposal = {
@@ -2563,6 +2569,7 @@ test('R30-F3（费率）：高价签出的 EIP-3009 授权过期后 base fee 骤
   await env.send(env.relayer, parseEther('5'))
   const user = env.user('u0')
   await env.call(env.usd, 'mint', [user.address, USD('200')])
+  await env.mine(CONFIRMATIONS)
   await atBaseFee(env, '20')
   const p: Proposal = {
     id: randomUUID(), attempt: 0, chainId: 31337, method: 'erc3009.transferWithAuthorization', index: user.index, asset: env.usd,
@@ -2596,6 +2603,7 @@ for (const { code, dailyBudget, balance } of [
     await env.chain.setBalance({ address: env.relayer, value: parseEther(balance) })
     await env.call(env.usd, 'mint', [stuck.address, USD('200')])
     await env.call(env.plain, 'mint', [other.address, PLAIN('200')])
+    await env.mine(CONFIRMATIONS)
     await atBaseFee(env, '10')
     const p: Proposal = {
       id: randomUUID(), attempt: 0, chainId: 31337, method: 'erc3009.transferWithAuthorization', index: stuck.index, asset: env.usd,
@@ -2619,6 +2627,7 @@ for (const { code, dailyBudget, balance } of [
     await env.call(env.plain, 'mint', [stuck.address, PLAIN('200')])
     const third = env.user('third')
     await env.call(env.usd, 'mint', [third.address, USD('200')])
+    await env.mine(CONFIRMATIONS)
     await atBaseFee(env, '15')
     await rejects(env.signer.propose({ ...bumped, id: randomUUID(), attempt: 0, index: third.index }), code as never)
     await env.wait(await env.chain.sendRawTransaction({ serializedTransaction: cancel.raw }))
@@ -2700,6 +2709,7 @@ contract FlatL1Oracle { function getL1Fee(bytes calldata) external pure returns 
     await env.send(env.relayer, parseEther('1'))
     const user = env.user('u0')
     await env.call(env.plain, 'mint', [user.address, PLAIN('100')])
+    await env.mine(CONFIRMATIONS)
     await atBaseFee(env, '25')
     const base = {
       attempt: 0, chainId: 31337, index: user.index, asset: env.plain, amount: PLAIN('100').toString(),
@@ -2843,6 +2853,7 @@ async function vanishedSweep(env: Env) {
   const snapshot = await env.chain.snapshot()
   await env.call(env.plain, 'mint', [user.address, PLAIN('200')])
   await env.send(user.address, parseEther('0.01'))
+  await env.mine(CONFIRMATIONS)
   const base = {
     attempt: 0, chainId: 31337, index: user.index, destination: env.cold.address,
     maxFeePerGas: parseGwei('5').toString(), maxPriorityFeePerGas: parseGwei('1').toString(),

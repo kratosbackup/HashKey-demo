@@ -89,7 +89,7 @@ export async function loggedDeposits(client: Client, token: Address, owner: Addr
 }
 
 /** 只有节点明确回答「该块没有代码」才算未部署；读取失败留给后续余额查询分类。 */
-export async function undeployed(client: Client, token: Address, blockNumber: bigint): Promise<boolean> {
+async function undeployed(client: Client, token: Address, blockNumber: bigint): Promise<boolean> {
   try {
     const code = await client.getCode({ address: token, blockNumber })
     return code === undefined || code === '0x'

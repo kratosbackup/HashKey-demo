@@ -21,7 +21,7 @@ test('MED-3：SlaWatchdog 边界二分精确定位消除 9h 阈值漏报，且 W
   await world.jump(0, 5)
   alerts.push(...(await world.watchdog.check()))
   await world.deposit(0, env.usd, USD('200'))
-  await world.mine(1)
+  await world.mine(CONFIRMATIONS)
   await env.chain.increaseTime({ seconds: 30 })
   await world.mine(1)
   alerts.push(...(await world.watchdog.check()))
@@ -95,7 +95,7 @@ test('R16-HIGH-2：SlaWatchdog 校验 last_block_hash 防 1 块浅重组抹除�
 
     await world.jump(0, 5)
     await world.deposit(0, env.usd, USD('200'))
-    await world.mine(1)
+    await world.mine(CONFIRMATIONS)
     alerts.push(...(await world.watchdog.check()))
 
     await world.jump(8.5, 5)
@@ -303,7 +303,7 @@ test('R18-HIGH-1：1 块浅重组将充值从 B0 移至 B0+1 后滞留 13h 离�
   await env.mine(1)
   await env.chain.setNextBlockTimestamp({ timestamp: BigInt(t0 + 12) })
   await world.deposit(0, env.usd, USD('200'))
-  await world.mine(1)
+  await world.mine(CONFIRMATIONS)
 
   await world.jump(13, 2)
   await world.mine(1)

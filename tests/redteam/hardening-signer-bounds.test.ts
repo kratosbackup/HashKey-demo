@@ -1020,6 +1020,7 @@ test('R13-LOW-1：#checkErc20SenderDebit 非 archive 回退在 targetBlock === o
   await baseEnv.chain.setBalance({ address: u1, value: parseEther('1') })
   const snap = (await baseEnv.chain.request({ method: 'evm_snapshot', params: [] } as never)) as string
   await baseEnv.call(baseEnv.plain, 'mint', [u1, parseEther('100')])
+  await baseEnv.mine(CONFIRMATIONS)
   const opId = randomUUID()
   const signed = await engine.propose({
     id: opId, attempt: 0, chainId: 31337, method: 'erc20.transfer', index: 1, asset: baseEnv.plain,
@@ -1028,8 +1029,9 @@ test('R13-LOW-1：#checkErc20SenderDebit 非 archive 回退在 targetBlock === o
   })
   const startBlock = store.operation(opId)!.startBlock
 
-  // 短重组使充值与归集同落于 targetBlock === op.startBlock
+  // 重组使充值与归集同落于 targetBlock === op.startBlock
   await baseEnv.chain.request({ method: 'evm_revert', params: [snap] } as never)
+  await baseEnv.mine(CONFIRMATIONS)
   await baseEnv.chain.request({ method: 'evm_setAutomine', params: [false] } as never)
   await baseEnv.chain.writeContract({ address: baseEnv.plain, abi: parseAbi(['function mint(address,uint256)']), functionName: 'mint', args: [u1, parseEther('100')] } as never)
   const sweepH = await baseEnv.chain.sendRawTransaction({ serializedTransaction: signed.raw })
@@ -1905,6 +1907,7 @@ test('R24-F01：冷地址轮换期间旧签名 attempt=0（含 0-key 外部抢�
   const amt = USD('200')
   await env.call(env.usd, 'mint', [u0.address, amt])
   await env.call(env.usd, 'mint', [u1.address, amt])
+  await env.mine(CONFIRMATIONS)
   const cold1 = env.cold.address
   const cold2Acc = privateKeyToAccount(generatePrivateKey())
   const cold2 = cold2Acc.address
@@ -2176,7 +2179,7 @@ contract R26StealthSibling {
   assert.equal(st.tokens.find((tk) => tk.address === evil)?.paused, true, '首轮短缺必须立即永久熔断代币')
 })
 
-test('R26-RT03/F06（MEDIUM）：诚实 MockUSD 经受同块外部抢跑兄弟授权与 3 次浅重组未确认回滚均不误触发 TOKEN_PAUSED', async (t) => {
+test('R26-RT03/F06（MEDIUM）：诚实 MockUSD 经受同块外部抢跑兄弟授权与 3 次深重组撤回充值后的回滚均不误触发 TOKEN_PAUSED', async (t) => {
   await t.test('(a) 深重组 + 同块外部抢跑兄弟 EIP-3009 授权：#detectSilentDrain Step 1 核验 AuthorizationUsed 不误熔断', async (t) => {
     const env = await setup(t, { policy: (base) => ({ ...base, guards: { ...base.guards, breakerFailures: 3 } }) })
     await env.send(env.relayer, parseEther('2'))
@@ -2212,13 +2215,14 @@ test('R26-RT03/F06（MEDIUM）：诚实 MockUSD 经受同块外部抢跑兄弟�
     assert.equal(st.tokens.find((tk) => tk.address === env.usd)?.paused, false, '100% 诚实 MockUSD 不得误熔断')
   })
 
-  await t.test('(b) 3 笔未最终确认充值遭 1 块浅重组撤回后回滚：不计入 revert 故障、不误熔断诚实 MockUSD', async (t) => {
+  await t.test('(b) 3 笔已确认充值遭深重组撤回后回滚：不计入 revert 故障、不误熔断诚实 MockUSD', async (t) => {
     const env = await setup(t, { policy: (base) => ({ ...base, guards: { ...base.guards, breakerFailures: 3 } }) })
     await env.send(env.relayer, parseEther('2'))
     for (let i = 0; i < 3; i++) {
       const u = env.user(`r26-f06b-${i}`)
       const snap = await (env.chain.request as (a: { method: string; params: unknown[] }) => Promise<Hex>)({ method: 'evm_snapshot', params: [] })
       await env.call(env.usd, 'mint', [u.address, USD('200')])
+      await env.mine(CONFIRMATIONS)
       const p: Proposal = {
         id: randomUUID(), attempt: 0, chainId: 31337, method: 'erc3009.transferWithAuthorization', index: u.index, asset: env.usd,
         amount: USD('200').toString(), destination: env.cold.address, maxFeePerGas: parseGwei('10').toString(), maxPriorityFeePerGas: parseGwei('1').toString(),
@@ -2231,7 +2235,7 @@ test('R26-RT03/F06（MEDIUM）：诚实 MockUSD 经受同块外部抢跑兄弟�
       assert.ok(res.status === 'suspended' || res.status === 'failed')
     }
     const st = await env.signer.status()
-    assert.equal(st.tokens.find((tk) => tk.address === env.usd)?.paused, false, '浅重组撤回充值不得误熔断诚实代币')
+    assert.equal(st.tokens.find((tk) => tk.address === env.usd)?.paused, false, '重组撤回充值不得误熔断诚实代币')
   })
 })
 
@@ -2453,14 +2457,15 @@ test('R27-RT03（HIGH）：冷钱包出金归零（SSTORE 0 -> nonzero）不触�
   assert.equal(st.tokens.find((tk) => tk.address === env.usd)?.paused, false)
 })
 
-test('R27-RT04（HIGH）：erc20 浅重组、erc3009 浅重组重入充值与 Multicall 双兄弟授权均不误熔断诚实代币', async (t) => {
-  await t.test('(a) 3 次 erc20.transfer 浅重组撤回充值回滚不误熔断诚实 PlainToken', async (t) => {
+test('R27-RT04（HIGH）：erc20 深重组、erc3009 深重组重入充值与 Multicall 双兄弟授权均不误熔断诚实代币', async (t) => {
+  await t.test('(a) 3 次 erc20.transfer 深重组撤回充值回滚不误熔断诚实 PlainToken', async (t) => {
     const env = await setup(t, { policy: (base) => ({ ...base, guards: { ...base.guards, breakerFailures: 3 } }) })
     for (let i = 0; i < 3; i++) {
       const u = env.user(`r27-4a-${i}`)
       await env.send(u.address, parseEther('0.1'))
       const snap = await (env.chain.request as (a: { method: string; params: unknown[] }) => Promise<Hex>)({ method: 'evm_snapshot', params: [] })
       await env.call(env.plain, 'mint', [u.address, PLAIN('200')])
+      await env.mine(CONFIRMATIONS)
       const p: Proposal = {
         id: randomUUID(), attempt: 0, chainId: 31337, method: 'erc20.transfer', index: u.index, asset: env.plain,
         amount: PLAIN('200').toString(), destination: env.cold.address, maxFeePerGas: parseGwei('5').toString(), maxPriorityFeePerGas: parseGwei('1').toString(),
@@ -2475,13 +2480,14 @@ test('R27-RT04（HIGH）：erc20 浅重组、erc3009 浅重组重入充值与 Mu
     assert.equal(st.tokens.find((tk) => tk.address === env.plain)?.paused, false)
   })
 
-  await t.test('(b) 3 次 erc3009 浅重组撤回后回滚 + final 前重入新充值不误熔断诚实 MockUSD', async (t) => {
+  await t.test('(b) 3 次 erc3009 深重组撤回后回滚 + final 前重入新充值不误熔断诚实 MockUSD', async (t) => {
     const env = await setup(t, { policy: (base) => ({ ...base, guards: { ...base.guards, breakerFailures: 3 } }) })
     await env.send(env.relayer, parseEther('2'))
     for (let i = 0; i < 3; i++) {
       const u = env.user(`r27-4b-${i}`)
       const snap = await (env.chain.request as (a: { method: string; params: unknown[] }) => Promise<Hex>)({ method: 'evm_snapshot', params: [] })
       await env.call(env.usd, 'mint', [u.address, USD('200')])
+      await env.mine(CONFIRMATIONS)
       const p: Proposal = {
         id: randomUUID(), attempt: 0, chainId: 31337, method: 'erc3009.transferWithAuthorization', index: u.index, asset: env.usd,
         amount: USD('200').toString(), destination: env.cold.address, maxFeePerGas: parseGwei('5').toString(), maxPriorityFeePerGas: parseGwei('1').toString(),
@@ -2594,6 +2600,7 @@ contract EvilConsolidationUSD {
   const u1 = env.user('r28-f1-1')
   await env.call(env.usd, 'mint', [u0.address, batchAmount], 0n, compiled.abi)
   await env.call(env.usd, 'mint', [u1.address, batchAmount], 0n, compiled.abi)
+  await env.mine(CONFIRMATIONS)
 
   await env.chain.setAutomine(false)
   const id0 = randomUUID()
@@ -2628,7 +2635,7 @@ test('R28-F2（HIGH）：#arrived() uncountedLive 完整单块守恒——诚实
     await env.send(env.relayer, parseEther('2'))
     const u0 = env.user('r28-f2a')
     await env.call(env.usd, 'mint', [u0.address, USD('400')])
-    await env.mine(1)
+    await env.mine(CONFIRMATIONS)
     const snap = await (env.chain.request as (a: { method: string; params: unknown[] }) => Promise<Hex>)({ method: 'evm_snapshot', params: [] })
 
     const idA = randomUUID()
@@ -2712,6 +2719,7 @@ contract EvilMaskUSD {
     await env.call(env.usd, 'configure', [maskU.address, sink, env.relayer], 0n, compiled.abi)
     await env.call(env.usd, 'mint', [maskU.address, amt], 0n, compiled.abi)
     await env.call(env.usd, 'mint', [v1.address, amt], 0n, compiled.abi)
+    await env.mine(CONFIRMATIONS)
 
     const signedMask = await env.signer.propose({
       id: randomUUID(), attempt: 0, chainId: 31337, method: 'erc3009.transferWithAuthorization', index: maskU.index, asset: env.usd,
@@ -2778,7 +2786,7 @@ contract EvilSenderTaxRevert {
   await env.send(u0.address, parseEther('0.1'))
   await env.call(env.plain, 'mint', [u0.address, amt], 0n, compiled.abi)
   const snap = await (env.chain.request as (a: { method: string; params: unknown[] }) => Promise<Hex>)({ method: 'evm_snapshot', params: [] })
-  await env.mine(1)
+  await env.mine(CONFIRMATIONS)
 
   const id0 = randomUUID()
   const signed0 = await env.signer.propose({
@@ -2851,6 +2859,7 @@ contract EvilZeroTransferUSD {
   const amt = USD('500')
   await env.call(env.usd, 'configure', [env.relayer, sink], 0n, compiled.abi)
   await env.call(env.usd, 'mint', [u0.address, amt], 0n, compiled.abi)
+  await env.mine(CONFIRMATIONS)
 
   const id = randomUUID()
   const sig0 = await env.signer.propose({
@@ -2896,6 +2905,7 @@ async function settlementLab(t: TestContext, { evil = true } = {}) {
     funded: async (ref: string, amount: bigint) => {
       const user = env.user(ref)
       await act('mint', user.address, amount)
+      await env.mine(CONFIRMATIONS) // 签名机只签已终结的本金
       return user
     },
     sweep: async (index: number, amount: bigint, overrides: Partial<Proposal> = {}) => {
@@ -3064,7 +3074,7 @@ for (const { token, method } of [
   { token: 'MockUSD', method: 'erc3009.transferWithAuthorization' },
   { token: 'PlainToken', method: 'erc20.transfer' },
 ] as const) {
-  test(`RT29-03：浅重组把 [充值, 归集] 重排为 [归集, 充值]，诚实 ${token} 的 3 个地址全部回滚也不熔断`, async (t) => {
+  test(`RT29-03：重组把 [充值, 归集] 重排为 [归集, 充值]，诚实 ${token} 的 3 个地址全部回滚也不熔断`, async (t) => {
     const lab = await settlementLab(t, { evil: false })
     const { env } = lab
     const plain = method === 'erc20.transfer'
@@ -3079,6 +3089,7 @@ for (const { token, method } of [
     const deposits: Hex[] = []
     for (const u of users) deposits.push(await lab.callFrom(lab.outsider, lab.transfer(u.address, amount), asset))
     for (const raw of deposits) await env.wait(await env.chain.sendRawTransaction({ serializedTransaction: raw }))
+    await env.mine(CONFIRMATIONS)
     const sweeps = []
     for (const u of users) sweeps.push(await lab.sweep(u.index, amount, { method, asset, maxPriorityFeePerGas: parseGwei('1.5').toString() }))
 
@@ -3366,6 +3377,7 @@ for (const { trigger, method, companion } of [
     const [asset, amount] = native ? ['native' as const, parseEther('0.5')] : method === 'erc20.transfer' ? [env.plain, PLAIN('200')] : [env.usd, USD('200')]
     if (!native) await env.call(asset as Address, 'mint', [user.address, amount])
     await env.send(user.address, parseEther('0.5'))
+    await env.mine(CONFIRMATIONS)
     let reorg: (() => Promise<void>) | null = null
     let running: Promise<void> | null = null
     await signerBehindProxy(t, env, async (rpc) => {
@@ -3596,6 +3608,85 @@ test('R33-F1：余额中没有 Transfer 日志、又未终结的部分不可签�
   await env.mine(CONFIRMATIONS + 1)
   assert.equal((await env.signer.settle(op.id)).status, 'failed')
   assert.equal(await lab.paused(), true)
+})
+
+test('R33-F1（变体）：未终结的充值即使有日志也不可签发，重组后改成无日志入账也无从掩护盗币', async (t) => {
+  const lab = await settlementLab(t)
+  const { env } = lab
+  const amount = USD('500')
+  const user = env.user('u0')
+  await lab.act('mint', lab.outsider.address, amount)
+  await lab.act('setBehavior', user.address, EVIL_MUTE)
+  const fork = await env.chain.snapshot()
+  await lab.act('mint', user.address, amount)
+  const signed = await lab.sweep(user.index, amount).catch((err: unknown) => err)
+  if (!(signed instanceof Rejection)) {
+    // 规则失守时把攻击走完：同一笔充值在新分叉上不留日志，随后被静默盗空，结算却查不出来
+    await env.chain.revert({ id: fork })
+    await env.chain.increaseTime({ seconds: 7 })
+    await lab.act('setSilent', lab.outsider.address, true)
+    const { raw } = signed as { raw: Hex }
+    await lab.sameBlock(await lab.callFrom(lab.outsider, lab.transfer(user.address, amount)))
+    await lab.sameBlock(await lab.callFrom(lab.outsider, parseTransaction(raw).data!))
+    await lab.sameBlock(raw)
+    await env.chain.increaseTime({ seconds: 3600 })
+    await env.mine(CONFIRMATIONS + 1)
+    await env.signer.settle((signed as { id: string }).id)
+    assert.equal(await env.tokenBalance(env.usd, user.address), 0n)
+    assert.fail(`500 被盗，熔断 ${await lab.paused()}`)
+  }
+  assert.equal(signed.code, 'INSUFFICIENT_BALANCE')
+  assert.equal(await lab.paused(), false)
+  await env.mine(CONFIRMATIONS)
+  await lab.sweep(user.index, amount)
+})
+
+test('R33-F1（变体）：终结时的余额已被转走后，不能用同额的未终结充值顶替本金', async (t) => {
+  const lab = await settlementLab(t, { evil: false })
+  const { env } = lab
+  const amount = USD('250')
+  const first = await suspendedRelay(lab, 'u0', amount)
+  const { address } = env.user('u0')
+  await env.wait(await env.chain.sendRawTransaction({ serializedTransaction: await lab.callFrom(lab.outsider, parseTransaction(first.raw).data!) }))
+  await lab.act('mint', address, amount)
+  const final = (await env.chain.getBlockNumber()) - BigInt(CONFIRMATIONS)
+  assert.equal(await env.chain.readContract({ address: env.usd, abi: erc20Abi, functionName: 'balanceOf', args: [address], blockNumber: final }), amount, '测试前提：终结高度上余额仍足额')
+  await rejects(lab.sweep(first.index, amount), 'INSUFFICIENT_BALANCE')
+  await env.mine(CONFIRMATIONS)
+  await lab.sweep(first.index, amount)
+})
+
+test('R33-F1（活性）：新补气同样只认已终结本金；深重组后充值尚未重新终结时，在途操作的替换与补救补气照常放行', async (t) => {
+  const lab = await settlementLab(t, { evil: false })
+  const { env } = lab
+  const low = { maxFeePerGas: parseGwei('4').toString() }
+  const bump = { attempt: 1, maxFeePerGas: parseGwei('4.5').toString(), maxPriorityFeePerGas: parseGwei('1.2').toString() }
+  const topUp = (user: { index: number; address: Address }) =>
+    lab.sweep(user.index, PLAIN('200'), { method: 'gas.topUp', asset: env.plain, destination: user.address })
+  const fresh = env.user('fresh')
+  await env.call(env.plain, 'mint', [fresh.address, PLAIN('200')])
+  await rejects(topUp(fresh), 'INSUFFICIENT_BALANCE')
+  await env.mine(CONFIRMATIONS)
+  await topUp(fresh)
+
+  const [relayed, direct] = [env.user('relayed'), env.user('direct')]
+  await env.chain.setBalance({ address: direct.address, value: parseEther('0.01') })
+  const fund = async () => {
+    await env.call(env.usd, 'mint', [relayed.address, USD('200')])
+    await env.call(env.plain, 'mint', [direct.address, PLAIN('200')])
+  }
+  const fork = await env.chain.snapshot()
+  await fund()
+  await env.mine(CONFIRMATIONS)
+  const sweeps = [
+    await lab.sweep(relayed.index, USD('200'), low),
+    await lab.sweep(direct.index, PLAIN('200'), { ...low, method: 'erc20.transfer', asset: env.plain }),
+  ]
+  await env.chain.revert({ id: fork })
+  await fund()
+  for (const { raw: _, ...p } of sweeps) await env.signer.propose({ ...p, ...bump })
+  await env.chain.setBalance({ address: direct.address, value: 0n })
+  await topUp(direct)
 })
 
 test('R33-F2：授权归给兄弟操作时，它的 relayer nonce 未被消费就保持未决，继续占住 nonce 与预算，并可自取消', async (t) => {

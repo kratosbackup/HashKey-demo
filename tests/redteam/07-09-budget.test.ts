@@ -100,6 +100,7 @@ test('用例 9：跨 UTC 零点不重置预算；压住签名不广播也不能�
   const world = await createWorld(t, { users: 6, limits: { relayerDailyBudget: '0.0095' } })
   const { env } = world
   for (const { index } of world.users) await world.deposit(index, env.usd, USD('200'))
+  await world.mine(4)
   const bid = { maxFeePerGas: parseGwei('45').toString() }
   await world.jump(23.8, 20)
   assert.equal(new Date(Number((await env.chain.getBlock()).timestamp) * 1000).getUTCHours(), 23)

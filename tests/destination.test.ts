@@ -267,6 +267,7 @@ test('冷地址变更且替换受策略上限/预算阻断时，#track 不重播
     const extraFee = (firstFee * remaining) / aliceBudget - parseGwei('0.05')
     const bob = env.user('bob')
     await env.call(env.usd, 'mint', [bob.address, parseUnits('10', 6)])
+    await env.mine(CONFIRMATIONS)
     const extra: Proposal = {
       id: randomUUID(), attempt: 0, chainId: 31337, method: 'erc3009.transferWithAuthorization', index: bob.index, asset: env.usd,
       amount: parseUnits('10', 6).toString(), destination: env.cold.address,

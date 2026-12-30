@@ -41,7 +41,7 @@ import { transferTypedData } from '../shared/x402.ts'
 import { Clock } from './clock.ts'
 import type { Keystore } from './keystore.ts'
 import { tokenValue, type Policy, type TokenPolicy } from './policy.ts'
-import { authorizationExpiry, authorizationUsed, loggedDeposits, sameAddress, Settler, undeployed } from './settlement.ts'
+import { authorizationExpiry, authorizationUsed, loggedDeposits, sameAddress, Settler } from './settlement.ts'
 import type { FaultKind, Operation, Signature, SignerStore } from './store.ts'
 import { X402Guard } from './x402-guard.ts'
 
@@ -547,7 +547,7 @@ export class SignerEngine {
   }
 
   /** 核对链上余额并构造交易；calldata 只可能来自这里的几个分支。 */
-  async #draft({ snap, p, method, token, existing, source, recipient, nonce, amount, fees, nonceCleanup, cleanupTopUp }: Admitted): Promise<Draft> {
+  async #draft({ snap, p, method, token, existing, source, recipient, nonce, amount, fees, nonceCleanup, cleanupTopUp, remedialFor }: Admitted): Promise<Draft> {
     const { gas } = this.#policy.limits
     const { chain } = snap
     const basis = { authNonce: null, startBlock: Number(snap.number), startBlockHash: snap.hash, startFinalBlock: null, finalBalance: null }
@@ -564,10 +564,11 @@ export class SignerEngine {
       chain, () => chain.readContract({ address: token!.address, abi: erc20Abi, functionName: 'balanceOf', args: [source.address] }), token!.address,
     )
     if (!cleanupTopUp && sourceBalance < amount) throw new Rejection('INSUFFICIENT_BALANCE', '代币余额不足')
+    // 替换与补救沿用原操作签发时核对过的本金：深重组后也必须能继续推进，否则在途操作会被锁死
+    const final = existing || cleanupTopUp || remedialFor ? null : await this.#finalBasis(snap, token!, source.address, sourceBalance, amount)
     if (method === 'gas.topUp') {
-      return { basis: { ...basis, sourceBalance }, account: this.#keys.relayer, call: { to: recipient, value: 0n, data: '0x' }, gasCap: gas.topUp }
+      return { basis: { ...basis, ...final, sourceBalance }, account: this.#keys.relayer, call: { to: recipient, value: 0n, data: '0x' }, gasCap: gas.topUp }
     }
-    const final = existing ? null : await this.#finalBasis(snap, token!, source.address, sourceBalance)
     if (method === 'erc20.transfer') {
       return { basis: { ...basis, ...final, sourceBalance }, account: source, call: transferCall(token!, recipient, amount), gasCap: gas.erc20 }
     }
@@ -595,20 +596,23 @@ export class SignerEngine {
   /**
    * 已终结区块上的余额。签发所在的区块若被重组，结算时的守恒核对只能从这里起算；
    * 而到那时标准全节点往往已裁剪这段状态，所以签发时就读出来一并落盘。
-   * 当前余额必须能由它加上有日志的入账解释：否则那部分余额在结算时不可见，被静默盗走也查不出来。
+   * 只签已终结的本金：扣掉未终结的入账后仍须足额，且这部分不得多于终结时的余额（多出的没有日志可查）。
+   * 未终结的入账可能被重组撤回，再由代币不留日志地补上，届时被静默盗走也查不出来。
    */
-  async #finalBasis(snap: Snapshot, token: TokenPolicy, owner: Address, balance: bigint): Promise<Pick<Basis, 'startFinalBlock' | 'finalBalance'>> {
-    const startFinalBlock = Math.max(0, Math.min(Number(snap.number), await finalHeight(this.#client, this.#policy.finality)))
+  async #finalBasis(snap: Snapshot, token: TokenPolicy, owner: Address, balance: bigint, amount: bigint): Promise<Pick<Basis, 'startFinalBlock' | 'finalBalance'>> {
+    const unfinalized = () => new Rejection('INSUFFICIENT_BALANCE', '已终结的代币余额不足，等充值终结后再归集')
+    const startFinalBlock = Math.min(Number(snap.number), await finalHeight(this.#client, this.#policy.finality))
+    if (startFinalBlock < 0) throw unfinalized()
     const blockNumber = BigInt(startFinalBlock)
-    const finalBalance = await undeployed(this.#client, token.address, blockNumber) ? 0n : await this.#client.readContract({
+    const finalBalance = await this.#client.readContract({
       address: token.address, abi: erc20Abi, functionName: 'balanceOf', args: [owner], blockNumber,
     }).catch((err: unknown) => {
       if (isTransportError(err)) throw err
       return null
     })
-    if (finalBalance === null || finalBalance + (await loggedDeposits(this.#client, token.address, owner, blockNumber + 1n, snap.number)) < balance) {
-      throw new Rejection('INSUFFICIENT_BALANCE', '余额中有尚未终结、也没有 Transfer 日志可查的部分，等它终结后再归集')
-    }
+    if (finalBalance === null) throw unfinalized()
+    const settled = balance - (await loggedDeposits(this.#client, token.address, owner, blockNumber + 1n, snap.number))
+    if (settled < amount || settled > finalBalance) throw unfinalized()
     return { startFinalBlock, finalBalance }
   }
 
