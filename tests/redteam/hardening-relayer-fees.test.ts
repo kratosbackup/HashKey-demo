@@ -6,7 +6,7 @@ import { type AddressInfo } from 'node:net'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { createWalletClient, encodeFunctionData, getAddress, http, keccak256, parseAbi, parseEther, parseGwei, parseTransaction, parseUnits, type Hex } from 'viem'
+import { createWalletClient, encodeFunctionData, getAddress, http, keccak256, parseAbi, parseEther, parseGwei, parseTransaction, parseUnits, toHex, type Address, type Hex } from 'viem'
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
 import { foundry } from 'viem/chains'
 import { bump, Dispatcher } from '../../src/agent/dispatcher.ts'
@@ -18,14 +18,15 @@ import type { Observation } from '../../src/agent/types.ts'
 import { Scanner } from '../../src/online/scanner.ts'
 import { Sources } from '../../src/online/sources.ts'
 import { Sweeper } from '../../src/online/sweeper.ts'
+import * as chainHelpers from '../../src/shared/chain.ts'
 import { OP_GAS_PRICE_ORACLE, rollupFee, type Fees } from '../../src/shared/chain.ts'
 import { checkFees, computeInitialFees, buildReplacement, computeReplacementFees, isObjectiveEmergency, maxStep, minBump, type FeePolicy, type Market, type Previous } from '../../src/shared/fees.ts'
 import { listenLocal, readJson } from '../../src/shared/http.ts'
 import { Rejection, type Proposal } from '../../src/shared/protocol.ts'
 import { referencePolicy } from '../../src/sim/world.ts'
-import { CONFIRMATIONS, Mode, setup, tokenAbi } from '../harness.ts'
+import { CONFIRMATIONS, heightOf, Mode, setup, tokenAbi } from '../harness.ts'
 import { agentWith, broadcast, createWorld, paused, PLAIN, rejects, relay, round, USD } from './support.ts'
-import { BYTE_LENGTH_ORACLE_SOL, compileSolidity } from './hardening-helpers.ts'
+import { BYTE_LENGTH_ORACLE_SOL, compileSolidity, signerBehindProxy } from './hardening-helpers.ts'
 
 test('HIGH-2：Mempool 抢跑后发起 attempt=1 路由至 21k 自取消疏通 relayer nonce（绝不误熔断健康 MockUSD），消费后 attempt=2 返回 NONCE_CONSUMED', async (t) => {
   const world = await createWorld(t, { users: 4 })
@@ -2746,4 +2747,116 @@ test('R31-F4：清理交易因冷却等余额以外的原因被拒时，Sweeper 
   const last = env.store.operations().at(-1)!
   assert.deepEqual([last.method, last.status, last.error], ['native.transfer', 'failed', 'COOLDOWN'])
   assert.ok(!env.store.operations().some((o) => o.method === 'gas.topUp'))
+})
+
+// ---- R32 ----
+
+const OPERATOR_FEES = {
+  Isthmus: { scalar: 5_000_000n, constant: 500_000_000_000_000n, fee: (gas: bigint) => gas * 5n + 500_000_000_000_000n, extra: {} },
+  Jovian: { scalar: 50_000n, constant: 400_000_000_000_000n, fee: (gas: bigint) => gas * 5_000_000n + 400_000_000_000_000n, extra: { daFootprintGasScalar: '0x190' } },
+}
+const L1_FEE = 100_000_000_000_000n
+
+for (const [fork, { scalar, constant, fee, extra }] of Object.entries(OPERATOR_FEES)) {
+  const fields = { l1Fee: toHex(L1_FEE), operatorFeeScalar: toHex(scalar), operatorFeeConstant: toHex(constant), ...extra }
+
+  test(`R32-F2：OP Stack ${fork} 的 operator fee 计入结算对账与账本，诚实归集不误判失败、后续充值不被隔离`, async (t) => {
+    const env = await setup(t)
+    const { runtime } = compileSolidity(`pragma solidity ^0.8.20;
+contract FlatOracle {
+    function getL1Fee(bytes calldata) external pure returns (uint256) { return 0.0001 ether; }
+    function getOperatorFee(uint256) external pure returns (uint256) { return 0.0006 ether; }
+}`, 'FlatOracle')
+    await env.chain.setCode({ address: OP_GAS_PRICE_ORACLE, bytecode: runtime })
+    await env.send(env.relayer, parseEther('1'))
+
+    // Anvil 不收这两项费用：由代理写进回执，并从付款人的余额里扣掉
+    const charged = new Map<string, { from: Address; block: bigint; fee: bigint }>()
+    const charge = async (hash: Hex) => {
+      const { from, blockNumber, gasUsed } = await env.chain.getTransactionReceipt({ hash })
+      charged.set(hash, { from, block: blockNumber, fee: L1_FEE + fee(gasUsed) })
+    }
+    const balanceAt = async (address: Address, height: bigint) => [...charged.values()]
+      .filter((c) => c.from.toLowerCase() === address.toLowerCase() && c.block <= height)
+      .reduce((balance, c) => balance - c.fee, await env.chain.getBalance({ address, blockNumber: height }))
+    const url = await signerBehindProxy(t, env, async (method, params) => {
+      if (method === 'eth_getBalance') {
+        const height = (await heightOf(env.chain, params[1])) ?? (await env.chain.getBlockNumber())
+        return { result: toHex(await balanceAt(params[0] as Address, height)) }
+      }
+      if (method === 'eth_getTransactionReceipt' && charged.has(params[0] as string)) {
+        return { result: { ...(await env.chain.request({ method, params } as never) as object), ...fields } }
+      }
+    })
+
+    const [alice, bob] = [env.user('alice'), env.user('bob')]
+    await env.send(alice.address, parseEther('1'))
+    await env.send(env.cold.address, parseEther('1'))
+    const p: Proposal = {
+      id: randomUUID(), attempt: 0, chainId: 31337, method: 'native.transfer', index: alice.index, asset: 'native',
+      amount: parseEther('0.5').toString(), destination: env.cold.address,
+      maxFeePerGas: parseGwei('5').toString(), maxPriorityFeePerGas: parseGwei('1').toString(),
+    }
+    const { raw } = await env.signer.propose(p)
+    const coldOut = await env.cold.signTransaction({
+      type: 'eip1559', chainId: 31337, nonce: 0, to: privateKeyToAccount(generatePrivateKey()).address, value: parseEther('0.1'),
+      gas: 21_000n, maxFeePerGas: parseGwei('5'), maxPriorityFeePerGas: parseGwei('1'),
+    })
+    await env.chain.setAutomine(false)
+    const hashes = [await env.chain.sendRawTransaction({ serializedTransaction: raw }), await env.chain.sendRawTransaction({ serializedTransaction: coldOut })]
+    await env.mine(1)
+    await env.chain.setAutomine(true)
+    for (const hash of hashes) await charge(hash)
+    await env.mine(CONFIRMATIONS)
+    assert.equal((await env.signer.settle(p.id)).status, 'settled')
+
+    await env.send(bob.address, parseEther('0.5'))
+    await env.mine(CONFIRMATIONS)
+    const service = await env.online({ rpcUrls: [url] })
+    await service.tick()
+    const op = env.store.operations('open').find((o) => o.index === bob.index)!
+    await charge(env.store.attempts(op.id).at(-1)!.hash!)
+    await env.send(bob.address, parseEther('0.1'))
+    await env.mine(CONFIRMATIONS)
+    await service.tick()
+    for (const user of [alice, bob]) {
+      assert.equal(env.store.balance(user.index, 'native'), await balanceAt(user.address, BigInt(env.store.cursor()!.number)), 'INV-4：账本与链上逐 wei 一致')
+      assert.equal(env.store.heldBalance(user.index, 'native', 'deficit'), 0n)
+    }
+  })
+
+  test(`R32-F2：${fork} 回执的附加费用换算；存款类交易与其他链为 0`, () => {
+    const total = (receipt: object) => chainHelpers.receiptRollupFee({ gasUsed: 21_000n, type: 'eip1559', ...receipt } as never)
+    assert.equal(total(fields), L1_FEE + fee(21_000n))
+    assert.equal(total({ l1Fee: fields.l1Fee }), L1_FEE)
+    assert.equal(total({ ...fields, type: '0x7e' }), 0n)
+    assert.equal(total({}), 0n)
+  })
+}
+
+test('R32-F5：清理交易付不起最低手续费时报余额不足而不是预演失败，刚好付得起就放行', async (t) => {
+  const env = await setup(t, { policy: (base) => referencePolicy(base, { guards: { cooldownSeconds: 0 } }) })
+  const user = env.user('u0')
+  await env.mine(CONFIRMATIONS)
+  const snapshot = await env.chain.snapshot()
+  await env.call(env.plain, 'mint', [user.address, PLAIN('200')])
+  await env.send(user.address, parseEther('0.01'))
+  const base = {
+    attempt: 0, chainId: 31337, index: user.index, destination: env.cold.address,
+    maxFeePerGas: parseGwei('5').toString(), maxPriorityFeePerGas: parseGwei('1').toString(),
+  }
+  const sweep: Proposal = { ...base, id: randomUUID(), method: 'erc20.transfer', asset: env.plain, amount: PLAIN('200').toString() }
+  await env.signer.propose(sweep)
+  await env.chain.revert({ id: snapshot })
+  await env.mine(CONFIRMATIONS + 1)
+  assert.equal((await env.signer.settle(sweep.id)).status, 'suspended')
+
+  const cleanup = (): Proposal => ({ ...base, id: randomUUID(), method: 'native.transfer', asset: 'native', amount: '0' })
+  const cost = 21_000n * parseGwei('5')
+  for (const value of [0n, 1n, cost - 1n]) {
+    await env.chain.setBalance({ address: user.address, value })
+    await rejects(env.signer.propose(cleanup()), 'INSUFFICIENT_BALANCE')
+  }
+  await env.chain.setBalance({ address: user.address, value: cost })
+  assert.equal(parseTransaction((await env.signer.propose(cleanup())).raw).value ?? 0n, 0n)
 })

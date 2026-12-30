@@ -11,7 +11,7 @@ import {
   type TransactionReceipt,
 } from 'viem'
 import {
-  eip3009Abi, erc20Abi, finalHeight, isCanonical, isContractFault, isTransportError, mapLimit, pinnedTo, type Client,
+  eip3009Abi, erc20Abi, finalHeight, isCanonical, isContractFault, isTransportError, mapLimit, pinnedTo, receiptRollupFee, type Client,
 } from '../shared/chain.ts'
 import { alert, errorMessage, log } from '../shared/log.ts'
 import type { Settlement } from '../shared/protocol.ts'
@@ -277,8 +277,7 @@ export class Settler {
       }
       if (sameAddress(tx.from, target)) {
         const r = (await this.#receipt(tx.hash))!
-        const l1Fee = BigInt((r as { l1Fee?: Hex }).l1Fee ?? 0)
-        outflow += r.gasUsed * r.effectiveGasPrice + l1Fee + (r.status === 'success' ? tx.value : 0n)
+        outflow += r.gasUsed * r.effectiveGasPrice + receiptRollupFee(r) + (r.status === 'success' ? tx.value : 0n)
       }
     }
     return now - was + outflow >= expected
@@ -523,20 +522,24 @@ export class Settler {
 
   /**
    * 守恒核对的期初余额。签发时所在的区块若已不在主链（或高于核对区间），落盘的余额属于被孤立的分叉，
-   * 必须退回重组前的安全祖先块；读不到历史时保留原始错误，由 #view 区分合约故障与节点裁剪。
+   * 必须退回签发时就已终结的区块：未终结的重组可以远深于 confirmations，退得不够会把盗币之后的余额当成期初。
+   * 链上读不到历史时改用签发时落盘的同高度余额；没有可用的落盘值则保留原始错误，由 #view 区分合约故障与节点裁剪。
    */
   async #baseline(op: Operation, token: Address, upTo: number): Promise<{ block: number; balance: bigint }> {
     const from = this.#from(op)
     const reorged = upTo < op.startBlock
       || !op.startBlockHash
       || lower((await this.#client.getBlock({ blockNumber: BigInt(op.startBlock) })).hash) !== lower(op.startBlockHash)
-    const block = reorged ? Math.max(0, Math.min(op.startBlock, upTo) - this.#policy.finality.confirmations) : op.startBlock
+    const recorded = reorged
+      ? { block: op.startFinalBlock ?? Math.max(0, op.startBlock - this.#policy.finality.confirmations), balance: op.finalBalance }
+      : { block: op.startBlock, balance: op.sourceBalance < op.amount ? null : op.sourceBalance }
+    const block = Math.min(recorded.block, upTo)
     if (await this.#undeployed(token, BigInt(block))) return { block, balance: 0n }
     try {
       return { block, balance: await this.#balance(token, from, BigInt(block)) }
     } catch (err) {
-      if (err instanceof TokenFault || isTransportError(err) || reorged || op.sourceBalance < op.amount) throw err
-      return { block, balance: op.sourceBalance }
+      if (err instanceof TokenFault || isTransportError(err) || recorded.balance === null || block !== recorded.block) throw err
+      return { block, balance: recorded.balance }
     }
   }
 
@@ -635,10 +638,10 @@ export class Settler {
         const delivery = await this.#match(other, this.#store.signatures(other.id), receipt)
         if (!delivery) continue
         await this.#settled(other, delivery)
-        await this.#requireAnchor()
-        if (other.status !== 'settled') this.#store.conclude(other.id, 'settled', receipt.transactionHash, await this.#clock.now())
         await this.#verifySenderConservation(other, final, delivery)
         await this.#verifySenderConservation(op, final)
+        await this.#requireAnchor()
+        if (other.status !== 'settled') this.#store.conclude(other.id, 'settled', receipt.transactionHash, await this.#clock.now())
         return claimed
       }
       await this.#shortfall(op, `not-received:${op.id}`, '交易成功但收款地址没有收到对应金额', { hash: receipt.transactionHash })

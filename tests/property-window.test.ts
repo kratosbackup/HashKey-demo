@@ -30,8 +30,9 @@ for (const seed of seeds(2)) {
     await world.mine(4)
     const held: { id: string; raw: Hex }[] = []
     const sent: string[] = []
+    const signed: Hex[] = []
     const codes = new Map<string, number>()
-    let [hour, signedCount] = [0, 0]
+    let hour = 0
 
     for (let step = 0; step < STEPS; step++) {
       switch (random.weighted({ sign: 45, release: 16, settle: 18, jump: 20, restart: 1 })) {
@@ -45,8 +46,9 @@ for (const seed of seeds(2)) {
             maxFeePerGas: parseGwei(String(random.int(20, 50))).toString(), maxPriorityFeePerGas: parseGwei('1.8').toString(),
           }
           try {
-            held.push({ id: p.id, raw: (await env.signer.propose(p)).raw })
-            signedCount++
+            const { raw } = await env.signer.propose(p)
+            held.push({ id: p.id, raw })
+            signed.push(raw)
           } catch (err) {
             if (!(err instanceof Rejection)) throw err
             codes.set(err.code, (codes.get(err.code) ?? 0) + 1)
@@ -77,6 +79,12 @@ for (const seed of seeds(2)) {
       }
     }
 
+    // 收尾：降价并重播全部签名。放出时出价不足的会被节点拒收，但攻击者手里的签名不会消失
+    world.baseFeeGwei = 1
+    await world.mine(1)
+    for (const raw of signed) await env.chain.sendRawTransaction({ serializedTransaction: raw }).catch(() => {})
+    await world.mine(4)
+
     const spends: { at: number; relayer: bigint; sweep: bigint }[] = []
     const users = new Set(world.users.map((u) => u.address.toLowerCase()))
     const head = await env.chain.getBlockNumber()
@@ -97,6 +105,6 @@ for (const seed of seeds(2)) {
       assert.ok(total('sweep') <= parseEther(BUDGET.sweep), `INV-9：充值地址 24 小时手续费 ${total('sweep')}`)
     }
     assert.ok(spends.length > 2 && codes.has('BUDGET_EXCEEDED'), `覆盖不足：上链 ${spends.length}，拒绝 ${JSON.stringify([...codes])}`)
-    t.diagnostic(`签名 ${signedCount} 笔，上链 ${spends.length} 笔，模拟 ${hour} 小时，拒绝 ${JSON.stringify(Object.fromEntries(codes))}`)
+    t.diagnostic(`签名 ${signed.length} 笔，上链 ${spends.length} 笔，模拟 ${hour} 小时，拒绝 ${JSON.stringify(Object.fromEntries(codes))}`)
   })
 }

@@ -56,8 +56,12 @@ export class PaidFeed {
         alert('x402-undelivered', '已付款授权但没有得到内容，不会重新付款', { id, url: this.#url, status: paid.status })
         return ''
       }
-      await this.#signer.x402Delivered(id)
-      return (this.#last = paid.body)
+      this.#last = paid.body
+      // 内容已经买到，登记失败不影响使用
+      await this.#signer.x402Delivered(id).catch((err: unknown) => {
+        alert('x402-delivered', '已收到付费内容，但交付登记失败', { id, url: this.#url, error: errorMessage(err) })
+      })
+      return paid.body
     } catch (err) {
       alert('x402-feed', '付费数据源不可用', { url: this.#url, error: errorMessage(err) })
       return ''

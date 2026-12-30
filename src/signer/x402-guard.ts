@@ -62,7 +62,7 @@ export class X402Guard {
       dailyBudget: x402.dailyBudget.toString(),
       charged: sum(this.#store.x402Charged(now - DAY_MS)).toString(),
       resources: x402.resources.map((r) => ({
-        method: r.method, url: r.url, payTo: r.payTo, suspended: this.#store.x402Undelivered(keyOf(r)) >= x402.maxUndelivered,
+        method: r.method, url: r.url, payTo: r.payTo, suspended: this.#overdue(keyOf(r), now),
       })),
     }
   }
@@ -99,10 +99,10 @@ export class X402Guard {
 
     const recent = this.#store.x402Latest(keyOf(resource))
     if (recent?.status === 'open') throw new Rejection('PAYMENT_PENDING', '该资源的上一笔付款尚无结论，不会再签新的授权')
-    if (this.#store.x402Undelivered(keyOf(resource)) >= x402.maxUndelivered) {
-      throw new Rejection('RESOURCE_SUSPENDED', '该资源多次收款而未交付，等待人工排查')
-    }
-    if (recent && now - recent.signedAt < x402.cooldownSeconds * 1000) throw new Rejection('COOLDOWN', '该资源仍在付款冷却期内')
+    // 冷却期已过还要再买，说明调用方已放弃上一笔，不必再等它的交付窗口
+    const cooling = recent !== undefined && now - recent.signedAt < x402.cooldownSeconds * 1000
+    this.#requireNotSuspended(keyOf(resource), now, !cooling)
+    if (cooling) throw new Rejection('COOLDOWN', '该资源仍在付款冷却期内')
 
     const amount = BigInt(accepted.amount)
     if (sum(this.#store.x402Charged(now - DAY_MS)) + amount > x402.dailyBudget) {
@@ -163,15 +163,11 @@ export class X402Guard {
   async delivered(id: string): Promise<void> {
     const x402 = this.#policy.x402
     if (!x402) throw new Rejection('X402_DISABLED', '策略未启用 x402 付款')
-    const existing = this.#store.x402Payment(id)
-    if (!existing) throw new Rejection('UNKNOWN_OPERATION', '没有该付款的签名记录')
+    const resource = this.#store.x402Payment(id)?.resource
+    if (resource === undefined) throw new Rejection('UNKNOWN_OPERATION', '没有该付款的签名记录')
     const now = await this.#clock.now()
-    for (const open of this.#store.x402Open()) if (open.id !== id) await this.#refresh(open, now)
-    // 必须在刷新这一笔之前判定：刚结算、正在宣告已交付的付款不能算进未交付；而早已计入的付款不能反过来远程解除暂停
-    if (this.#store.x402Undelivered(existing.resource) >= x402.maxUndelivered) {
-      throw new Rejection('RESOURCE_SUSPENDED', '该资源已因多次收款未交付被暂停，需离线手工 reset-x402 恢复')
-    }
-    if (existing.status === 'open') await this.#refresh(existing, now, true)
+    for (const open of this.#store.x402Open()) if (open.resource === resource) await this.#refresh(open, now)
+    this.#requireNotSuspended(resource, now)
     const payment = this.#store.x402Payment(id)!
     if (payment.status === 'expired') {
       throw new Rejection('UNKNOWN_OPERATION', '已过期的未付款记录不能标记为已交付')
@@ -180,16 +176,34 @@ export class X402Guard {
     if (!this.#store.x402Delivered(id)) throw new Rejection('UNKNOWN_OPERATION', '没有该付款的签名记录')
   }
 
-  async #refresh(payment: X402Payment, now: number, delivered = false): Promise<void> {
+  /**
+   * 未交付次数是否已达上限。最近一笔可能刚在链上结算、响应还在路上，授权失效之前不算数：
+   * 任何请求都可能先一步把它记成已结算，不能因此把正在交付的资源当成违约。
+   */
+  #overdue(resource: string, now: number, abandoned = false): boolean {
+    if (this.#store.x402Suspended(resource)) return true
+    const latest = this.#store.x402Latest(resource)
+    const delivering = !abandoned && latest?.status === 'settled' && latest.delivered === 0 && now < latest.validBefore * 1000
+    return this.#store.x402Undelivered(resource) - (delivering ? 1 : 0) >= this.#policy.x402!.maxUndelivered
+  }
+
+  /** R35。暂停一经认定就落盘，之后的交付声明不能解除它。 */
+  #requireNotSuspended(resource: string, now: number, abandoned = false): void {
+    if (!this.#overdue(resource, now, abandoned)) return
+    if (this.#store.suspendX402(resource, now)) {
+      alert(`x402-suspended:${resource}`, '资源多次收款而未交付，已停止向它付款', { resource })
+    }
+    throw new Rejection('RESOURCE_SUSPENDED', '该资源多次收款而未交付，已暂停付款，需离线手工 reset-x402 恢复')
+  }
+
+  /** 只更新链上事实，不判定资源是否违约。 */
+  async #refresh(payment: X402Payment, now: number): Promise<void> {
     const final = await finalHeight(this.#client, this.#policy.finality)
     if (final < 0) return
     const token = this.#policy.x402!.asset
     const blockNumber = BigInt(final)
     if (await this.#used(token, payment.nonce, blockNumber)) {
       this.#store.concludeX402(payment.id, 'settled', await this.#settlementHash(token, payment, blockNumber), now)
-      if (!delivered && this.#store.x402Undelivered(payment.resource) >= this.#policy.x402!.maxUndelivered) {
-        alert(`x402-suspended:${payment.resource}`, '资源多次收款而未交付，已停止向它付款', { resource: payment.resource })
-      }
       return
     }
     // 只有最终区块的时间也越过有效期，这份授权才永远不可能再上链

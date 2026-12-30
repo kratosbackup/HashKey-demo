@@ -12,6 +12,7 @@ import {
 import {
   eip3009Abi,
   erc20Abi,
+  finalHeight,
   isCanonical,
   isContractFault,
   isTransportError,
@@ -59,12 +60,16 @@ interface Cold { address: Address; nonce: number }
 interface Call { to: Address; value: bigint; data: Hex }
 
 /** 签发时的链上基准，结算时用来核对充值地址守恒。 */
-interface Basis { authNonce: Hex | null; sourceBalance: bigint; startBlock: number; startBlockHash: Hash | null }
+type Basis = Pick<Operation, 'authNonce' | 'sourceBalance' | 'startBlock' | 'startBlockHash' | 'startFinalBlock' | 'finalBalance'>
 
-interface Draft extends Basis { account: LocalAccount; call: Call; gasCap: bigint }
+/** 一笔操作占用的未核实敞口。 */
+type Exposure = Pick<Operation, 'method' | 'sender' | 'nonce' | 'authNonce' | 'amount'>
+
+interface Draft { basis: Basis; account: LocalAccount; call: Call; gasCap: bigint }
 
 /** 一份可以签名的交易。 */
-interface Plan extends Basis {
+interface Plan {
+  basis: Basis
   account: LocalAccount
   call: Call
   gas: bigint
@@ -353,12 +358,11 @@ export class SignerEngine {
     if (this.#store.claimedByOther(p.id, hash)) {
       throw new Rejection('DUPLICATE_TRANSACTION', '完全相同的交易已由另一个操作签出，请继续那个操作或调整费用')
     }
-    const { authNonce, sourceBalance, startBlock, startBlockHash } = plan
     const operation: Operation = existing
       ? { ...existing, topUp, budget, fee, signedAt: now }
       : {
-          id: p.id, method, index: p.index, asset: p.asset, amount, sender, nonce, authNonce, startBlock, startBlockHash,
-          status: 'open', topUp, budget, fee, sourceBalance, signedAt: now, openedAt: now,
+          ...plan.basis, id: p.id, method, index: p.index, asset: p.asset, amount, sender, nonce,
+          status: 'open', topUp, budget, fee, signedAt: now, openedAt: now,
         }
     crashpoint('signer:before-persist')
     this.#store.recordSignature(operation, {
@@ -496,19 +500,18 @@ export class SignerEngine {
   async #cancelPlan(chain: Client, existing: Operation, nonce: number, fees: Fees): Promise<Plan> {
     const recipient = this.#keys.relayer.address
     const call: Call = { to: recipient, value: 0n, data: '0x' }
-    const { authNonce, sourceBalance, startBlock, startBlockHash = null } = existing
     return {
-      account: this.#keys.relayer, call, gas: CANCEL_GAS, recipient, cost: await this.#cost(chain, call, nonce, CANCEL_GAS, fees),
-      topUp: 0n, sent: 0n, authNonce, sourceBalance, startBlock, startBlockHash,
+      basis: existing, account: this.#keys.relayer, call, gas: CANCEL_GAS, recipient,
+      cost: await this.#cost(chain, call, nonce, CANCEL_GAS, fees), topUp: 0n, sent: 0n,
     }
   }
 
   async #transferPlan(a: Admitted, rescue: { emergency: boolean; coldMoved: boolean }): Promise<Plan> {
     const { snap: { chain }, p, method, token, source, recipient, cold, sender, nonce, amount, fees, nonceCleanup, cleanupTopUp } = a
     const draft = await this.#draft(a)
-    const { call } = draft
+    const { basis, account, call } = draft
     const callsToken = call.data !== '0x'
-    if (callsToken) this.#checkExposure(p, token!, method, sender, nonce)
+    if (callsToken) this.#checkExposure(p, token!, { method, sender, nonce, amount, authNonce: basis.authNonce })
     const gas = await this.#estimate(chain, sender, call, draft.gasCap, callsToken ? recipient : undefined)
     if (callsToken) await this.#checkEffect(chain, sender, token!, source.address, recipient, amount, call, gas)
 
@@ -521,8 +524,8 @@ export class SignerEngine {
     let sent = method === 'gas.topUp' ? topUp : amount
     if (method === 'native.transfer') {
       if (nonceCleanup) {
-        if (draft.sourceBalance < cost) throw new Rejection('INSUFFICIENT_BALANCE', '余额不足以支付 nonce 清理交易手续费')
-        sent = amount > cost ? minBigInt(amount, draft.sourceBalance) - cost : 0n
+        if (basis.sourceBalance < cost) throw new Rejection('INSUFFICIENT_BALANCE', '余额不足以支付 nonce 清理交易手续费')
+        sent = amount > cost ? minBigInt(amount, basis.sourceBalance) - cost : 0n
       } else {
         sent = amount - cost
         // 紧急替换只要付得起手续费就放行：坚持最小额会让旧签名永远占住 nonce，或流向已轮换的冷地址
@@ -539,20 +542,20 @@ export class SignerEngine {
     if (method === 'erc20.transfer' && (await chain.getBalance({ address: source.address })) < cost) {
       throw new Rejection('NEEDS_GAS', '充值地址的原生币不足以支付手续费')
     }
-    const { account, authNonce, sourceBalance, startBlock, startBlockHash } = draft
-    return { account, call, gas, recipient, cost, topUp, sent, authNonce, sourceBalance, startBlock, startBlockHash }
+    return { basis, account, call, gas, recipient, cost, topUp, sent }
   }
 
   /** 核对链上余额并构造交易；calldata 只可能来自这里的几个分支。 */
-  async #draft({ snap, p, method, token, existing, source, recipient, amount, nonceCleanup, cleanupTopUp }: Admitted): Promise<Draft> {
+  async #draft({ snap, p, method, token, existing, source, recipient, amount, fees, nonceCleanup, cleanupTopUp }: Admitted): Promise<Draft> {
     const { gas } = this.#policy.limits
     const { chain } = snap
-    const basis = { authNonce: null, startBlock: Number(snap.number), startBlockHash: snap.hash }
+    const basis = { authNonce: null, startBlock: Number(snap.number), startBlockHash: snap.hash, startFinalBlock: null, finalBalance: null }
     if (method === 'native.transfer') {
       const sourceBalance = await chain.getBalance({ address: source.address })
-      if (!nonceCleanup && sourceBalance < amount) throw new Rejection('INSUFFICIENT_BALANCE', '原生币余额不足')
+      // 清理交易连最低手续费都付不起时，必须在预演之前就报余额不足：提案方据此改走补气
+      if (sourceBalance < (nonceCleanup ? CANCEL_GAS * fees.maxFeePerGas : amount)) throw new Rejection('INSUFFICIENT_BALANCE', '原生币余额不足')
       // 手续费从余额里扣，估算阶段用 1 wei
-      return { ...basis, account: source, call: { to: recipient, value: 1n, data: '0x' }, gasCap: gas.native, sourceBalance }
+      return { basis: { ...basis, sourceBalance }, account: source, call: { to: recipient, value: amount === 0n ? 0n : 1n, data: '0x' }, gasCap: gas.native }
     }
 
     const sourceBalance = await this.#read(
@@ -560,10 +563,11 @@ export class SignerEngine {
     )
     if (!cleanupTopUp && sourceBalance < amount) throw new Rejection('INSUFFICIENT_BALANCE', '代币余额不足')
     if (method === 'gas.topUp') {
-      return { ...basis, account: this.#keys.relayer, call: { to: recipient, value: 0n, data: '0x' }, gasCap: gas.topUp, sourceBalance }
+      return { basis: { ...basis, sourceBalance }, account: this.#keys.relayer, call: { to: recipient, value: 0n, data: '0x' }, gasCap: gas.topUp }
     }
+    const final = existing ? null : await this.#finalBasis(snap, token!, source.address)
     if (method === 'erc20.transfer') {
-      return { ...basis, account: source, call: transferCall(token!, recipient, amount), gasCap: gas.erc20, sourceBalance }
+      return { basis: { ...basis, ...final, sourceBalance }, account: source, call: transferCall(token!, recipient, amount), gasCap: gas.erc20 }
     }
 
     const authNonce = existing?.authNonce ?? (await this.#authorizationNonce(chain, token!, source.address, p))
@@ -581,7 +585,24 @@ export class SignerEngine {
         27 + signature.yParity, signature.r, signature.s,
       ],
     })
-    return { ...basis, authNonce, account: this.#keys.relayer, call: { to: token!.address, value: 0n, data }, gasCap: gas.eip3009, sourceBalance }
+    return {
+      basis: { ...basis, ...final, authNonce, sourceBalance }, account: this.#keys.relayer, call: { to: token!.address, value: 0n, data }, gasCap: gas.eip3009,
+    }
+  }
+
+  /**
+   * 已终结区块上的余额。签发所在的区块若被重组，结算时的守恒核对只能从这里起算；
+   * 而到那时标准全节点往往已裁剪这段状态，所以签发时就读出来一并落盘。
+   */
+  async #finalBasis(snap: Snapshot, token: TokenPolicy, owner: Address): Promise<Pick<Basis, 'startFinalBlock' | 'finalBalance'>> {
+    const startFinalBlock = Math.max(0, Math.min(Number(snap.number), await finalHeight(this.#client, this.#policy.finality)))
+    const finalBalance = await this.#client.readContract({
+      address: token.address, abi: erc20Abi, functionName: 'balanceOf', args: [owner], blockNumber: BigInt(startFinalBlock),
+    }).catch((err: unknown) => {
+      if (isTransportError(err)) throw err
+      return null // 尚未部署、合约故障或历史不可用：留给结算时重读并归因
+    })
+    return { startFinalBlock, finalBalance }
   }
 
   /**
@@ -640,29 +661,24 @@ export class SignerEngine {
 
   // ---- 敞口与预算 ----
 
-  /** 未核实敞口：同一地址同一 nonce 的 erc20.transfer 链上严格互斥，按最大值计；其余累加。 */
-  #unverifiedExposure(asset: Address, excludeId?: string, extra?: Pick<Operation, 'method' | 'sender' | 'nonce' | 'amount'>): bigint {
-    const live = this.#store.liveOperations().filter((o) => o.id !== excludeId && o.asset === asset)
+  /** 未核实敞口：共用授权 nonce 的 EIP-3009 操作、共用交易 nonce 的 erc20.transfer，链上都至多执行一笔，按最大值计；其余累加。 */
+  #unverifiedExposure(asset: Address, excludeId?: string, extra?: Exposure): bigint {
+    const live: Exposure[] = this.#store.liveOperations().filter((o) => o.id !== excludeId && o.asset === asset)
     const exclusive = new Map<string, bigint>()
-    let total = 0n
-    for (const { method, sender, nonce, amount } of extra ? [...live, extra] : live) {
+    for (const { method, sender, nonce, authNonce, amount } of extra ? [...live, extra] : live) {
       if (method === 'gas.topUp') continue
-      if (method !== 'erc20.transfer') {
-        total += amount
-        continue
-      }
-      const key = `${sender.toLowerCase()}:${nonce}`
+      const key = (authNonce ?? `${sender}:${nonce}`).toLowerCase()
       exclusive.set(key, maxBigInt(exclusive.get(key) ?? 0n, amount))
     }
-    return total + sum([...exclusive.values()])
+    return sum([...exclusive.values()])
   }
 
   /**
    * 在途敞口：代币在上链那一刻才变恶意时，最多只能吞掉已签名未核实的这部分。
    * 只拦截会增加敞口的提案：深重组重开旧操作可能让总量暂时超限，此时同额替换与同 nonce 覆写必须放行，否则在途操作互相锁死。
    */
-  #checkExposure(p: Proposal, token: TokenPolicy, method: Method, sender: Address, nonce: number): void {
-    const total = this.#unverifiedExposure(token.address, p.id, { method, sender, nonce, amount: BigInt(p.amount) })
+  #checkExposure(p: Proposal, token: TokenPolicy, added: Exposure): void {
+    const total = this.#unverifiedExposure(token.address, p.id, added)
     if (total > token.maxUnverified && total > this.#unverifiedExposure(token.address)) {
       throw new Rejection('EXPOSURE_EXCEEDED', '该代币未核实到账的在途总量超过上限')
     }

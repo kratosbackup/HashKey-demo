@@ -7,9 +7,9 @@ import type { Env } from '../harness.ts'
 
 /**
  * 让签名机改经代理访问节点。before 在每个请求转发之前执行，用来在签名机的两次读取之间出块或分叉；
- * 返回对象时直接以它作答，不再转发。
+ * 返回对象时直接以它作答，不再转发。返回代理地址，供其他服务共用。
  */
-export async function signerBehindProxy(t: TestContext, env: Env, before: (method: string, params: unknown[]) => Promise<object | void>): Promise<void> {
+export async function signerBehindProxy(t: TestContext, env: Env, before: (method: string, params: unknown[]) => Promise<object | void>): Promise<string> {
   const proxy = await listenLocal(async (req, res) => {
     const body = await readJson(req, 1_000_000) as { id: unknown; method: string; params?: unknown[] }
     const answer = await before(body.method, body.params ?? [])
@@ -22,6 +22,7 @@ export async function signerBehindProxy(t: TestContext, env: Env, before: (metho
   await env.processes.signer.kill9()
   writeFileSync(env.paths.policy, JSON.stringify({ ...JSON.parse(readFileSync(env.paths.policy, 'utf8')), rpcUrl: proxy.url }))
   await env.restartSigner()
+  return proxy.url
 }
 
 export function compileSolidity(source: string, contractName: string) {

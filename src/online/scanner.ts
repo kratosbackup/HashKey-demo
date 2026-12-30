@@ -1,5 +1,5 @@
 import { getAddress, zeroAddress, type Address, type Hash, type Hex, type TransactionReceipt } from 'viem'
-import { erc20Abi, isTransportError, mapLimit, type Client } from '../shared/chain.ts'
+import { erc20Abi, isTransportError, mapLimit, receiptRollupFee, type Client } from '../shared/chain.ts'
 import { alert, errorMessage, log } from '../shared/log.ts'
 import type { Asset, SignerStatus } from '../shared/protocol.ts'
 import type { Config } from './config.ts'
@@ -581,7 +581,7 @@ export class Scanner {
       const sender = targets.get(tx.from.toLowerCase())
       if (sender !== undefined) {
         const receipt = await receiptOf(tx.hash)
-        const fee = receipt.gasUsed * receipt.effectiveGasPrice + BigInt((receipt as { l1Fee?: Hex }).l1Fee ?? 0)
+        const fee = receipt.gasUsed * receipt.effectiveGasPrice + receiptRollupFee(receipt)
         movements.push({
           txHash: tx.hash, position: 'fee', index: sender, asset: 'native', kind: 'fee', delta: -fee,
           counterparty: zeroAddress, blockNumber: number, blockHash: block.hash,

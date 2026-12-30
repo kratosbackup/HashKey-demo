@@ -29,9 +29,9 @@ import { DEPOSIT_ACCOUNT_PATH, Keystore } from '../../src/signer/keystore.ts'
 import { policySchema } from '../../src/signer/policy.ts'
 import { serve } from '../../src/signer/server.ts'
 import { type SlaAlert } from '../../src/watchdog/watchdog.ts'
-import { exchange } from '../../src/x402/client.ts'
+import { exchange, PaidFeed } from '../../src/x402/client.ts'
 import { startFacilitator } from '../../src/x402/facilitator.ts'
-import { createMarket } from '../../src/x402/market.ts'
+import { createMarket, type Market } from '../../src/x402/market.ts'
 import { CONFIRMATIONS, runNode, setup } from '../harness.ts'
 import { agentWith, broadcast, createWorld, PLAIN, rejects, relay, round, USD } from './support.ts'
 import { compileSolidity } from './hardening-helpers.ts'
@@ -1536,9 +1536,79 @@ test('R31-F5：宣告交付的付款自身刚结算，不能把诚实资源算�
 
     let last = ''
     for (let i = 0; i < maxUndelivered; i++) last = await skip()
+    await rejects(m.authorize(randomUUID()), 'RESOURCE_SUSPENDED')
     assert.equal(await suspended(), true)
     await rejects(m.env.signer.x402Delivered(last), 'RESOURCE_SUSPENDED')
-    await rejects(m.authorize(randomUUID()), 'RESOURCE_SUSPENDED')
     assert.equal(await suspended(), true)
   }
 })
+
+// ---- R32 ----
+
+const gasSuspended = async (m: Market) => (await m.env.signer.status()).x402!.resources.find((r) => r.url === m.gas)!.suspended
+
+/** 商户收了款却没有交付。 */
+async function unpaidDelivery(m: Market): Promise<string> {
+  const id = randomUUID()
+  await m.preempt(await m.authorize(id))
+  await m.env.mine(CONFIRMATIONS)
+  assert.equal((await m.env.signer.x402Settle(id)).status, 'settled')
+  return id
+}
+
+for (const trigger of ['pay', 'settle', 'delivered'] as const) {
+  test(`R32-F3：交付途中并发的 x402.${trigger} 先一步把付款记成已结算，诚实资源仍可登记交付且不自锁`, async (t) => {
+    const m = await createMarket(t, { x402: { maxUndelivered: 2, cooldownSeconds: 0 } })
+    await unpaidDelivery(m)
+    const [id, other] = [randomUUID(), randomUUID()]
+    if (trigger === 'delivered') assert.equal((await exchange(m.premium, await m.authorize(other, m.premium))).status, 200)
+    assert.equal((await exchange(m.gas, await m.authorize(id))).status, 200)
+    await m.env.mine(CONFIRMATIONS)
+    if (trigger === 'pay') await m.authorize(other, m.premium)
+    else if (trigger === 'settle') assert.equal((await m.env.signer.x402Settle(id)).status, 'settled')
+    else await m.env.signer.x402Delivered(other)
+    assert.equal(await gasSuspended(m), false)
+    await m.env.signer.x402Delivered(id)
+    assert.equal(await gasSuspended(m), false)
+    assert.equal((await exchange(m.gas, await m.authorize())).status, 200)
+  })
+}
+
+test('R32-F3：已付费的内容不因交付登记失败而丢弃；同一资源在冷却期内的并发请求不会把在途付款判成违约', async (t) => {
+  const m = await createMarket(t, { x402: { maxUndelivered: 2, cooldownSeconds: 600 } })
+  await unpaidDelivery(m)
+  await m.pass(601)
+  const { signer } = m.env
+  const racing = Object.assign(Object.create(signer) as SignerClient, {
+    x402Pay: signer.x402Pay,
+    x402Delivered: async (id: string) => {
+      await m.env.mine(CONFIRMATIONS)
+      await rejects(m.authorize(), 'COOLDOWN')
+      return signer.x402Delivered(id)
+    },
+  })
+  assert.equal(await new PaidFeed(racing, m.gas).read(), '{"resource":"/gas"}')
+  assert.equal(await gasSuspended(m), false)
+
+  await m.pass(601)
+  const failing = Object.assign(Object.create(signer) as SignerClient, {
+    x402Pay: signer.x402Pay,
+    x402Delivered: async () => { throw new Rejection('BUSY', '登记失败') },
+  })
+  assert.equal(await new PaidFeed(failing, m.gas).read(), '{"resource":"/gas"}')
+})
+
+for (const confirmed of ['再次请求付款', '超过授权有效期'] as const) {
+  test(`R32-F3：连续两次收款不交付，${confirmed}后即固化暂停，补报交付无法远程解除`, async (t) => {
+    const m = await createMarket(t, { x402: { maxUndelivered: 2, cooldownSeconds: 0 } })
+    await unpaidDelivery(m)
+    const last = await unpaidDelivery(m)
+    if (confirmed === '再次请求付款') await rejects(m.authorize(), 'RESOURCE_SUSPENDED')
+    else await m.pass(61)
+    assert.equal(await gasSuspended(m), true)
+    await rejects(m.env.signer.x402Delivered(last), 'RESOURCE_SUSPENDED')
+    await m.env.processes.signer.kill9()
+    await m.env.restartSigner()
+    await rejects(m.authorize(), 'RESOURCE_SUSPENDED')
+  })
+}

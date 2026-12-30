@@ -47,6 +47,8 @@ CREATE TABLE IF NOT EXISTS guard_operations (
   fee TEXT NOT NULL,
   source_balance TEXT NOT NULL DEFAULT '0',
   start_block_hash TEXT,
+  start_final_block INTEGER,
+  final_balance TEXT,
   concluded_at INTEGER
 ) STRICT;
 CREATE TABLE IF NOT EXISTS guard_proposals (at INTEGER NOT NULL) STRICT;
@@ -81,6 +83,7 @@ CREATE TABLE IF NOT EXISTS x402_payments (
   delivered INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 CREATE UNIQUE INDEX IF NOT EXISTS x402_one_open ON x402_payments (resource) WHERE status = 'open';
+CREATE TABLE IF NOT EXISTS x402_suspended (resource TEXT PRIMARY KEY, at INTEGER NOT NULL) STRICT;
 `
 
 /** 仍可能上链的状态：无论多久以前签名，都一直占用预算与敞口。 */
@@ -100,8 +103,11 @@ export interface Operation {
   /** EIP-3009 授权 nonce；其他方法为 null。 */
   authNonce: Hex | null
   startBlock: number
-  /** 签发时 latest 区块哈希，用于识别浅重组：不再匹配时改用安全祖先块核对余额；旧库可能为 null。 */
-  startBlockHash?: Hash | null
+  /** 签发时 latest 区块哈希，用于识别重组：不再匹配时改用 startFinalBlock 核对余额；旧库可能为 null。 */
+  startBlockHash: Hash | null
+  /** 签发时已终结的最高区块，以及充值地址在那里的余额（当时读不到则为 null）；旧库都为 null。 */
+  startFinalBlock: number | null
+  finalBalance: bigint | null
   status: 'open' | 'settled' | 'failed' | 'suspended' | 'reorged'
   /** 转给充值地址的 gas（仅 gas.topUp）。 */
   topUp: bigint
@@ -151,8 +157,8 @@ export class SignerStore extends Database {
   constructor(path: string) {
     super(path, SCHEMA)
     const cols = this.all('PRAGMA table_info(guard_operations)').map((r) => String(r.name))
-    if (!cols.includes('start_block_hash')) {
-      this.run('ALTER TABLE guard_operations ADD COLUMN start_block_hash TEXT')
+    for (const [name, type] of [['start_block_hash', 'TEXT'], ['start_final_block', 'INTEGER'], ['final_balance', 'TEXT']] as const) {
+      if (!cols.includes(name)) this.run(`ALTER TABLE guard_operations ADD COLUMN ${name} ${type}`)
     }
   }
 
@@ -310,9 +316,21 @@ export class SignerStore extends Database {
     return this.run(`UPDATE x402_payments SET delivered = 1 WHERE id = ? AND status IN ('open', 'settled') AND delivered = 0`, id) > 0
   }
 
+  x402Suspended(resource: string): boolean {
+    return this.get('SELECT 1 FROM x402_suspended WHERE resource = ?', resource) !== undefined
+  }
+
+  /** 返回是否为首次暂停。 */
+  suspendX402(resource: string, at: number): boolean {
+    return this.run('INSERT OR IGNORE INTO x402_suspended (resource, at) VALUES (?, ?)', resource, at) > 0
+  }
+
   /** 人工排查后恢复；只能在签名机主机上离线执行。2 表示由人工清除，不冒充已交付。 */
   resetX402(resource: string): boolean {
-    return this.run(`UPDATE x402_payments SET delivered = 2 WHERE resource = ? AND status = 'settled' AND delivered = 0`, resource) > 0
+    return this.transaction(() => {
+      const lifted = this.run('DELETE FROM x402_suspended WHERE resource = ?', resource)
+      return this.run(`UPDATE x402_payments SET delivered = 2 WHERE resource = ? AND status = 'settled' AND delivered = 0`, resource) + lifted > 0
+    })
   }
 
   signatures(id: string): Signature[] {
@@ -359,9 +377,10 @@ export class SignerStore extends Database {
       )
       const fee = existing && existing.fee > op.fee ? existing.fee : op.fee
       this.run(
-        `INSERT INTO guard_operations (operation_id, opened_at, fee, source_balance, start_block_hash) VALUES (?, ?, ?, ?, ?)
+        `INSERT INTO guard_operations (operation_id, opened_at, fee, source_balance, start_block_hash, start_final_block, final_balance)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT (operation_id) DO UPDATE SET fee = excluded.fee`,
-        op.id, op.openedAt, fee.toString(), op.sourceBalance.toString(), op.startBlockHash ?? null,
+        op.id, op.openedAt, fee.toString(), op.sourceBalance.toString(), op.startBlockHash, op.startFinalBlock, op.finalBalance?.toString() ?? null,
       )
       this.run(
         `INSERT INTO signatures (operation_id, attempt, proposal, hash, raw, destination, amount, max_fee, tip)
@@ -438,7 +457,8 @@ export class SignerStore extends Database {
   }
 }
 
-const SELECT = 'SELECT o.*, g.fee, g.opened_at, g.source_balance, g.start_block_hash FROM operations o LEFT JOIN guard_operations g ON g.operation_id = o.id'
+const SELECT = `SELECT o.*, g.fee, g.opened_at, g.source_balance, g.start_block_hash, g.start_final_block, g.final_balance
+  FROM operations o LEFT JOIN guard_operations g ON g.operation_id = o.id`
 
 function toOperation(r: Row): Operation {
   return {
@@ -452,6 +472,8 @@ function toOperation(r: Row): Operation {
     authNonce: r.auth_nonce as Hex | null,
     startBlock: Number(r.start_block),
     startBlockHash: (r.start_block_hash as Hash | null | undefined) ?? null,
+    startFinalBlock: r.start_final_block == null ? null : Number(r.start_final_block),
+    finalBalance: r.final_balance == null ? null : BigInt(r.final_balance),
     status: r.status as Operation['status'],
     topUp: BigInt(r.top_up!),
     budget: BigInt(r.budget!),

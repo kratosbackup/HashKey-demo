@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { createServer, request as httpRequest } from 'node:http'
 import { type AddressInfo } from 'node:net'
+import { DatabaseSync } from 'node:sqlite'
 import { test, type TestContext } from 'node:test'
 import { createWalletClient, decodeFunctionData, encodeFunctionData, getAddress, http, parseAbi, parseEther, parseGwei, parseSignature, parseTransaction, parseUnits, zeroAddress, type Address, type Hex } from 'viem'
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
@@ -3435,3 +3436,132 @@ for (const robbed of [false, true]) {
     assert.equal(await lab.paused(), robbed)
   })
 }
+
+// ---- R32 ----
+
+for (const { robbed, pruned } of [{ robbed: true, pruned: false }, { robbed: true, pruned: true }, { robbed: false, pruned: true }]) {
+  test(`R32-F1：签发区块被远深于 confirmations 的未终结重组替换后，${robbed ? '静默盗币仍首笔熔断' : '诚实归集照常结算'}${pruned ? '（节点已裁剪签发前的状态）' : ''}`, async (t) => {
+    const lab = await settlementLab(t, { evil: robbed })
+    const { env } = lab
+    const amount = USD('300')
+    const user = await lab.funded('u0', amount)
+    if (robbed) await lab.act('setBehavior', user.address, EVIL_MUTE)
+    // finalized 正常落后 latest 几十个区块，期间的重组完全合法
+    let finalized = await env.chain.getBlockNumber()
+    const signedAtFinal = finalized
+    let hidden = 0
+    let hiding = false
+    writeFileSync(env.paths.policy, JSON.stringify({
+      ...JSON.parse(readFileSync(env.paths.policy, 'utf8')), finality: { tag: 'finalized', confirmations: CONFIRMATIONS },
+    }))
+    await signerBehindProxy(t, env, async (method, params) => {
+      if (method === 'eth_getBlockByNumber' && params[0] === 'finalized') {
+        return { result: await env.chain.request({ method, params: [`0x${finalized.toString(16)}`, false] } as never) }
+      }
+      if (hiding && (method === 'eth_call' || method === 'eth_getCode') && ((await heightOf(env.chain, params[1])) ?? finalized) <= signedAtFinal) {
+        hidden++
+        return { error: { code: -32000, message: 'missing trie node' } }
+      }
+    })
+    await env.mine(10)
+    const fork = await env.chain.snapshot()
+    await env.mine(CONFIRMATIONS + 10)
+    const op = await lab.sweep(user.index, amount)
+
+    await env.chain.revert({ id: fork })
+    await env.chain.increaseTime({ seconds: 7 }) // 否则重挖的空块与原分支哈希相同
+    if (robbed) {
+      // 盗币落在「签发高度 - confirmations」之前：只退 confirmations 块的话，期初余额已经是 0
+      const [stolen] = await lab.sameBlock(await lab.callFrom(lab.outsider, parseTransaction(op.raw).data!))
+      assert.equal(stolen!.status, 'success')
+      assert.equal(await env.tokenBalance(env.usd, user.address), 0n, '攻击确实发生')
+    }
+    await env.mine(CONFIRMATIONS + 10)
+    const [relayed] = await lab.sameBlock(op.raw)
+    assert.equal(relayed!.status, robbed ? 'reverted' : 'success')
+    await env.chain.increaseTime({ seconds: 3600 })
+    await env.mine(CONFIRMATIONS + 1)
+    finalized = await env.chain.getBlockNumber()
+    hiding = pruned
+    assert.equal((await env.signer.settle(op.id)).status, robbed ? 'failed' : 'settled')
+    assert.equal(await lab.paused(), robbed)
+    assert.equal(hidden > 0, pruned, '测试前提：是否读到了已裁剪的状态')
+  })
+}
+
+test('R32-F1：旧库没有终结高度两列时自动补上，在途操作照常结算', async (t) => {
+  const lab = await settlementLab(t, { evil: false })
+  const { env } = lab
+  const op = await lab.sweep((await lab.funded('u0', USD('100'))).index, USD('100'))
+  await env.processes.signer.kill9()
+  const db = new DatabaseSync(env.paths.signerDb)
+  for (const column of ['start_final_block', 'final_balance']) db.exec(`ALTER TABLE guard_operations DROP COLUMN ${column}`)
+  db.close()
+  await env.restartSigner()
+  await lab.sameBlock(op.raw)
+  assert.equal((await env.signer.settle(op.id)).status, 'settled')
+  assert.equal(await lab.paused(), false)
+})
+
+/** 首份授权因充值被重组撤回而回滚、挂起，随后充值重新到账：此后同一地址的新操作会复用它的授权 nonce。 */
+async function suspendedRelay(lab: Awaited<ReturnType<typeof settlementLab>>, ref: string, amount: bigint) {
+  const { env } = lab
+  const snapshot = await env.chain.snapshot()
+  const op = await lab.sweep((await lab.funded(ref, amount)).index, amount)
+  await env.chain.revert({ id: snapshot })
+  const [receipt] = await lab.sameBlock(op.raw)
+  assert.equal(receipt!.status, 'reverted')
+  await lab.funded(ref, amount)
+  assert.equal((await env.signer.settle(op.id)).status, 'suspended')
+  return op
+}
+
+test('R32-F4：结算归给兄弟授权时，守恒核对没做完就不释放它的敞口', async (t) => {
+  const lab = await settlementLab(t, { evil: false })
+  const { env } = lab
+  let failing = false
+  let failed = 0
+  await signerBehindProxy(t, env, async (method, params) => {
+    const topics = (params[0] as { topics?: unknown[] } | undefined)?.topics
+    // 只有守恒核对会按收款人查询 Transfer
+    if (!failing || method !== 'eth_getLogs' || topics?.length !== 3 || topics[1] !== null) return
+    failed++
+    return { error: { code: -32000, message: 'header not found' } }
+  })
+  const unverified = async () => (await env.signer.status()).tokens.find((x) => x.address === env.usd)!.unverified
+  const first = await suspendedRelay(lab, 'u0', USD('300'))
+  const second = await lab.sweep(first.index, USD('200'))
+  const receipts = await lab.sameBlock(await lab.callFrom(lab.outsider, parseTransaction(first.raw).data!), second.raw)
+  assert.deepEqual(receipts.map((r) => r.status), ['success', 'reverted'])
+
+  const before = await unverified()
+  failing = true
+  await assert.rejects(env.signer.settle(second.id))
+  assert.ok(failed > 0, '测试前提：守恒核对确实中断')
+  assert.equal(await unverified(), before)
+  failing = false
+  assert.equal((await env.signer.settle(second.id)).status, 'failed')
+  assert.equal(await unverified(), '0')
+  assert.equal(await lab.paused(), false)
+})
+
+test('R32-F6：共用授权 nonce 的操作链上至多执行一笔，敞口按最大值计；不同授权照旧累加', async (t) => {
+  const lab = await settlementLab(t, { evil: false })
+  const { env } = lab
+  const amount = USD('300')
+  const first = await suspendedRelay(lab, 'u0', amount)
+  const cold2 = privateKeyToAccount(generatePrivateKey())
+  await env.signer.authorizeDestination(await env.authorization(cold2))
+  const second = await lab.sweep(first.index, amount, { destination: cold2.address })
+  const [a, b] = [first, second].map((o) => decodeFunctionData({ abi: eip3009Abi, data: parseTransaction(o.raw).data! }).args!)
+  assert.equal(a![5], b![5], '测试前提：复用同一授权 nonce')
+  assert.equal((await env.signer.status()).tokens.find((x) => x.address === env.usd)!.unverified, amount.toString())
+
+  const other = await lab.funded('u1', amount)
+  await rejects(lab.sweep(other.index, USD('201'), { destination: cold2.address }), 'EXPOSURE_EXCEEDED')
+  await lab.sweep(other.index, USD('200'), { destination: cold2.address })
+  await lab.sameBlock(second.raw)
+  assert.equal((await env.signer.settle(second.id)).status, 'settled')
+  assert.equal((await env.signer.settle(first.id)).status, 'failed')
+  assert.equal(await lab.paused(), false)
+})
