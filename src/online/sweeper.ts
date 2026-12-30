@@ -117,7 +117,7 @@ export class Sweeper {
       if (amount < minSweep) continue
       const method: Method = !token ? 'native.transfer' : token.mode === 'eip3009' ? 'erc3009.transferWithAuthorization' : 'erc20.transfer'
       if (blocked.blockedRelayer && method === 'erc3009.transferWithAuthorization') continue
-      if (await this.#start(method, index, asset, amount, status.destination!.address, fees, status)) {
+      if ((await this.#start(method, index, asset, amount, status.destination!.address, fees, status)).occupied) {
         busy.add(index)
         if (token && this.#store.operations('open').some((o) => o.index === index && o.asset === asset && o.method !== 'gas.topUp')) {
           const left = (room.get(asset) ?? 0n) - amount
@@ -127,8 +127,10 @@ export class Sweeper {
     }
   }
 
-  /** 返回该地址是否因此被占用。 */
-  async #start(method: Method, index: number, asset: Asset, amount: bigint, destination: Address, fees: Fees, status: SignerStatus): Promise<boolean> {
+  /** 返回该地址是否因此被占用，以及签名机拒绝它的原因。 */
+  async #start(
+    method: Method, index: number, asset: Asset, amount: bigint, destination: Address, fees: Fees, status: SignerStatus,
+  ): Promise<{ occupied: boolean; rejected: string | null }> {
     const proposal: Proposal = {
       id: randomUUID(),
       attempt: 0,
@@ -144,12 +146,13 @@ export class Sweeper {
     this.#store.open(method, proposal)
     crashpoint('online:after-intent')
     const op = this.#store.operations('open').find((o) => o.id === proposal.id)!
-    await this.#isolated(op, () => this.#sign(op, this.#store.attempts(op.id).at(-1)!, status))
-    return this.#store.operations('open').some((o) => o.index === index)
+    let rejected: string | null = null
+    await this.#isolated(op, async () => { rejected = await this.#sign(op, this.#store.attempts(op.id).at(-1)!, status) })
+    return { occupied: this.#store.operations('open').some((o) => o.index === index), rejected }
   }
 
-  /** 请求签名并广播；同一 attempt 可以安全地重复执行。 */
-  async #sign(op: Operation, attempt: Attempt, status: SignerStatus): Promise<void> {
+  /** 请求签名并广播，返回拒绝码；同一 attempt 可以安全地重复执行。 */
+  async #sign(op: Operation, attempt: Attempt, status: SignerStatus): Promise<string | null> {
     const { proposal } = attempt
     try {
       const signed = await this.#signer.propose(proposal)
@@ -159,9 +162,11 @@ export class Sweeper {
       log.info('已取得签名', { id: op.id, attempt: attempt.attempt, method: op.method, index: op.index, asset: op.asset, amount: signed.amount, tx: signed.hash })
       await this.#broadcast(op, status.destination!.address, status.relayer)
       crashpoint('online:after-broadcast')
+      return null
     } catch (err) {
       if (!(err instanceof Rejection) || err.code === 'INTERNAL') throw err
       await this.#rejected(op, attempt, err, status)
+      return err.code
     }
   }
 
@@ -231,7 +236,10 @@ export class Sweeper {
   async #track(op: Operation, status: SignerStatus): Promise<void> {
     const attempts = this.#store.attempts(op.id)
     const last = attempts.at(-1)!
-    if (last.raw === null) return this.#sign(op, last, status)
+    if (last.raw === null) {
+      await this.#sign(op, last, status)
+      return
+    }
 
     const result = await this.#signer.settle(op.id)
     if (result.status === 'settled') {
@@ -392,17 +400,19 @@ export class Sweeper {
                 // 分支 B（ethBal === 0）：直接补气至当前油价需求，下轮进分支 A 或令旧签恢复上链。
                 const method: Method = ethBal > 0n ? 'erc20.transfer' : 'gas.topUp'
                 const dest = method === 'gas.topUp' ? address : status.destination!.address
-                const opened = await this.#start(method, op.index, op.asset, opAmount, dest, fees, status)
-                if (!opened) this.#recordRetryBackoff(op.id)
+                const { occupied } = await this.#start(method, op.index, op.asset, opAmount, dest, fees, status)
+                if (!occupied) this.#recordRetryBackoff(op.id)
               }
             } else if (tokenBal !== null && tokenBal < opAmount) {
               // 分支 C（代币消失）：付得起就发 amount=0 清理 native.transfer（R25-A4：后续加价替换不撞 BELOW_MINIMUM）；
               // 付不起，或估算之后 L1 费用又上涨而被拒，则先发极小额清理 gas.topUp
               const cold = status.destination!.address
               const cost = await nonceCleanupCost(this.#sources.primary, cold, parseTransaction(last.raw!).nonce!, fees)
-              const opened = (ethBal >= cost && (await this.#start('native.transfer', op.index, 'native', 0n, cold, fees, status)))
-                || (await this.#start('gas.topUp', op.index, op.asset, opAmount, address, fees, status))
-              if (!opened) this.#recordRetryBackoff(op.id)
+              const cleanup = ethBal >= cost ? await this.#start('native.transfer', op.index, 'native', 0n, cold, fees, status) : null
+              const { occupied } = cleanup && cleanup.rejected !== 'INSUFFICIENT_BALANCE'
+                ? cleanup
+                : await this.#start('gas.topUp', op.index, op.asset, opAmount, address, fees, status)
+              if (!occupied) this.#recordRetryBackoff(op.id)
             }
           }
         }

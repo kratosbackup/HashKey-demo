@@ -33,7 +33,7 @@ The last two are pure functions under `src/shared` because the online process mu
 2. **Allowlists**: fixed chain ID, four allowed methods (`approve`/`permit` → `METHOD_NOT_ALLOWED`), whitelisted tokens, bounded derivation index. Signer constructs all calldata.
 3. **Recipient**: must match the current offline authorization chain; `gas.topUp` must target the proposal's own deposit address.
 4. **Fees & cost**: static caps (`maxFeePerGas` and `maxPriorityFeePerGas`, both exposed via `status`), optional dynamic market-premium cap (R8b), per-method gas cap, and total cost cap including OP Stack L1 data fees.
-5. **On-chain simulation**: sufficient balance, `eth_simulateV1` succeeds without `return false`, and pre/post balances match.
+5. **On-chain simulation**: all pre-sign reads use one client pinned to a single block hash (`pinnedTo` in `src/shared/chain.ts`), so a new block or reorg mid-check cannot look like a token fault; sufficient balance, `eth_simulateV1` succeeds without `return false`, and pre/post balances match.
 6. **Economics**: swept value is at least `minValueToCost × fee` using policy-defined prices.
 7. **Relayer budgets**: per-top-up, per-address daily, and global daily rolling caps. Across replacement attempts of one operation, `top_up` and `budget` persist the BigInt monotonic maximum so replacements can never under-count or lower reserved worst-case spend.
 8. **Mutual exclusion & replacement**: at most one open sweep per deposit address (with one concurrent remedial `gas.topUp` allowed solely for a same-address, same-asset `open erc20.transfer` on the independent relayer nonce); replacements reuse the same nonce and bump fees by ≥10%.
@@ -55,7 +55,7 @@ EIP-3009 considerations:
 - **Retries & reorgs**: While the previous authorization remains unused on-chain, the signer reuses the same `authNonce` so old and new authorizations are mutually exclusive.
 - **Why not EIP-2612 `permit`**: `permit` grants a reusable allowance rather than a single directed transfer, enlarging key/signature leak blast radius.
 
-Gas station bounds: top-up amounts are sized to 1.5× the simulated transfer cost and constrained by per-tx, per-address daily, global daily, gas-limit, and economic caps. Budgets commit atomically with the signature and survive restarts.
+Gas station bounds: top-up amounts are sized to 1.5× the simulated transfer cost (the extra half is clamped to the per-top-up cap) and constrained by per-tx, per-address daily, global daily, gas-limit, and economic caps. Budgets commit atomically with the signature and survive restarts.
 
 ## 4. Deposit Crediting
 
@@ -93,7 +93,7 @@ On rotation, in-flight sweeps replace onto the new cold address using the same n
 | Pre-persist in signer | Signature never left process; re-signs cleanly |
 | Post-persist, pre-reply in signer | Retry returns persisted signature |
 
-Settlement is decided by the signer at finality. For tokens it measures the balance change of the settling transaction itself, replaying the block with `eth_simulateV1` when other transactions share it (balance probes run in a separate simulated block), and fails closed on any mismatch ([THREAT_MODEL.md](../THREAT_MODEL.md) §7.3); it also requires sender balance conservation. Native arrivals compare the cold wallet's balance change over the block (adding back its own outflows and OP Stack `l1Fee`) against signer-signed transfers. The cold wallet must never grant third-party ERC-20 allowances. `tests/crash.test.ts` halts child processes at each point and sends real `SIGKILL`, plus a randomized continuous-kill stress test.
+Settlement is decided by the signer at finality. For tokens it measures the balance change of the settling transaction itself, replaying the block with `eth_simulateV1` when other transactions share it (balance probes run in a separate simulated block), and fails closed on any mismatch ([THREAT_MODEL.md](../THREAT_MODEL.md) §7.3); a reorg during the check discards the round and leaves the operation `pending`; it also requires sender balance conservation. Native arrivals compare the cold wallet's balance change over the block (adding back its own outflows and OP Stack `l1Fee`) against signer-signed transfers. The cold wallet must never grant third-party ERC-20 allowances. `tests/crash.test.ts` halts child processes at each point and sends real `SIGKILL`, plus a randomized continuous-kill stress test.
 
 ## 7. Chain Reorgs
 

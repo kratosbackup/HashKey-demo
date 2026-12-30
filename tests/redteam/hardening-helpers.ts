@@ -1,5 +1,28 @@
+import { readFileSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
+import type { TestContext } from 'node:test'
 import type { Hex } from 'viem'
+import { listenLocal, readJson } from '../../src/shared/http.ts'
+import type { Env } from '../harness.ts'
+
+/**
+ * 让签名机改经代理访问节点。before 在每个请求转发之前执行，用来在签名机的两次读取之间出块或分叉；
+ * 返回对象时直接以它作答，不再转发。
+ */
+export async function signerBehindProxy(t: TestContext, env: Env, before: (method: string, params: unknown[]) => Promise<object | void>): Promise<void> {
+  const proxy = await listenLocal(async (req, res) => {
+    const body = await readJson(req, 1_000_000) as { id: unknown; method: string; params?: unknown[] }
+    const answer = await before(body.method, body.params ?? [])
+    const reply = answer
+      ? JSON.stringify({ jsonrpc: '2.0', id: body.id, ...answer })
+      : await (await fetch(env.rpcUrl, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })).text()
+    res.writeHead(200, { 'content-type': 'application/json' }).end(reply)
+  })
+  t.after(proxy.close)
+  await env.processes.signer.kill9()
+  writeFileSync(env.paths.policy, JSON.stringify({ ...JSON.parse(readFileSync(env.paths.policy, 'utf8')), rpcUrl: proxy.url }))
+  await env.restartSigner()
+}
 
 export function compileSolidity(source: string, contractName: string) {
   const solc = createRequire(import.meta.url)('solc') as { compile(input: string): string }

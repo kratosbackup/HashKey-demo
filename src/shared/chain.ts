@@ -3,6 +3,7 @@ import {
   AbiDecodingZeroDataError,
   AbiErrorSignatureNotFoundError,
   BaseError,
+  BlockNotFoundError,
   CallExecutionError,
   ContractFunctionExecutionError,
   ContractFunctionRevertedError,
@@ -22,6 +23,7 @@ import {
   TimeoutError,
   TransactionRejectedRpcError,
   type Address,
+  type Hash,
   type Hex,
 } from 'viem'
 import { z } from 'zod'
@@ -56,6 +58,30 @@ export function connect(rpcUrl: string) {
 }
 
 export type Client = ReturnType<typeof connect>
+
+/** 会读取链上状态的方法；它们的第二个参数都是区块。 */
+const STATE_READS = new Set(['eth_call', 'eth_estimateGas', 'eth_simulateV1', 'eth_getBalance', 'eth_getCode', 'eth_getTransactionCount'])
+
+/**
+ * 把全部状态读取钉死在同一个区块上的客户端。多步读取若各自取 latest 或只认高度，中途出块或分叉就会把两个
+ * 时刻的状态拼在一起，让诚实代币看起来出了故障。按哈希定位（EIP-1898）时，该区块不可用只会报错，不会换成别的区块。
+ */
+export function pinnedTo(client: Client, blockHash: Hash): Client {
+  const request = (({ method, params }: { method: string; params?: unknown[] }, options?: object) => client.request(
+    { method, params: STATE_READS.has(method) ? [params![0], { blockHash }, ...params!.slice(2)] : params } as never, options,
+  )) as Client['request']
+  return createPublicClient({ chain: client.chain, cacheTime: 0, transport: () => ({ config: { ...client.transport, request }, request }) }) as Client
+}
+
+/** 该区块是否仍在主链上。 */
+export async function isCanonical(client: Client, { number, hash }: { number: bigint; hash: Hash }): Promise<boolean> {
+  try {
+    return (await client.getBlock({ blockNumber: number })).hash === hash
+  } catch (err) {
+    if (err instanceof BlockNotFoundError) return false
+    throw err
+  }
+}
 
 export async function assertLocalChain(client: Client): Promise<void> {
   const id = await client.getChainId()

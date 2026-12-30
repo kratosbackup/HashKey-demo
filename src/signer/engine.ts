@@ -12,9 +12,11 @@ import {
 import {
   eip3009Abi,
   erc20Abi,
+  isCanonical,
   isContractFault,
   isTransportError,
   LOCAL_CHAIN_ID,
+  pinnedTo,
   rollupFee,
   type Client,
   type Fees,
@@ -72,21 +74,35 @@ interface Plan extends Basis {
   sent: bigint
 }
 
-/** 已通过准入的提案，连同决定它能否豁免某些规则的链上事实。 */
-interface Admitted {
+/** 签名前全部链上读取共用的区块，以及钉死在它上面的客户端。 */
+interface Snapshot { number: bigint; hash: Hash; timestamp: bigint; baseFee: bigint; chain: Client }
+
+/** 已通过不访问网络的检查的提案。 */
+interface Request {
   p: Proposal
   method: Method
+  relayed: boolean
   token: TokenPolicy | undefined
+  tokenPaused: boolean
   existing: Operation | undefined
+  last: Signature | undefined
   /** 为哪笔在途 erc20.transfer 补 gas。 */
   remedialFor: Operation | undefined
   source: LocalAccount
   recipient: Address
   cold: Address
   sender: Address
-  nonce: number
   amount: bigint
   fees: Fees
+  mayCleanupNative: boolean
+  fingerprint: string
+  now: number
+}
+
+/** 已通过准入的提案，连同决定它能否豁免某些规则的链上事实。 */
+interface Admitted extends Request {
+  snap: Snapshot
+  nonce: number
   /** 代币已消失的 suspended 归集：只为消费 nonce 的清理交易，及为它补的极小额 gas。 */
   nonceCleanup: boolean
   cleanupTopUp: boolean
@@ -215,15 +231,6 @@ export class SignerEngine {
 
   // ---- 签名 ----
 
-  async propose(p: Proposal): Promise<SignedOperation> {
-    try {
-      return await this.#propose(p)
-    } catch (err) {
-      await this.#recordSimulationFault(p, err)
-      throw err
-    }
-  }
-
   /** R19：对 schema 校验失败（BAD_REQUEST，如 R1 夹带非法字段）的 propose 请求同样计入每小时提案速率上限。 */
   async countRejectedProposal(): Promise<void> {
     this.#admitRate(await this.#clock.now())
@@ -236,7 +243,7 @@ export class SignerEngine {
     throw new Rejection('RATE_LIMITED', '一小时内的提案数已达上限')
   }
 
-  async #propose(p: Proposal): Promise<SignedOperation> {
+  async propose(p: Proposal): Promise<SignedOperation> {
     const existing = this.#store.operation(p.id)
     const signatures = existing ? this.#store.signatures(p.id) : []
     const fingerprint = JSON.stringify(p)
@@ -272,33 +279,49 @@ export class SignerEngine {
     const recipient = method === 'gas.topUp' ? source.address : cold!.address
     if (p.destination !== recipient) throw new Rejection('DESTINATION_NOT_ALLOWED', '收款地址不在授权范围内')
     const sender = relayed ? this.#keys.relayer.address : source.address
-    const nonce = existing?.nonce ?? (await this.#nextNonce(sender))
+
+    const { number, hash, timestamp, baseFeePerGas } = await this.#client.getBlock({ blockTag: 'latest' })
+    const snap: Snapshot = { number, hash, timestamp, baseFee: baseFeePerGas ?? 0n, chain: pinnedTo(this.#client, hash) }
+    try {
+      return await this.#proposeAt(snap, {
+        p, method, relayed, token, tokenPaused, existing, last, remedialFor, source, recipient, cold: cold!.address, sender,
+        amount: BigInt(p.amount), fees, mayCleanupNative, fingerprint, now,
+      })
+    } catch (err) {
+      await this.#recordSimulationFault(p, err, snap)
+      throw err
+    }
+  }
+
+  async #proposeAt(snap: Snapshot, request: Request): Promise<SignedOperation> {
+    const { p, method, relayed, token, tokenPaused, existing, last, remedialFor, source, cold, sender, fees, mayCleanupNative, now } = request
+    const { chain } = snap
+    const nonce = existing?.nonce ?? (await this.#nextNonce(chain, sender))
     const admitted: Admitted = {
-      p, method, token, existing, remedialFor, source, recipient, cold: cold!.address, sender, nonce, amount: BigInt(p.amount), fees,
-      nonceCleanup: mayCleanupNative && (await this.#tokensVanished(p.index, sender, nonce)),
+      ...request, snap, nonce,
+      nonceCleanup: mayCleanupNative && (await this.#tokensVanished(chain, p.index, sender, nonce)),
       cleanupTopUp: !existing && !remedialFor && method === 'gas.topUp'
-        && (await this.#tokensVanished(p.index, source.address, await this.#client.getTransactionCount({ address: source.address }), token!.address)),
+        && (await this.#tokensVanished(chain, p.index, source.address, await chain.getTransactionCount({ address: source.address }), token!.address)),
     }
     if (method === 'native.transfer' && !admitted.nonceCleanup && admitted.amount < this.#policy.nativeMinSweep) {
       throw new Rejection('BELOW_MINIMUM', '低于最小归集额')
     }
     this.#checkCooldown(admitted, now)
-    if (existing && (await this.#client.getTransactionCount({ address: sender })) > nonce) {
+    if (existing && (await chain.getTransactionCount({ address: sender })) > nonce) {
       throw new Rejection('NONCE_CONSUMED', '该操作的 nonce 已上链，无法替换')
     }
 
-    const latest = await this.#client.getBlock({ blockTag: 'latest' })
-    const previous = existing && last ? this.#previous(existing, last, cold!.address, latest.timestamp) : undefined
+    const previous = existing && last ? this.#previous(existing, last, cold, snap.timestamp) : undefined
     const remedialSig = remedialFor && this.#store.signatures(remedialFor.id).at(-1)
     // 授权已被外部消费但 relayer nonce 还空着时，也必须自取消，否则留下无人认领的 nonce 空洞
     const cancelNeeded = Boolean(existing && relayed && !previous?.selfCancel
-      && (tokenPaused || (await this.#authorizationTaken(existing, token, source.address))))
-    const { objectiveEmergency } = checkFees(this.#feePolicy, { baseFee: latest.baseFeePerGas ?? 0n, marketTip: await this.#marketTip() }, {
+      && (tokenPaused || (await this.#authorizationTaken(chain, existing, token, source.address))))
+    const { objectiveEmergency } = checkFees(this.#feePolicy, { baseFee: snap.baseFee, marketTip: await this.#marketTip() }, {
       attempt: p.attempt, fees, last: previous, cancelNeeded,
-      remedialFor: remedialFor && remedialSig ? this.#previous(remedialFor, remedialSig, cold!.address, latest.timestamp) : undefined,
+      remedialFor: remedialFor && remedialSig ? this.#previous(remedialFor, remedialSig, cold, snap.timestamp) : undefined,
     })
 
-    const sign = (plan: Plan) => this.#sign(admitted, plan, relayed, fingerprint, now)
+    const sign = (plan: Plan) => this.#sign(admitted, plan)
     if (!previous?.selfCancel && !cancelNeeded) {
       try {
         return await sign(await this.#transferPlan(admitted, { emergency: objectiveEmergency, coldMoved: previous?.coldMoved ?? false }))
@@ -307,19 +330,19 @@ export class SignerEngine {
           && (objectiveEmergency || (method === 'gas.topUp' && err.code === 'GAS_NOT_NEEDED'))
         if (!cancellable) throw err
         // 自取消只是释放 nonce，代币的故障仍要照常计数
-        await this.#recordSimulationFault(p, err)
+        await this.#recordSimulationFault(p, err, snap)
       }
     }
-    return sign(await this.#cancelPlan(existing!, nonce, fees))
+    return sign(await this.#cancelPlan(chain, existing!, nonce, fees))
   }
 
   /** 预算占用按全部 attempt 的最大值保留；操作与签名同一事务落盘之后，签名才允许离开进程。 */
-  async #sign({ p, method, existing, sender, nonce, amount, fees }: Admitted, plan: Plan, relayed: boolean, fingerprint: string, now: number): Promise<SignedOperation> {
+  async #sign({ snap, p, method, relayed, existing, sender, nonce, amount, fees, fingerprint, now }: Admitted, plan: Plan): Promise<SignedOperation> {
     const topUp = maxBigInt(existing?.topUp ?? 0n, plan.topUp)
     const budget = relayed ? maxBigInt(existing?.budget ?? 0n, plan.topUp + plan.cost) : 0n
     const fee = relayed ? 0n : maxBigInt(existing?.fee ?? 0n, plan.cost)
     const charged = this.#store.chargedOperations(now - DAY_MS).filter((o) => o.id !== p.id)
-    if (relayed) await this.#checkRelayerBudget(p, charged, topUp, budget)
+    if (relayed) await this.#checkRelayerBudget(snap.chain, p, charged, topUp, budget)
     else if (sum(charged.map((o) => o.fee)) + fee > this.#policy.guards.sweepFeeDailyBudget) {
       throw new Rejection('BUDGET_EXCEEDED', '充值地址自付手续费的 24 小时总上限已用完')
     }
@@ -451,10 +474,10 @@ export class SignerEngine {
   }
 
   /** 该 nonce 上是否挂着代币余额已消失、再也无法执行的归集；只有这种情况才允许清理交易豁免最小额。 */
-  async #tokensVanished(index: number, sender: Address, nonce: number, asset?: Address): Promise<boolean> {
+  async #tokensVanished(chain: Client, index: number, sender: Address, nonce: number, asset?: Address): Promise<boolean> {
     for (const op of this.#suspendedErc20(index, sender, nonce)) {
       if (op.asset === 'native' || (asset && op.asset !== asset)) continue
-      const balance = await this.#client.readContract({
+      const balance = await chain.readContract({
         address: op.asset, abi: erc20Abi, functionName: 'balanceOf', args: [sender],
       }).catch(() => null)
       if (balance !== null && balance < op.amount) return true
@@ -462,39 +485,39 @@ export class SignerEngine {
     return false
   }
 
-  async #authorizationTaken(op: Operation, token: TokenPolicy | undefined, from: Address): Promise<boolean> {
+  async #authorizationTaken(chain: Client, op: Operation, token: TokenPolicy | undefined, from: Address): Promise<boolean> {
     if (!op.authNonce || !token) return false
-    return this.#read(() => authorizationUsed(this.#client, token.address, from, op.authNonce!), token.address)
+    return this.#read(chain, () => authorizationUsed(chain, token.address, from, op.authNonce!), token.address)
   }
 
   // ---- 交易方案 ----
 
   /** 付给 relayer 自己的 0 值交易：不碰代币合约，只消费 nonce，仍受 R8/R11/R14 约束。 */
-  async #cancelPlan(existing: Operation, nonce: number, fees: Fees): Promise<Plan> {
+  async #cancelPlan(chain: Client, existing: Operation, nonce: number, fees: Fees): Promise<Plan> {
     const recipient = this.#keys.relayer.address
     const call: Call = { to: recipient, value: 0n, data: '0x' }
     const { authNonce, sourceBalance, startBlock, startBlockHash = null } = existing
     return {
-      account: this.#keys.relayer, call, gas: CANCEL_GAS, recipient, cost: await this.#cost(call, nonce, CANCEL_GAS, fees),
+      account: this.#keys.relayer, call, gas: CANCEL_GAS, recipient, cost: await this.#cost(chain, call, nonce, CANCEL_GAS, fees),
       topUp: 0n, sent: 0n, authNonce, sourceBalance, startBlock, startBlockHash,
     }
   }
 
   async #transferPlan(a: Admitted, rescue: { emergency: boolean; coldMoved: boolean }): Promise<Plan> {
-    const { p, method, token, source, recipient, cold, sender, nonce, amount, fees, nonceCleanup, cleanupTopUp } = a
+    const { snap: { chain }, p, method, token, source, recipient, cold, sender, nonce, amount, fees, nonceCleanup, cleanupTopUp } = a
     const draft = await this.#draft(a)
     const { call } = draft
     const callsToken = call.data !== '0x'
     if (callsToken) this.#checkExposure(p, token!, method, sender, nonce)
-    const gas = await this.#estimate(sender, call, draft.gasCap, callsToken ? recipient : undefined)
-    if (callsToken) await this.#checkEffect(sender, token!, source.address, recipient, amount, call, gas)
+    const gas = await this.#estimate(chain, sender, call, draft.gasCap, callsToken ? recipient : undefined)
+    if (callsToken) await this.#checkEffect(chain, sender, token!, source.address, recipient, amount, call, gas)
 
     let topUp = 0n
     if (method === 'gas.topUp') {
-      topUp = cleanupTopUp ? await this.#cleanupTopUpAmount(source.address, cold, fees) : await this.#topUpAmount(a)
+      topUp = cleanupTopUp ? await this.#cleanupTopUpAmount(chain, source.address, cold, fees) : await this.#topUpAmount(a)
       call.value = topUp
     }
-    const cost = await this.#cost(method === 'native.transfer' ? { ...call, value: worstByteValue(amount) } : call, nonce, gas, fees)
+    const cost = await this.#cost(chain, method === 'native.transfer' ? { ...call, value: worstByteValue(amount) } : call, nonce, gas, fees)
     let sent = method === 'gas.topUp' ? topUp : amount
     if (method === 'native.transfer') {
       if (nonceCleanup) {
@@ -513,7 +536,7 @@ export class SignerEngine {
     if (!exempt && value < (cost + topUp) * this.#policy.limits.minValueToCost) {
       throw new Rejection('UNECONOMIC', '归集价值没有明显高于手续费')
     }
-    if (method === 'erc20.transfer' && (await this.#client.getBalance({ address: source.address })) < cost) {
+    if (method === 'erc20.transfer' && (await chain.getBalance({ address: source.address })) < cost) {
       throw new Rejection('NEEDS_GAS', '充值地址的原生币不足以支付手续费')
     }
     const { account, authNonce, sourceBalance, startBlock, startBlockHash } = draft
@@ -521,21 +544,19 @@ export class SignerEngine {
   }
 
   /** 核对链上余额并构造交易；calldata 只可能来自这里的几个分支。 */
-  async #draft({ p, method, token, existing, source, recipient, amount, nonceCleanup, cleanupTopUp }: Admitted): Promise<Draft> {
+  async #draft({ snap, p, method, token, existing, source, recipient, amount, nonceCleanup, cleanupTopUp }: Admitted): Promise<Draft> {
     const { gas } = this.#policy.limits
-    const latest = await this.#client.getBlock({ blockTag: 'latest' })
-    const basis = { authNonce: null, startBlock: Number(latest.number), startBlockHash: latest.hash }
+    const { chain } = snap
+    const basis = { authNonce: null, startBlock: Number(snap.number), startBlockHash: snap.hash }
     if (method === 'native.transfer') {
-      const sourceBalance = await this.#client.getBalance({ address: source.address, blockNumber: latest.number })
+      const sourceBalance = await chain.getBalance({ address: source.address })
       if (!nonceCleanup && sourceBalance < amount) throw new Rejection('INSUFFICIENT_BALANCE', '原生币余额不足')
       // 手续费从余额里扣，估算阶段用 1 wei
       return { ...basis, account: source, call: { to: recipient, value: 1n, data: '0x' }, gasCap: gas.native, sourceBalance }
     }
 
     const sourceBalance = await this.#read(
-      () => this.#client.readContract({ address: token!.address, abi: erc20Abi, functionName: 'balanceOf', args: [source.address], blockNumber: latest.number }),
-      token!.address,
-      latest.number,
+      chain, () => chain.readContract({ address: token!.address, abi: erc20Abi, functionName: 'balanceOf', args: [source.address] }), token!.address,
     )
     if (!cleanupTopUp && sourceBalance < amount) throw new Rejection('INSUFFICIENT_BALANCE', '代币余额不足')
     if (method === 'gas.topUp') {
@@ -545,10 +566,10 @@ export class SignerEngine {
       return { ...basis, account: source, call: transferCall(token!, recipient, amount), gasCap: gas.erc20, sourceBalance }
     }
 
-    const authNonce = existing?.authNonce ?? (await this.#authorizationNonce(token!, source.address, p))
+    const authNonce = existing?.authNonce ?? (await this.#authorizationNonce(chain, token!, source.address, p))
     const typedData = transferTypedData(token!.address, token!.domain!, {
       from: source.address, to: recipient, value: amount.toString(), validAfter: '0',
-      validBefore: (latest.timestamp + BigInt(this.#policy.authorizationTtlSeconds)).toString(), nonce: authNonce,
+      validBefore: (snap.timestamp + BigInt(this.#policy.authorizationTtlSeconds)).toString(), nonce: authNonce,
     })
     const { message } = typedData
     const signature = parseSignature(await source.signTypedData!(typedData))
@@ -567,27 +588,25 @@ export class SignerEngine {
    * 上一次的授权只要在当前主链上还没用掉，就复用同一个授权 nonce，不管它当时是失败还是已结算：
    * 旧授权可能仍在有效期内且已被他人看到（失败重试，或结算后被重组回滚），复用才能保证新旧两份在链上互斥。
    */
-  async #authorizationNonce(token: TokenPolicy, from: Address, p: Proposal): Promise<Hex> {
+  async #authorizationNonce(chain: Client, token: TokenPolicy, from: Address, p: Proposal): Promise<Hex> {
     const previous = this.#store.lastRelay(p.index, p.asset)
-    if (previous && !(await this.#authorizationTaken(previous, token, from))) return previous.authNonce!
+    if (previous && !(await this.#authorizationTaken(chain, previous, token, from))) return previous.authNonce!
     return keccak256(stringToHex(`${this.#deployment}:${token.address}:${from}:${p.id}`))
   }
 
   /** 预演并估算 gas；预演失败就不签名。收款冷地址余额非零时额外预留 25,000，覆盖它上链前归零后的 SSTORE 0 -> nonzero。 */
-  async #estimate(sender: Address, call: Call, gasCap: bigint, recipient?: Address): Promise<bigint> {
-    const estimate = await this.#read(async () => {
+  async #estimate(chain: Client, sender: Address, call: Call, gasCap: bigint, recipient?: Address): Promise<bigint> {
+    const estimate = await this.#read(chain, async () => {
       if (call.data !== '0x') {
-        const { data } = await this.#client.call({ account: sender, to: call.to, data: call.data, blockTag: 'latest' })
+        const { data } = await chain.call({ account: sender, to: call.to, data: call.data })
         // 有的代币失败时返回 false 而不 revert；没有返回值（USDT 类）视为成功
         if (data !== undefined && data !== '0x' && BigInt(data) === 0n) throw new Rejection('SIMULATION_FAILED', '代币 transfer 返回 false')
       }
-      // 必须显式用 latest：有的节点默认按 pending 估算，会把待替换的旧交易也算进去
-      return this.#client.estimateGas({ account: sender, ...call, blockTag: 'latest' })
+      // 区块必须显式指定（这里由 chain 钉死）：有的节点默认按 pending 估算，会把待替换的旧交易也算进去
+      return chain.estimateGas({ account: sender, ...call, blockTag: 'latest' })
     }, call.to)
     const held = recipient && call.data !== '0x'
-      ? await this.#client.readContract({
-          address: call.to, abi: erc20Abi, functionName: 'balanceOf', args: [recipient], blockTag: 'latest',
-        }).catch(() => 0n)
+      ? await chain.readContract({ address: call.to, abi: erc20Abi, functionName: 'balanceOf', args: [recipient] }).catch(() => 0n)
       : 0n
     const proportional = (estimate * 12n) / 10n
     const gas = estimate === 21_000n
@@ -598,7 +617,7 @@ export class SignerEngine {
   }
 
   /** 预演转账前后的真实余额：扣费代币在签名之前就会被发现，不必付出任何本金。 */
-  async #checkEffect(sender: Address, token: TokenPolicy, from: Address, to: Address, amount: bigint, call: Call, gas: bigint): Promise<void> {
+  async #checkEffect(chain: Client, sender: Address, token: TokenPolicy, from: Address, to: Address, amount: bigint, call: Call, gas: bigint): Promise<void> {
     const balanceOf = (owner: Address) => ({
       account: sender, to: token.address, data: encodeFunctionData({ abi: erc20Abi, functionName: 'balanceOf', args: [owner] }),
     })
@@ -606,9 +625,8 @@ export class SignerEngine {
       if (!/^0x[0-9a-fA-F]{64}$/.test(data)) throw new Rejection('SIMULATION_FAILED', 'balanceOf 返回数据长度异常')
       return decodeFunctionResult({ abi: erc20Abi, functionName: 'balanceOf', data })
     }
-    await this.#read(async () => {
-      const [block] = await this.#client.simulateBlocks({
-        blockTag: 'latest',
+    await this.#read(chain, async () => {
+      const [block] = await chain.simulateBlocks({
         blocks: [{ calls: [balanceOf(from), balanceOf(to), { account: sender, ...call, gas }, balanceOf(from), balanceOf(to)] }],
       })
       const calls = block!.calls
@@ -650,22 +668,22 @@ export class SignerEngine {
     }
   }
 
-  async #cost(call: Call, nonce: number, gas: bigint, fees: Fees): Promise<bigint> {
-    const cost = gas * fees.maxFeePerGas + (await rollupFee(this.#client, { nonce, gas, ...call, ...fees }))
+  async #cost(chain: Client, call: Call, nonce: number, gas: bigint, fees: Fees): Promise<bigint> {
+    const cost = gas * fees.maxFeePerGas + (await rollupFee(chain, { nonce, gas, ...call, ...fees }))
     if (cost > this.#policy.limits.maxCostPerTx) throw new Rejection('COST_TOO_HIGH', '总手续费（含 L1 费用）超过单笔上限')
     return cost
   }
 
   /** 按随后那笔代币归集的真实需求计算补给额；为在途归集补救时，按它下一次替换要出的价核算。 */
-  async #topUpAmount({ token, source, cold, amount, fees, remedialFor }: Admitted): Promise<bigint> {
+  async #topUpAmount({ snap: { chain }, token, source, cold, amount, fees, remedialFor }: Admitted): Promise<bigint> {
     const call = transferCall(token!, cold, amount)
-    const gas = await this.#estimate(source.address, call, this.#policy.limits.gas.erc20, cold)
+    const gas = await this.#estimate(chain, source.address, call, this.#policy.limits.gas.erc20, cold)
     // 先预演后续代币转账，避免给静态扣费等异常代币白耗 relayer 原生币
-    await this.#checkEffect(source.address, token!, source.address, cold, amount, call, gas)
-    const nonce = await this.#client.getTransactionCount({ address: source.address })
+    await this.#checkEffect(chain, source.address, token!, source.address, cold, amount, call, gas)
+    const nonce = await chain.getTransactionCount({ address: source.address })
     const costAt = (floor: bigint) => {
       const maxFeePerGas = maxBigInt(fees.maxFeePerGas, floor)
-      return this.#cost(call, nonce, gas, { maxFeePerGas, maxPriorityFeePerGas: minBigInt(fees.maxPriorityFeePerGas, maxFeePerGas) })
+      return this.#cost(chain, call, nonce, gas, { maxFeePerGas, maxPriorityFeePerGas: minBigInt(fees.maxPriorityFeePerGas, maxFeePerGas) })
     }
     const replaced = remedialFor && this.#store.signatures(remedialFor.id).at(-1)?.maxFeePerGas
     const cost = replaced === undefined
@@ -674,25 +692,25 @@ export class SignerEngine {
           if (err instanceof Rejection && err.code === 'COST_TOO_HIGH') return costAt(minBump(replaced))
           throw err
         })
-    return this.#shortOfGas(source.address, cost)
+    return this.#shortOfGas(chain, source.address, cost)
   }
 
   /** 代币与原生币同时被重组带走时，只补够一笔 21,000 gas 的清理交易。 */
-  async #cleanupTopUpAmount(source: Address, cold: Address, fees: Fees): Promise<bigint> {
-    const nonce = await this.#client.getTransactionCount({ address: source })
-    return this.#shortOfGas(source, await this.#cost({ to: cold, value: 1n, data: '0x' }, nonce, 21_000n, fees))
+  async #cleanupTopUpAmount(chain: Client, source: Address, cold: Address, fees: Fees): Promise<bigint> {
+    const nonce = await chain.getTransactionCount({ address: source })
+    return this.#shortOfGas(chain, source, await this.#cost(chain, { to: cold, value: 1n, data: '0x' }, nonce, 21_000n, fees))
   }
 
-  async #shortOfGas(source: Address, cost: bigint): Promise<bigint> {
-    const balance = await this.#client.getBalance({ address: source })
+  async #shortOfGas(chain: Client, source: Address, cost: bigint): Promise<bigint> {
+    const { maxTopUp } = this.#policy.limits
+    const balance = await chain.getBalance({ address: source })
     if (balance >= cost) throw new Rejection('GAS_NOT_NEEDED', '充值地址已有足够的原生币')
-    // 留 50% 余量，避免等待期间费用上涨导致二次补给
-    const topUp = (cost * 3n) / 2n - balance
-    if (topUp > this.#policy.limits.maxTopUp) throw new Rejection('TOPUP_TOO_LARGE', '补 gas 金额超过单次上限')
-    return topUp
+    if (cost - balance > maxTopUp) throw new Rejection('TOPUP_TOO_LARGE', '补 gas 金额超过单次上限')
+    // 留 50% 余量，避免等待期间费用上涨导致二次补给；余量是可选的，不能因为它超限而拒绝必需的部分
+    return minBigInt((cost * 3n) / 2n - balance, maxTopUp)
   }
 
-  async #checkRelayerBudget(p: Proposal, recent: Operation[], topUp: bigint, budget: bigint): Promise<void> {
+  async #checkRelayerBudget(chain: Client, p: Proposal, recent: Operation[], topUp: bigint, budget: bigint): Promise<void> {
     const { limits } = this.#policy
     const toAddress = sum(recent.filter((o) => o.index === p.index).map((o) => o.topUp))
     if (topUp > 0n && toAddress + topUp > limits.maxTopUpPerAddressDaily) {
@@ -702,15 +720,15 @@ export class SignerEngine {
       throw new Rejection('BUDGET_EXCEEDED', 'relayer 24 小时总预算耗尽')
     }
     const reserved = sum(this.#store.pendingOperations().filter((o) => o.id !== p.id).map((o) => o.budget))
-    if ((await this.#client.getBalance({ address: this.#keys.relayer.address })) < reserved + budget) {
+    if ((await chain.getBalance({ address: this.#keys.relayer.address })) < reserved + budget) {
       throw new Rejection('RELAYER_UNDERFUNDED', 'relayer 余额不足，请充值')
     }
   }
 
   /** 最小的可用 nonce：跳过未结算及重组后仍未决的操作占用的，同时能填补空洞。 */
-  async #nextNonce(sender: Address): Promise<number> {
+  async #nextNonce(chain: Client, sender: Address): Promise<number> {
     const taken = new Set(this.#store.pendingOperations().filter((o) => o.sender === sender).map((o) => o.nonce))
-    let nonce = await this.#client.getTransactionCount({ address: sender })
+    let nonce = await chain.getTransactionCount({ address: sender })
     while (taken.has(nonce)) nonce++
     return nonce
   }
@@ -727,19 +745,21 @@ export class SignerEngine {
     if (reason) alert(`token-paused:${asset}`, '代币行为异常，已自动熔断', { asset, reason, id: operationId })
   }
 
-  /** 余额与参数都已核对过，此时预演失败只能归因于代币合约自身。 */
-  async #recordSimulationFault(p: Proposal, err: unknown): Promise<void> {
+  /** 余额、nonce、授权状态都在同一个快照上核对过，此时预演失败只能归因于代币合约自身，除非快照本身已被重组掉。 */
+  async #recordSimulationFault(p: Proposal, err: unknown, snap: Snapshot): Promise<void> {
     if (p.asset === 'native' || !(err instanceof Rejection)) return
-    if (err.code === 'SIMULATION_FAILED' || err.code === 'GAS_LIMIT_EXCEEDED') await this.#fault(p.asset, 'simulation', p.index, null)
+    if (err.code !== 'SIMULATION_FAILED' && err.code !== 'GAS_LIMIT_EXCEEDED') return
+    if (await isCanonical(this.#client, snap)) await this.#fault(p.asset, 'simulation', p.index, null)
+    else log.warn('预演所依据的区块已被重组，不计入代币故障', { id: p.id, asset: p.asset, block: snap.number })
   }
 
   /** 确证为合约层故障时转成 SIMULATION_FAILED；节点与网络错误原样抛出，绝不误熔断诚实代币。 */
-  async #read<T>(fn: () => Promise<T>, token: Address, blockNumber?: bigint): Promise<T> {
+  async #read<T>(chain: Client, fn: () => Promise<T>, token: Address): Promise<T> {
     try {
       return await fn()
     } catch (err) {
       if (err instanceof Rejection) throw err
-      if (await isContractFault(this.#client, token, err, blockNumber)) throw new Rejection('SIMULATION_FAILED', errorMessage(err))
+      if (await isContractFault(chain, token, err)) throw new Rejection('SIMULATION_FAILED', errorMessage(err))
       throw err
     }
   }

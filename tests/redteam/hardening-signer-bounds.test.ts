@@ -19,9 +19,9 @@ import { formatUsd, lossBound } from '../../src/signer/loss-bound.ts'
 import { loadPolicy, policySchema } from '../../src/signer/policy.ts'
 import { SignerStore } from '../../src/signer/store.ts'
 import { createMarket } from '../../src/x402/market.ts'
-import { CONFIRMATIONS, setup, tokenAbi } from '../harness.ts'
+import { CONFIRMATIONS, heightOf, setup, tokenAbi } from '../harness.ts'
 import { agentWith, broadcast, createWorld, paused, PLAIN, rejects, relay, round, USD } from './support.ts'
-import { compileSolidity, EVIL_BATCH_SOL, EVIL_LEDGER_SOL, EVIL_SILENT_STEAL_SOL, EVIL_ZOMBIE_EIP3009_SOL, GAS_BURNER_SOL, MULTICALL_SOL } from './hardening-helpers.ts'
+import { compileSolidity, EVIL_BATCH_SOL, EVIL_LEDGER_SOL, EVIL_SILENT_STEAL_SOL, EVIL_ZOMBIE_EIP3009_SOL, GAS_BURNER_SOL, MULTICALL_SOL, signerBehindProxy } from './hardening-helpers.ts'
 
 test('CRIT-1：EIP-3009 relayer 交易回滚后僵尸授权在 validBefore 前保持 pending 锁住敞口，外部执行短缺立即熔断', async (t) => {
   const env = await setup(t, { authorize: true, plain: 'EdgeToken', policy: (base) => referencePolicy(base) })
@@ -843,9 +843,10 @@ contract EvilPrunedTaxToken {
   let aliceHex = ''
   let targetRpc = ''
   let pruneBeforeBlock: bigint | null = null
+  let pruned = 0
   const rpcProxy = createServer((req, res) => {
     const chunks: Buffer[] = []
-    req.on('data', (c: Buffer) => chunks.push(c)).on('end', () => {
+    req.on('data', (c: Buffer) => chunks.push(c)).on('end', async () => {
       const bodyStr = Buffer.concat(chunks).toString('utf8')
       try {
         const parsed = JSON.parse(bodyStr) as { id?: unknown; method?: string; params?: unknown[] }
@@ -856,11 +857,9 @@ contract EvilPrunedTaxToken {
           parsed.method === 'eth_call' &&
           typeof callObj?.data === 'string' &&
           callObj.data.toLowerCase().includes(aliceHex) &&
-          Array.isArray(parsed.params) &&
-          typeof parsed.params[1] === 'string' &&
-          parsed.params[1].startsWith('0x') &&
-          BigInt(parsed.params[1]) === pruneBeforeBlock
+          (await heightOf(env.chain, parsed.params?.[1])) === pruneBeforeBlock
         ) {
+          pruned++
           res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
             jsonrpc: '2.0', id: parsed.id ?? 1, error: { code: -32000, message: 'missing trie node' },
           }))
@@ -906,6 +905,7 @@ contract EvilPrunedTaxToken {
   await env.signer.settle(p.id)
   const st = await env.signer.status()
   assert.equal(st.tokens.find((x) => x.address === env.plain)!.paused, true, '裁剪 blockNumber - 1 时回退 op.sourceBalance 仍必须捕获发送方扣费并熔断')
+  assert.ok(pruned > 0, '测试前提：确实裁剪到了历史读取')
   await assert.rejects(
     env.signer.propose({ ...p, id: randomUUID() }),
     (err: unknown) => err instanceof Rejection && err.code === 'TOKEN_PAUSED',
@@ -1096,24 +1096,23 @@ contract EvilSilentStealR16 {
   let targetRpc = ''
   const PRUNE_WINDOW = 128n
   let latestHead = 0n
+  let pruned = 0
   const rpcProxy = createServer((req, res) => {
     const chunks: Buffer[] = []
-    req.on('data', (c: Buffer) => chunks.push(c)).on('end', () => {
+    req.on('data', (c: Buffer) => chunks.push(c)).on('end', async () => {
       const bodyStr = Buffer.concat(chunks).toString('utf8')
       try {
         const parsed = JSON.parse(bodyStr) as { id?: unknown; method?: string; params?: unknown[] }
         if (
           (parsed.method === 'eth_call' || parsed.method === 'eth_getCode') &&
-          Array.isArray(parsed.params) &&
-          typeof parsed.params[1] === 'string' &&
-          parsed.params[1].startsWith('0x') &&
           latestHead > PRUNE_WINDOW &&
-          BigInt(parsed.params[1]) <= latestHead - PRUNE_WINDOW
+          ((await heightOf(env.chain, parsed.params?.[1])) ?? latestHead) <= latestHead - PRUNE_WINDOW
         ) {
+          pruned++
           res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
             jsonrpc: '2.0',
             id: parsed.id ?? 1,
-            error: { code: -32000, message: `missing trie node at pruned block ${parsed.params[1]}` },
+            error: { code: -32000, message: 'missing trie node at pruned block' },
           }))
           return
         }
@@ -1176,6 +1175,7 @@ contract EvilSilentStealR16 {
   const s1 = await env.signer.settle(p1.id)
   assert.equal(s1.status, 'failed')
   assert.equal((await env.signer.status()).tokens.find((x) => x.address === evilUsd)!.paused, true, '首轮静默盗币即便 startBlock 已被非 archive 节点裁剪也必须立即熔断')
+  assert.ok(pruned > 0, '测试前提：确实裁剪到了历史读取')
   await assert.rejects(
     env.signer.propose({ ...p1, id: randomUUID() }),
     (err: unknown) => err instanceof Rejection && err.code === 'TOKEN_PAUSED',
@@ -3278,3 +3278,160 @@ test('R30-F3（敞口）：深重组让在途总量超限后，同额替换与�
   await rejects(relayed(2), 'EXPOSURE_EXCEEDED')
   await rejects(direct(2), 'EXPOSURE_EXCEEDED')
 })
+
+// ---- R31 ----
+
+const TRANSFER_SELECTORS = { 'erc3009.transferWithAuthorization': '0xe3ee160e', 'erc20.transfer': '0xa9059cbb' } as const
+
+for (const method of ['erc3009.transferWithAuthorization', 'erc20.transfer'] as const) {
+  test(`R31-F1：替换提案预演途中上一版刚好上链（${method}），诚实代币三个地址连续如此也不熔断`, async (t) => {
+    const lab = await settlementLab(t, { evil: false })
+    const { env } = lab
+    const [asset, amount] = method === 'erc20.transfer' ? [env.plain, PLAIN('100')] : [env.usd, USD('100')]
+    const users = ['a', 'b', 'c'].map((ref) => env.user(ref))
+    for (const u of users) {
+      await env.call(asset, 'mint', [u.address, amount])
+      await env.send(u.address, parseEther('0.05'))
+    }
+    let racing: Hex | null = null
+    let raced = 0
+    await signerBehindProxy(t, env, async (rpc, params) => {
+      const data = (params[0] as { data?: string } | undefined)?.data
+      if (!racing || rpc !== 'eth_call' || !data?.startsWith(TRANSFER_SELECTORS[method])) return
+      const raw = racing
+      racing = null
+      await env.wait(await env.chain.sendRawTransaction({ serializedTransaction: raw }))
+      raced++
+    })
+    for (const u of users) {
+      const op = await lab.sweep(u.index, amount, { method, asset, maxFeePerGas: parseGwei('3').toString() })
+      racing = op.raw
+      await lab.sweep(u.index, amount, {
+        id: op.id, method, asset, attempt: 1, maxFeePerGas: parseGwei('4').toString(), maxPriorityFeePerGas: parseGwei('1.2').toString(),
+      }).catch((err: unknown) => assert.ok(err instanceof Rejection && err.code !== 'SIMULATION_FAILED', String(err)))
+      await env.mine(CONFIRMATIONS)
+      assert.equal((await env.signer.settle(op.id)).status, 'settled')
+    }
+    assert.equal(raced, 3, '测试前提：每次都在预演途中出块')
+    assert.equal(await lab.paused(asset), false)
+  })
+}
+
+test('R31-F1：预演所依据的区块随后被重组掉，由此产生的回滚不计入代币故障；没有重组时照常计入', async (t) => {
+  const lab = await settlementLab(t, { evil: false })
+  const { env } = lab
+  const amount = USD('100')
+  const users = [await lab.funded('a', amount), await lab.funded('b', amount), await lab.funded('c', amount)]
+  let reorg = true
+  let failing = 0
+  await signerBehindProxy(t, env, async (rpc, params) => {
+    const data = (params[0] as { data?: string } | undefined)?.data
+    if (!failing || rpc !== 'eth_call' || !data?.startsWith(TRANSFER_SELECTORS['erc3009.transferWithAuthorization'])) return
+    failing--
+    // 有的节点仍会提供孤块状态：对签名机而言就是一次真实的合约回滚
+    if (reorg) {
+      await env.chain.request({ method: 'anvil_rollback', params: [1] } as never)
+      await env.chain.increaseTime({ seconds: 7 })
+      await env.mine(2)
+    }
+    return { error: { code: 3, message: 'execution reverted', data: '0x' } }
+  })
+  const attempt = async () => {
+    for (const u of users) {
+      await env.mine(1)
+      failing = 1
+      await rejects(lab.sweep(u.index, amount), 'SIMULATION_FAILED')
+      assert.equal(failing, 0)
+    }
+  }
+  await attempt()
+  assert.equal(await lab.paused(), false, '重组造成的回滚不是代币的错')
+  reorg = false
+  await attempt()
+  assert.equal(await lab.paused(), true, '同样的回滚发生在稳定的区块上仍计为故障')
+})
+
+for (const { trigger, method, companion } of [
+  { trigger: 'eth_call', method: 'erc3009.transferWithAuthorization', companion: false },
+  { trigger: 'eth_simulateV1', method: 'erc3009.transferWithAuthorization', companion: true },
+  { trigger: 'eth_getLogs', method: 'erc3009.transferWithAuthorization', companion: false },
+  { trigger: 'eth_call', method: 'erc20.transfer', companion: false },
+  { trigger: 'eth_getBalance', method: 'native.transfer', companion: false },
+] as const) {
+  test(`R31-F2：结算 ${method} 读到 ${trigger} 时发生重组，本轮作废而不熔断；重新上链后正常结算`, async (t) => {
+    const lab = await settlementLab(t, { evil: false })
+    const { env } = lab
+    const user = env.user('u0')
+    const native = method === 'native.transfer'
+    const [asset, amount] = native ? ['native' as const, parseEther('0.5')] : method === 'erc20.transfer' ? [env.plain, PLAIN('200')] : [env.usd, USD('200')]
+    if (!native) await env.call(asset as Address, 'mint', [user.address, amount])
+    await env.send(user.address, parseEther('0.5'))
+    let reorg: (() => Promise<void>) | null = null
+    let running: Promise<void> | null = null
+    await signerBehindProxy(t, env, async (rpc) => {
+      if (reorg && rpc === trigger) {
+        running = reorg()
+        reorg = null
+      }
+      await running // 并发的读取一律等分叉完成，保证它们落在新的主链上
+    })
+    const op = await lab.sweep(user.index, amount, { method, asset })
+    const snapshot = await env.chain.snapshot()
+    await lab.sameBlock(...(companion ? [await lab.callFrom(lab.outsider, '0x', lab.outsider.address)] : []), op.raw)
+
+    reorg = async () => {
+      await env.chain.revert({ id: snapshot })
+      await env.chain.increaseTime({ seconds: 7 })
+      await env.mine(CONFIRMATIONS + 3)
+    }
+    assert.equal((await env.signer.settle(op.id)).status, 'pending')
+    assert.ok(running, '测试前提：重组确实发生在结算途中')
+    if (!native) assert.equal(await lab.paused(asset as Address), false)
+
+    await lab.sameBlock(op.raw)
+    assert.equal((await env.signer.settle(op.id)).status, 'settled')
+    if (!native) assert.equal(await lab.paused(asset as Address), false)
+  })
+}
+
+for (const robbed of [false, true]) {
+  test(`R31-F6：深重组后同一笔 Multicall 付往三个冷地址，${robbed ? '其中一笔被盗仍首笔熔断' : '全部足额到账时不因配对顺序误熔断'}`, async (t) => {
+    const lab = await settlementLab(t)
+    const { env } = lab
+    const amount = USD('100')
+    const batcher = await deployBatcher(env)
+    const [cold1, cold2, cold3] = [env.cold, privateKeyToAccount(generatePrivateKey()), privateKeyToAccount(generatePrivateKey())]
+    const [victim, twice] = [await lab.funded('victim', amount), await lab.funded('twice', amount * 2n)]
+    if (robbed) await lab.act('setBehavior', victim.address, EVIL_STEAL)
+    const rotate = async (to: typeof cold1) => env.signer.authorizeDestination(await env.authorization(to))
+    const bumped = { attempt: 1, maxFeePerGas: parseGwei('6').toString(), maxPriorityFeePerGas: parseGwei('1.5').toString() }
+
+    // 同一充值地址的两份授权：先签的一份可付 cold1 或 cold2，后签的一份只付 cold1
+    const snapshot = await env.chain.snapshot()
+    const first = await lab.sweep(twice.index, amount)
+    await rotate(cold2)
+    const moved = await lab.sweep(twice.index, amount, { ...bumped, id: first.id, destination: cold2.address })
+    await lab.sameBlock(moved.raw)
+    assert.equal((await env.signer.settle(first.id)).status, 'settled')
+    await rotate(cold1)
+    const second = await lab.sweep(twice.index, amount)
+    await rotate(cold3)
+    const last = await lab.sweep(victim.index, amount, { destination: cold3.address })
+
+    await env.chain.revert({ id: snapshot })
+    await env.mine(CONFIRMATIONS + 3)
+    assert.equal((await env.signer.settle(first.id)).status, 'pending')
+    const calls = [last, moved, second].map((o) => parseTransaction(o.raw).data!)
+    const nonce = await env.chain.getTransactionCount({ address: lab.outsider.address })
+    const batch = await lab.outsider.signTransaction({
+      type: 'eip1559', chainId: 31337, nonce, to: batcher, data: batchCall(env.usd, calls), gas: 600_000n,
+      maxFeePerGas: parseGwei('5'), maxPriorityFeePerGas: parseGwei('1'),
+    })
+    const [receipt] = await lab.sameBlock(batch)
+    assert.equal(receipt!.status, 'success')
+    const received = await Promise.all([cold1, cold2, cold3].map((c) => env.tokenBalance(env.usd, c.address)))
+    assert.deepEqual(received, [amount, amount, robbed ? 0n : amount])
+    await env.signer.settle(last.id)
+    assert.equal(await lab.paused(), robbed)
+  })
+}

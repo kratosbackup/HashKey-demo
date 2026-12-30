@@ -166,11 +166,13 @@ export class X402Guard {
     const existing = this.#store.x402Payment(id)
     if (!existing) throw new Rejection('UNKNOWN_OPERATION', '没有该付款的签名记录')
     const now = await this.#clock.now()
-    for (const open of this.#store.x402Open()) await this.#refresh(open, now)
-    const payment = this.#store.x402Payment(id)!
-    if (this.#store.x402Undelivered(payment.resource) >= x402.maxUndelivered) {
+    for (const open of this.#store.x402Open()) if (open.id !== id) await this.#refresh(open, now)
+    // 必须在刷新这一笔之前判定：刚结算、正在宣告已交付的付款不能算进未交付；而早已计入的付款不能反过来远程解除暂停
+    if (this.#store.x402Undelivered(existing.resource) >= x402.maxUndelivered) {
       throw new Rejection('RESOURCE_SUSPENDED', '该资源已因多次收款未交付被暂停，需离线手工 reset-x402 恢复')
     }
+    if (existing.status === 'open') await this.#refresh(existing, now, true)
+    const payment = this.#store.x402Payment(id)!
     if (payment.status === 'expired') {
       throw new Rejection('UNKNOWN_OPERATION', '已过期的未付款记录不能标记为已交付')
     }
@@ -178,14 +180,14 @@ export class X402Guard {
     if (!this.#store.x402Delivered(id)) throw new Rejection('UNKNOWN_OPERATION', '没有该付款的签名记录')
   }
 
-  async #refresh(payment: X402Payment, now: number): Promise<void> {
+  async #refresh(payment: X402Payment, now: number, delivered = false): Promise<void> {
     const final = await finalHeight(this.#client, this.#policy.finality)
     if (final < 0) return
     const token = this.#policy.x402!.asset
     const blockNumber = BigInt(final)
     if (await this.#used(token, payment.nonce, blockNumber)) {
       this.#store.concludeX402(payment.id, 'settled', await this.#settlementHash(token, payment, blockNumber), now)
-      if (this.#store.x402Undelivered(payment.resource) >= this.#policy.x402!.maxUndelivered) {
+      if (!delivered && this.#store.x402Undelivered(payment.resource) >= this.#policy.x402!.maxUndelivered) {
         alert(`x402-suspended:${payment.resource}`, '资源多次收款而未交付，已停止向它付款', { resource: payment.resource })
       }
       return

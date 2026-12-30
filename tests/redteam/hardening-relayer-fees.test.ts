@@ -2679,3 +2679,71 @@ contract FlatL1Oracle { function getL1Fee(bytes calldata) external pure returns 
     assert.equal(await env.chain.getTransactionCount({ address: env.relayer }), 1, '恰好补气一次')
   })
 }
+
+// ---- R31 ----
+
+test('R31-F3：补气额的 50% 余量夹到单次上限，必需部分不超限就放行，且补完足够支付归集', async (t) => {
+  for (const { maxTopUp, code } of [{ maxTopUp: '0.006', code: null }, { maxTopUp: '0.005', code: 'TOPUP_TOO_LARGE' }] as const) {
+    const env = await setup(t, {
+      policy: (base) => ({
+        ...base,
+        limits: {
+          ...base.limits, maxFeePerGasGwei: '50', maxPriorityFeePerGasGwei: '2', maxCostPerTx: '0.006',
+          maxTopUp, maxTopUpPerAddressDaily: '0.012', relayerDailyBudget: '0.1', minValueToCost: 1,
+        },
+      }),
+    })
+    const { runtime } = compileSolidity(`pragma solidity ^0.8.20;
+contract FlatL1Oracle { function getL1Fee(bytes calldata) external pure returns (uint256) { return 0.002 ether; } }`, 'FlatL1Oracle')
+    await env.chain.setCode({ address: OP_GAS_PRICE_ORACLE, bytecode: runtime })
+    await env.send(env.relayer, parseEther('1'))
+    const user = env.user('u0')
+    await env.call(env.plain, 'mint', [user.address, PLAIN('100')])
+    await atBaseFee(env, '25')
+    const base = {
+      attempt: 0, chainId: 31337, index: user.index, asset: env.plain, amount: PLAIN('100').toString(),
+      maxFeePerGas: parseGwei('35').toString(), maxPriorityFeePerGas: parseGwei('1').toString(),
+    }
+    const topUp: Proposal = { ...base, id: randomUUID(), method: 'gas.topUp', destination: user.address }
+    if (code) {
+      await rejects(env.signer.propose(topUp), code)
+      continue
+    }
+    const { raw } = await env.signer.propose(topUp)
+    assert.equal(parseTransaction(raw).value, parseEther(maxTopUp))
+    await env.wait(await env.chain.sendRawTransaction({ serializedTransaction: raw }))
+    await env.mine(CONFIRMATIONS)
+    assert.equal((await env.signer.settle(topUp.id)).status, 'settled')
+    await atBaseFee(env, '25')
+    assert.ok((await env.signer.propose({ ...base, id: randomUUID(), method: 'erc20.transfer', destination: env.cold.address })).raw)
+  }
+})
+
+test('R31-F4：清理交易因冷却等余额以外的原因被拒时，Sweeper 不再多发补气', async (t) => {
+  const env = await setup(t, { policy: (base) => referencePolicy(base, { guards: { ...strictGuards, cooldownSeconds: 1200 } }) })
+  await env.send(env.relayer, parseEther('1'))
+  const user = env.user('u0')
+  await env.send(user.address, parseEther('0.05'))
+  await env.mine(CONFIRMATIONS)
+  const service = await env.online()
+  for (let i = 0; i < 6; i++) {
+    await service.tick()
+    await env.mine(1)
+  }
+  assert.equal(env.store.operations('settled').length, 1, '测试前提：原生币归集刚完成，处于冷却期')
+  await env.chain.setBalance({ address: user.address, value: parseEther('0.01') })
+  const snapshot = await env.chain.snapshot()
+  await env.call(env.plain, 'mint', [user.address, PLAIN('500')])
+  await env.mine(CONFIRMATIONS)
+  await env.chain.setAutomine(false)
+  await service.tick()
+  assert.deepEqual(env.store.operations('open').map((o) => o.method), ['erc20.transfer'])
+  await env.chain.setAutomine(true)
+  await env.chain.revert({ id: snapshot })
+  await env.mine(CONFIRMATIONS + 1)
+  await service.tick()
+
+  const last = env.store.operations().at(-1)!
+  assert.deepEqual([last.method, last.status, last.error], ['native.transfer', 'failed', 'COOLDOWN'])
+  assert.ok(!env.store.operations().some((o) => o.method === 'gas.topUp'))
+})

@@ -288,6 +288,14 @@ export async function setup(t: TestContext, options: Options = {}) {
 
 export type Env = Awaited<ReturnType<typeof setup>>
 
+/** RPC 请求的区块参数指向的高度，按哈希定位的也解析成高度；latest 等标签返回 null。供模拟裁剪节点的代理使用。 */
+export async function heightOf(chain: Env['chain'], block: unknown): Promise<bigint | null> {
+  if (typeof block === 'object' && block !== null && 'blockHash' in block) {
+    return (await chain.getBlock({ blockHash: block.blockHash as Hex })).number
+  }
+  return typeof block === 'string' && block.startsWith('0x') ? BigInt(block) : null
+}
+
 /** 推进服务与区块，直到没有未结束的操作，且没有可归集的账户。 */
 export async function drain(service: OnlineService, env: Env, rounds = 60): Promise<void> {
   for (let i = 0; i < rounds; i++) {

@@ -318,6 +318,7 @@ test('原生币到账核验 #arrived 的 outflow 计入 OP Stack l1Fee', async (
   await env.processes.signer.kill9()
   const simulatedL1Fee = parseEther('0.01')
   const baseClient = connect(env.rpcUrl)
+  let discounted = 0
   const wrappedClient = new Proxy(baseClient, {
     get(target, prop, receiver) {
       if (prop === 'getTransactionReceipt') {
@@ -326,13 +327,13 @@ test('原生币到账核验 #arrived 的 outflow 计入 OP Stack l1Fee', async (
           return args.hash.toLowerCase() === coldOutHash.toLowerCase() ? { ...r, l1Fee: toHex(simulatedL1Fee) } : r
         }
       }
-      if (prop === 'getBalance') {
-        return async (args: { address: Address; blockNumber?: bigint }) => {
-          const bal = await target.getBalance(args as never)
-          if (args.address.toLowerCase() === env.cold.address.toLowerCase() && args.blockNumber === sweepReceipt.blockNumber) {
-            return bal - simulatedL1Fee
-          }
-          return bal
+      if (prop === 'request') {
+        return async (args: { method: string; params: [Address, { blockHash?: Hex }] }, options: never) => {
+          const result = await target.request(args as never, options)
+          const [address, at] = args.params ?? []
+          if (args.method !== 'eth_getBalance' || address!.toLowerCase() !== env.cold.address.toLowerCase() || at!.blockHash !== sweepReceipt.blockHash) return result
+          discounted++
+          return toHex(BigInt(result as Hex) - simulatedL1Fee)
         }
       }
       return Reflect.get(target, prop, receiver)
@@ -344,4 +345,5 @@ test('原生币到账核验 #arrived 的 outflow 计入 OP Stack l1Fee', async (
   const engine = new SignerEngine(wrappedClient, signerStore, loadPolicy(env.paths.policy), Keystore.load(env.paths.keys))
   const settled = await engine.settle(op.id)
   assert.equal(settled.status, 'settled', '计入冷地址转出交易的 l1Fee 后应正常核验为 settled')
+  assert.ok(discounted > 0, '测试前提：确实模拟了 l1Fee 扣款')
 })

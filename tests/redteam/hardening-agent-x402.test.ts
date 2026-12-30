@@ -1512,3 +1512,33 @@ test('RT29-05（INV-8）：误填 xprv 时 AgentService 与 address 命令都拒
   assert.equal(result.output.includes('xprv'), false)
   clean(cliDb)
 })
+
+// ---- R31 ----
+
+test('R31-F5：宣告交付的付款自身刚结算，不能把诚实资源算成已熔断；之后真正的连续未交付仍会熔断且不可远程解除', async (t) => {
+  for (const maxUndelivered of [1, 2]) {
+    const m = await createMarket(t, { x402: { maxUndelivered, cooldownSeconds: 0, dailyBudget: '0.10' } })
+    const suspended = async () => (await m.env.signer.status()).x402!.resources.find((r) => r.url === m.gas)!.suspended
+    const skip = async () => {
+      const id = randomUUID()
+      await m.preempt(await m.authorize(id))
+      await m.env.mine(CONFIRMATIONS)
+      assert.equal((await m.env.signer.x402Settle(id)).status, 'settled')
+      return id
+    }
+    for (let i = 1; i < maxUndelivered; i++) await skip()
+    const id = randomUUID()
+    assert.equal((await exchange(m.gas, await m.authorize(id))).status, 200)
+    await m.env.mine(CONFIRMATIONS)
+    await m.env.signer.x402Delivered(id)
+    await m.env.signer.x402Delivered(id) // 幂等
+    assert.equal(await suspended(), false)
+
+    let last = ''
+    for (let i = 0; i < maxUndelivered; i++) last = await skip()
+    assert.equal(await suspended(), true)
+    await rejects(m.env.signer.x402Delivered(last), 'RESOURCE_SUSPENDED')
+    await rejects(m.authorize(randomUUID()), 'RESOURCE_SUSPENDED')
+    assert.equal(await suspended(), true)
+  }
+})
