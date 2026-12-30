@@ -1,5 +1,5 @@
 import type { Hash, Hex } from 'viem'
-import type { Proposal } from '../shared/protocol.ts'
+import { Rejection, type Proposal } from '../shared/protocol.ts'
 import { Database, META_SCHEMA, type Row } from '../shared/sqlite.ts'
 
 /** Dispatcher 的提案日志：意图先落盘再请求签名，签名先落盘再广播，任何时刻被 kill -9 都能续上。 */
@@ -89,6 +89,7 @@ export class Journal extends Database {
   /** 登记意图。同一 (id, attempt) 已存在时不改动，返回是否为新登记。 */
   record(p: Proposal, options?: { chainTime?: number }): boolean {
     return this.transaction(() => {
+      this.assertReusable(p.id)
       this.run(`INSERT OR IGNORE INTO agent_operations (id, status) VALUES (?, 'open')`, p.id)
       return this.run(
         'INSERT OR IGNORE INTO agent_attempts (id, attempt, proposal, created_at, chain_time) VALUES (?, ?, ?, ?, ?)',
@@ -99,7 +100,10 @@ export class Journal extends Database {
 
   saveSignature(p: Proposal, hash: Hash, raw: Hex): void {
     this.transaction(() => {
-      this.run('UPDATE agent_attempts SET hash = ?, raw = ? WHERE id = ? AND attempt = ?', hash, raw, p.id, p.attempt)
+      const status = this.#status(p.id)
+      const saved = status === 'open'
+        && this.run('UPDATE agent_attempts SET hash = ?, raw = ? WHERE id = ? AND attempt = ?', hash, raw, p.id, p.attempt) > 0
+      if (!saved) throw new Error(`签名没有对应的未决意图: ${p.id}#${p.attempt}（${status ?? '未登记'}）`)
       this.run('DELETE FROM agent_rejections WHERE idx = ? AND asset = ?', p.index, p.asset)
     })
   }
@@ -112,26 +116,8 @@ export class Journal extends Database {
         `UPDATE agent_operations SET status = 'rejected', reason = ? WHERE id = ? AND NOT EXISTS (SELECT 1 FROM agent_attempts a WHERE a.id = agent_operations.id)`,
         code, p.id,
       )
-      if (!options?.recordBackoff) {
-        // 不可信提案（recordBackoff !== true）绝不得覆写或清零确定性路径已写入的 retry_after 退避状态；
-        // 仅当该账户尚无生效中的确定性退避（retry_after = 0）时才更新最近拒绝码供观测展示。
-        const prev = this.rejection(p.index, p.asset)
-        if (prev && prev.retryAfter > 0) return
-        this.run(
-          `INSERT INTO agent_rejections (idx, asset, code, count, retry_after, balance) VALUES (?, ?, ?, 0, 0, NULL)
-           ON CONFLICT (idx, asset) DO UPDATE SET code = excluded.code, count = 0, retry_after = 0, balance = NULL`,
-          p.index, p.asset, code,
-        )
-        return
-      }
-      if (!BACKOFF_CODES.has(code)) {
-        this.run(
-          `INSERT INTO agent_rejections (idx, asset, code, count, retry_after, balance) VALUES (?, ?, ?, 0, 0, NULL)
-           ON CONFLICT (idx, asset) DO UPDATE SET code = excluded.code, count = 0, retry_after = 0, balance = NULL`,
-          p.index, p.asset, code,
-        )
-        return
-      }
+      if (!options?.recordBackoff) return this.noteRejection(p, code)
+      if (!BACKOFF_CODES.has(code)) return this.#setLastCode(p, code)
       const prev = this.rejection(p.index, p.asset)
       const count = prev && prev.code === code ? prev.count + 1 : 1
       const delaySec = Math.min(1_200, 60 * (1 << Math.min(count - 1, 5)))
@@ -143,6 +129,29 @@ export class Journal extends Database {
         p.index, p.asset, code, count, retryAfter, balance,
       )
     })
+  }
+
+  /** 只更新供观测展示的最近拒绝码，不动任何意图；不可信提案绝不能覆写确定性路径已写入的退避。 */
+  noteRejection(p: Proposal, code: string): void {
+    if ((this.rejection(p.index, p.asset)?.retryAfter ?? 0) === 0) this.#setLastCode(p, code)
+  }
+
+  #setLastCode(p: Proposal, code: string): void {
+    this.run(
+      `INSERT INTO agent_rejections (idx, asset, code, count, retry_after, balance) VALUES (?, ?, ?, 0, 0, NULL)
+       ON CONFLICT (idx, asset) DO UPDATE SET code = excluded.code, count = 0, retry_after = 0, balance = NULL`,
+      p.index, p.asset, code,
+    )
+  }
+
+  /** 已有结论的 id 永不复用：签名机若把它当新提案签出，这里却记着已结束，那份签名就再也没有人广播和结算。 */
+  assertReusable(id: string): void {
+    const status = this.#status(id)
+    if (status !== null && status !== 'open') throw new Rejection('OPERATION_CLOSED', `该 id 已结束（${status}），请使用新的 id`)
+  }
+
+  #status(id: string): Status | null {
+    return (this.get('SELECT status FROM agent_operations WHERE id = ?', id)?.status as Status | undefined) ?? null
   }
 
   conclude(id: string, status: Status, result: { hash?: Hash; blockNumber?: number; blockHash?: Hash; reason?: string } = {}): void {

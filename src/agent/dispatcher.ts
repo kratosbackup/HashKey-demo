@@ -4,12 +4,16 @@ import { erc20Abi, LOCAL_CHAIN_ID, type Fees } from '../shared/chain.ts'
 import type { Sources } from '../online/sources.ts'
 import type { LedgerStore } from '../online/store.ts'
 import { crashpoint } from '../shared/crashpoint.ts'
+import { buildReplacement, computeInitialFees, feePolicyOf, type Market } from '../shared/fees.ts'
 import { alert, errorMessage, log } from '../shared/log.ts'
 import { proposalSchema, Rejection, type Proposal, type SignerClient, type SignerStatus } from '../shared/protocol.ts'
+import { isSelfCancelRaw } from '../shared/self-cancel.ts'
 import type { Journal, JournalAttempt, JournalOperation } from './journal.ts'
 
 /** 结论所在区块在这么多块以内仍会复查是否被重组。 */
 const RECHECK_DEPTH = 512
+/** 出价时为 base fee 上涨预留的百分比。 */
+const HEADROOM_PCT = 25n
 
 export interface Outcome {
   accepted: number
@@ -58,30 +62,35 @@ export class Dispatcher {
   async #submitOne(raw: unknown, nowSec?: number, recordBackoff = false): Promise<'accepted' | 'replayed' | string> {
     const parsed = proposalSchema.safeParse(raw)
     try {
-      // 格式非法或与已登记内容冲突的，照样交给签名机裁决，但不进日志
-      if (!parsed.success || this.#conflicts(parsed.data)) {
+      // 格式非法的照样交给签名机裁决，计入它的提案限流
+      if (!parsed.success) {
         await this.#signer.propose(raw as Proposal)
         return 'accepted'
       }
-      // RT25-06：识别针对本地已签出 open 意图的精确幂等重放，单独计为 replayed 而不计入 accepted 有效进度，防伪造进度绕过 fallback:scheduler
-      const existingAttempt = this.#journal.attempts(parsed.data.id).find((a) => a.attempt === parsed.data.attempt)
-      const isAlreadySignedReplay = existingAttempt !== undefined && existingAttempt.raw !== null
+      const p = parsed.data
+      // 已有结论的 id 在这里抛出 OPERATION_CLOSED，绝不到达签名机
+      this.#journal.assertReusable(p.id)
+      const known = this.#journal.attempts(p.id).find((a) => a.attempt === p.attempt)
+      if (known && JSON.stringify(known.proposal) !== JSON.stringify(p)) {
+        // 本地没有签名时，签名机可能从未见过这个 id，会把冲突内容当新提案签出，而日志里记的是另一份：只能在本地拒绝
+        if (known.raw === null) {
+          this.#journal.noteRejection(p, 'ID_REUSED')
+          return 'ID_REUSED'
+        }
+        await this.#signer.propose(p)
+        return 'accepted'
+      }
       const chainTime = nowSec ?? (await this.#latestTimestamp())
-      this.#journal.record(parsed.data, { chainTime })
+      this.#journal.record(p, { chainTime })
       crashpoint('agent:after-intent')
-      const code = await this.#sign(parsed.data, 0, chainTime, recordBackoff)
-      if (code === null) return isAlreadySignedReplay ? 'replayed' : 'accepted'
-      return code
+      const code = await this.#sign(p, 0, chainTime, recordBackoff)
+      // 对已签名意图的幂等重放不算有效进度，防止伪造进度绕过 fallback:scheduler
+      return code ?? (known?.raw ? 'replayed' : 'accepted')
     } catch (err) {
       if (err instanceof Rejection) return err.code
       alert('agent-submit', '提交提案失败，稍后重试', { error: errorMessage(err) })
       return 'UNAVAILABLE'
     }
-  }
-
-  #conflicts(p: Proposal): boolean {
-    const existing = this.#journal.attempts(p.id).find((a) => a.attempt === p.attempt)
-    return existing !== undefined && JSON.stringify(existing.proposal) !== JSON.stringify(p)
   }
 
   /** 请求签名、落盘、广播；对同一 attempt 可以安全地重复执行。返回拒绝码，成功为 null。 */
@@ -116,13 +125,11 @@ export class Dispatcher {
           alert(`moved:${p.id}`, '冷地址已变更且当前无有效冷地址，等待处理', { id: p.id })
           return err.code
         }
-        const [baseFee, nowFees] = await Promise.all([this.#sources.latestBaseFee(), this.#sources.currentFees()])
-        const next = bump(p, latest, baseFee, nowFees)
+        const next = buildReplacement(p, latest, await this.#market(), HEADROOM_PCT)
         if (!next) {
           alert(`moved:${p.id}`, '冷地址已变更但加价会超过策略上限，等待处理', { id: p.id })
           return err.code
         }
-        next.destination = latest.destination.address
         const chainTime = nowSec ?? (await this.#latestTimestamp())
         this.#journal.record(next, { chainTime })
         if (depth < 2) {
@@ -222,24 +229,14 @@ export class Dispatcher {
           const depositAddress = this.#ledger?.addresses().find((a) => a.index === last.proposal.index)?.address
             ?? (last.raw ? await recoverTransactionAddress({ serializedTransaction: last.raw as TransactionSerialized }) : undefined)
           if (depositAddress) {
-            const [tokenBal, ethBal, baseFee, nowFees] = await Promise.all([
+            const [tokenBal, ethBal, market] = await Promise.all([
               this.#sources.primary.readContract({ address: last.proposal.asset, abi: erc20Abi, functionName: 'balanceOf', args: [depositAddress] }).catch(() => null),
               this.#sources.primary.getBalance({ address: depositAddress }),
-              this.#sources.latestBaseFee(),
-              this.#sources.currentFees(),
+              this.#market(),
             ])
-            const feeCap = BigInt(status.maxFeePerGas)
-            const tipCap = BigInt(status.maxPriorityFeePerGas)
-            if (baseFee <= feeCap && nowFees.maxPriorityFeePerGas <= tipCap) {
-              const safeInitialFeeCap = feeCap >= 11n ? (feeCap * 10n) / 11n : feeCap
-              const safeInitialTipCap = tipCap >= 11n ? (tipCap * 10n) / 11n : tipCap
-              const effectiveInitialFeeCap = baseFee <= safeInitialFeeCap ? safeInitialFeeCap : feeCap
-              const maxFee = baseFee > (nowFees.maxFeePerGas < effectiveInitialFeeCap ? nowFees.maxFeePerGas : effectiveInitialFeeCap)
-                ? baseFee
-                : (nowFees.maxFeePerGas < effectiveInitialFeeCap ? nowFees.maxFeePerGas : effectiveInitialFeeCap)
-              const tipRoom = maxFee - baseFee
-              const cappedTip = nowFees.maxPriorityFeePerGas < safeInitialTipCap ? nowFees.maxPriorityFeePerGas : safeInitialTipCap
-              const tip = (cappedTip < tipRoom ? cappedTip : tipRoom) < maxFee ? (cappedTip < tipRoom ? cappedTip : tipRoom) : maxFee
+            const fees = computeInitialFees(feePolicyOf(status), market, HEADROOM_PCT)
+            if (fees) {
+              const { maxFeePerGas: maxFee, maxPriorityFeePerGas: tip } = fees
               const opAmount = BigInt(last.proposal.amount)
               const priced: Proposal = {
                 ...last.proposal,
@@ -330,7 +327,8 @@ export class Dispatcher {
             log.warn('同地址已有活跃操作，跳过重播已挂起的旧签名', { id: op.id, method: last.proposal.method, index: last.proposal.index })
             return
           }
-          if (!indexBusy) this.#journal.conclude(op.id, 'open')
+          // 接下来会重播或加价替换它，它就重新成为未决操作
+          this.#journal.conclude(op.id, 'open')
         }
         return this.#push(attempts, status)
       }
@@ -355,17 +353,12 @@ export class Dispatcher {
       if (!moved) await this.#broadcast(raw!)
       return
     }
-    const [baseFeePerGas, nowFees, chainNowSec] = await Promise.all([
-      this.#sources.latestBaseFee(),
-      this.#sources.currentFees(),
-      this.#latestTimestamp(),
-    ])
+    const [market, chainNowSec] = await Promise.all([this.#market(), this.#latestTimestamp()])
     const stuck = (last.createdAt > 0 && Date.now() - last.createdAt >= this.#stuckAfterMs)
       || (last.chainTime > 0 && (chainNowSec - last.chainTime) * 1000 >= this.#stuckAfterMs)
-    if (moved || baseFeePerGas > BigInt(proposal.maxFeePerGas) || stuck) {
-      const next = bump(proposal, status, baseFeePerGas, nowFees)
+    if (moved || market.baseFee > BigInt(proposal.maxFeePerGas) || stuck) {
+      const next = buildReplacement(proposal, status, market, HEADROOM_PCT)
       if (next) {
-        if (moved) next.destination = status.destination!.address
         this.#journal.record(next, { chainTime: chainNowSec })
         const code = await this.#sign(next, 0, chainNowSec)
         if (code === null) {
@@ -413,22 +406,9 @@ export class Dispatcher {
       ?? (raw ? await recoverTransactionAddress({ serializedTransaction: raw as TransactionSerialized }) : undefined)
     if (!depositAddress) return 'NEEDS_GAS'
     // RT25-03：补救性 gas.topUp 交易本身采用当前安全市场费率（与目标 erc20 替换费率解耦），避免原样抄写 >feeCap/>safeInitialTipCap 撞 FEE_TOO_HIGH
-    const [status, baseFee, nowFees] = await Promise.all([
-      this.#signer.status(),
-      this.#sources.latestBaseFee(),
-      this.#sources.currentFees(),
-    ])
-    const feeCap = BigInt(status.maxFeePerGas)
-    const tipCap = BigInt(status.maxPriorityFeePerGas)
-    const safeInitialFeeCap = feeCap >= 11n ? (feeCap * 10n) / 11n : feeCap
-    const safeInitialTipCap = tipCap >= 11n ? (tipCap * 10n) / 11n : tipCap
-    const effectiveInitialFeeCap = baseFee <= safeInitialFeeCap ? safeInitialFeeCap : feeCap
-    const effectiveInitialTipCap = baseFee > safeInitialFeeCap && nowFees.maxPriorityFeePerGas > safeInitialTipCap ? tipCap : safeInitialTipCap
-    const cappedNowFee = nowFees.maxFeePerGas < effectiveInitialFeeCap ? nowFees.maxFeePerGas : effectiveInitialFeeCap
-    const maxFee = baseFee > cappedNowFee ? baseFee : cappedNowFee
-    const tipRoom = maxFee > baseFee ? maxFee - baseFee : maxFee
-    const cappedTip = nowFees.maxPriorityFeePerGas < effectiveInitialTipCap ? nowFees.maxPriorityFeePerGas : effectiveInitialTipCap
-    const tip = (cappedTip < tipRoom ? cappedTip : tipRoom) < maxFee ? (cappedTip < tipRoom ? cappedTip : tipRoom) : maxFee
+    const [status, market] = await Promise.all([this.#signer.status(), this.#market()])
+    const fees = computeInitialFees(feePolicyOf(status), market, HEADROOM_PCT)
+    if (!fees) return 'NEEDS_GAS'
     const topUp: Proposal = {
       id: randomUUID(),
       attempt: 0,
@@ -438,8 +418,8 @@ export class Dispatcher {
       asset: next.asset,
       amount: next.amount,
       destination: depositAddress,
-      maxFeePerGas: maxFee.toString(),
-      maxPriorityFeePerGas: tip.toString(),
+      maxFeePerGas: fees.maxFeePerGas.toString(),
+      maxPriorityFeePerGas: fees.maxPriorityFeePerGas.toString(),
     }
     const chainTime = await this.#latestTimestamp()
     this.#journal.record(topUp, { chainTime })
@@ -459,50 +439,17 @@ export class Dispatcher {
     }
   }
 
+  async #market(): Promise<Market> {
+    const [baseFee, { maxPriorityFeePerGas }] = await Promise.all([this.#sources.latestBaseFee(), this.#sources.currentFees()])
+    return { baseFee, marketTip: maxPriorityFeePerGas }
+  }
+
   #blockHash(number: number) {
     return this.#sources.blockHash(number)
   }
 }
 
+/** 以 Dispatcher 的预留比例计算下一版替换提案。 */
 export function bump(p: Proposal, status: SignerStatus, baseFee: bigint, now?: Fees): Proposal | null {
-  if (p.attempt >= 200) return null
-  const min = (a: bigint, b: bigint) => (a < b ? a : b)
-  const max = (a: bigint, b: bigint) => (a > b ? a : b)
-  const raise = (v: string) => {
-    const n = BigInt(v)
-    return n === 0n ? 1n : (n * 11n + 9n) / 10n
-  }
-  const [feeCap, tipCap] = [BigInt(status.maxFeePerGas), BigInt(status.maxPriorityFeePerGas)]
-  if (baseFee > feeCap) return null
-  const minTip = raise(p.maxPriorityFeePerGas)
-  const floor = raise(p.maxFeePerGas)
-  const effectiveTipCap = max(tipCap, minTip)
-  const clampedNowTip = now ? min(now.maxPriorityFeePerGas, effectiveTipCap) : 0n
-  const targetTip = min(max(clampedNowTip, minTip), effectiveTipCap)
-  const atOrAboveFeeCap = baseFee >= feeCap
-  // R24-01 / F-03 / RT27-06B / F7 紧急替换安全梯：旧签贴顶或 baseFee 抵近/触及 feeCap 时，按最小合规步进上浮并留足有效小费
-  const effectiveFeeCap = atOrAboveFeeCap
-    ? max(max(feeCap, floor), baseFee + targetTip)
-    : max(feeCap, floor)
-  if (minTip > effectiveFeeCap) return null
-  const tip = min(targetTip, min(effectiveTipCap, effectiveFeeCap))
-  const wanted = (baseFee * 5n) / 4n + tip
-  const minBaseWithTip = atOrAboveFeeCap ? baseFee + tip : baseFee
-  const maxFeePerGas = min(max(max(wanted, floor), minBaseWithTip), effectiveFeeCap)
-  const finalTip = min(tip, maxFeePerGas)
-  if (finalTip < minTip) return null
-  return {
-    ...p, attempt: p.attempt + 1,
-    maxFeePerGas: maxFeePerGas.toString(), maxPriorityFeePerGas: finalTip.toString(),
-  }
-}
-
-function isSelfCancelRaw(raw: `0x${string}` | null | undefined, relayer: string): boolean {
-  if (!raw) return false
-  try {
-    const tx = parseTransaction(raw)
-    return Boolean(tx.to && tx.to.toLowerCase() === relayer.toLowerCase() && (tx.value ?? 0n) === 0n && (!tx.data || tx.data === '0x'))
-  } catch {
-    return false
-  }
+  return buildReplacement(p, status, { baseFee, marketTip: now?.maxPriorityFeePerGas ?? 0n }, HEADROOM_PCT)
 }

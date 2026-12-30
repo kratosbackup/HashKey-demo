@@ -2,11 +2,16 @@ import { randomUUID } from 'node:crypto'
 import { parseTransaction, type Address } from 'viem'
 import { erc20Abi, LOCAL_CHAIN_ID, type Fees } from '../shared/chain.ts'
 import { crashpoint } from '../shared/crashpoint.ts'
+import { buildReplacement, computeInitialFees, feePolicyOf, type Market } from '../shared/fees.ts'
 import { alert, errorMessage, log } from '../shared/log.ts'
 import { Rejection, type Asset, type Method, type Proposal, type SignerClient, type SignerStatus } from '../shared/protocol.ts'
+import { isSelfCancelRaw } from '../shared/self-cancel.ts'
 import type { Config } from './config.ts'
 import type { Attempt, DepositAddress, LedgerStore, Operation } from './store.ts'
 import type { Sources } from './sources.ts'
+
+/** 出价时为 base fee 上涨预留的百分比。 */
+const HEADROOM_PCT = 50n
 
 /**
  * 归集编排。只提交结构化提案、广播签名机返回的交易、推动结算；没有任何签名能力。
@@ -82,27 +87,11 @@ export class Sweeper {
   async #plan(status: SignerStatus, blocked: { blockedRelayer: boolean; blockedIndices: Set<number> } = { blockedRelayer: false, blockedIndices: new Set() }): Promise<void> {
     const accounts = this.#store.sweepable(Date.now())
     if (accounts.length === 0) return
-    const [baseFee, rawFees] = await Promise.all([this.#sources.latestBaseFee(), this.#sources.currentFees()])
-    const feeCap = BigInt(status.maxFeePerGas)
-    const tipCap = BigInt(status.maxPriorityFeePerGas)
-    if (baseFee > feeCap || rawFees.maxPriorityFeePerGas > tipCap) {
-      alert('network-fee', '网络费用高于策略上限，暂停归集', {
-        baseFee,
-        maxFeePerGas: rawFees.maxFeePerGas,
-        maxPriorityFeePerGas: rawFees.maxPriorityFeePerGas,
-      })
+    const { market, fees } = await this.#initialFees(status)
+    if (!fees) {
+      alert('network-fee', '网络费用高于策略上限，暂停归集', { ...market })
       return
     }
-    // 只要实际 baseFee <= feeCap 即把 1.5x 缓冲夹紧至策略上限，消除 34~49 gwei 静默盲区；
-    // 初始提案在 baseFee <= safeInitialFeeCap 时双向预留至少一轮 +10% 替换余量；
-    // 当 baseFee > safeInitialFeeCap 且网络小费本身超过 safeInitialTipCap（RT25-02）时允许直接用完整 tipCap 避免 FEE_TOO_LOW/FEE_TOO_HIGH 死锁。
-    const safeInitialFeeCap = feeCap >= 11n ? (feeCap * 10n) / 11n : feeCap
-    const safeInitialTipCap = tipCap >= 11n ? (tipCap * 10n) / 11n : tipCap
-    const effectiveInitialFeeCap = baseFee <= safeInitialFeeCap ? safeInitialFeeCap : feeCap
-    const effectiveInitialTipCap = baseFee > safeInitialFeeCap && rawFees.maxPriorityFeePerGas > safeInitialTipCap ? tipCap : safeInitialTipCap
-    const maxFeePerGas = max(baseFee, min(rawFees.maxFeePerGas, effectiveInitialFeeCap))
-    const maxPriorityFeePerGas = min(rawFees.maxPriorityFeePerGas, min(effectiveInitialTipCap, maxFeePerGas - baseFee))
-    const fees: Fees = { maxFeePerGas, maxPriorityFeePerGas: min(maxPriorityFeePerGas, maxFeePerGas) }
     const tokens = new Map(status.tokens.map((t) => [t.address as Asset, t]))
     const localInFlight = new Map<Asset, bigint>()
     for (const op of this.#store.operations('open')) {
@@ -184,19 +173,9 @@ export class Sweeper {
         alert(`moved:${op.id}`, '冷地址已变更且当前无有效冷地址，等待处理', { id: op.id })
         return
       }
-      const [baseFee, now] = await Promise.all([this.#sources.latestBaseFee(), this.#sources.currentFees()])
-      const fees = nextFees(proposal, latest, now, baseFee)
-      if (!fees) {
-        alert(`moved:${op.id}`, '冷地址已变更但加价会超过策略上限，等待处理', { id: op.id })
-        return
-      }
-      this.#store.addAttempt({
-        ...proposal,
-        attempt: attempt.attempt + 1,
-        destination: latest.destination.address,
-        maxFeePerGas: fees.maxFeePerGas.toString(),
-        maxPriorityFeePerGas: fees.maxPriorityFeePerGas.toString(),
-      })
+      const next = buildReplacement(proposal, latest, await this.#market(), HEADROOM_PCT)
+      if (next) this.#store.addAttempt(next)
+      else alert(`moved:${op.id}`, '冷地址已变更但加价会超过策略上限，等待处理', { id: op.id })
       return
     }
     if (err.code === 'BUSY') {
@@ -218,19 +197,8 @@ export class Sweeper {
         const hasOpenTopUp = this.#store.operations('open').some((o) => o.index === op.index && o.method === 'gas.topUp')
         if (!hasOpenTopUp) {
           const { address } = this.#address(op.index)
-          const [baseFee, rawFees] = await Promise.all([this.#sources.latestBaseFee(), this.#sources.currentFees()])
-          const feeCap = BigInt(status.maxFeePerGas)
-          const tipCap = BigInt(status.maxPriorityFeePerGas)
-          const safeInitialFeeCap = feeCap >= 11n ? (feeCap * 10n) / 11n : feeCap
-          const safeInitialTipCap = tipCap >= 11n ? (tipCap * 10n) / 11n : tipCap
-          const effectiveInitialFeeCap = baseFee <= safeInitialFeeCap ? safeInitialFeeCap : feeCap
-          const effectiveInitialTipCap = baseFee > safeInitialFeeCap && rawFees.maxPriorityFeePerGas > safeInitialTipCap ? tipCap : safeInitialTipCap
-          const topUpMaxFee = baseFee <= feeCap ? max(baseFee, min(rawFees.maxFeePerGas, effectiveInitialFeeCap)) : min(BigInt(proposal.maxFeePerGas), feeCap)
-          const topUpTip = min(rawFees.maxPriorityFeePerGas, min(effectiveInitialTipCap, topUpMaxFee > baseFee ? topUpMaxFee - baseFee : topUpMaxFee))
-          await this.#start('gas.topUp', op.index, op.asset, BigInt(proposal.amount), address, {
-            maxFeePerGas: topUpMaxFee,
-            maxPriorityFeePerGas: min(topUpTip, topUpMaxFee),
-          }, status)
+          const { fees } = await this.#initialFees(status)
+          if (fees) await this.#start('gas.topUp', op.index, op.asset, BigInt(proposal.amount), address, fees, status)
           const openedTopUp = this.#store.operations('open').some((o) => o.index === op.index && o.method === 'gas.topUp')
           if (openedTopUp) this.#retryBackoff.delete(op.id)
           else this.#recordRetryBackoff(op.id)
@@ -303,16 +271,9 @@ export class Sweeper {
       return
     }
     if (moved || Date.now() - last.createdAt >= this.#config.stuckAfterMs) {
-      const [baseFee, now] = await Promise.all([this.#sources.latestBaseFee(), this.#sources.currentFees()])
-      const fees = nextFees(last.proposal, status, now, baseFee)
-      if (fees) {
-        this.#store.addAttempt({
-          ...last.proposal,
-          attempt: last.attempt + 1,
-          destination: op.method === 'gas.topUp' ? last.proposal.destination : currentDestination,
-          maxFeePerGas: fees.maxFeePerGas.toString(),
-          maxPriorityFeePerGas: fees.maxPriorityFeePerGas.toString(),
-        })
+      const next = buildReplacement(last.proposal, status, await this.#market(), HEADROOM_PCT)
+      if (next) {
+        this.#store.addAttempt(next)
         await this.#sign(op, this.#store.attempts(op.id).at(-1)!, status)
         if (this.#store.attempts(op.id).length > attempts.length) {
           this.#retryBackoff.delete(op.id)
@@ -373,18 +334,12 @@ export class Sweeper {
       // 只要冷地址变更、当前 baseFee 高于已签 maxFeePerGas 或已超时卡住（且未处于退避期），立即加价/改签疏通 nonce 空洞
       if (!reopened && last && (relayed || blocksActiveNonce)) {
         if (!this.#isBackedOff(op.id)) {
-          const [baseFee, now] = await Promise.all([this.#sources.latestBaseFee(), this.#sources.currentFees()])
-          const needBump = moved || baseFee > BigInt(last.proposal.maxFeePerGas) || Date.now() - last.createdAt >= this.#config.stuckAfterMs
+          const market = await this.#market()
+          const needBump = moved || market.baseFee > BigInt(last.proposal.maxFeePerGas) || Date.now() - last.createdAt >= this.#config.stuckAfterMs
           if (needBump) {
-            const fees = nextFees(last.proposal, status, now, baseFee)
-            if (fees) {
-              this.#store.addAttempt({
-                ...last.proposal,
-                attempt: last.attempt + 1,
-                destination: op.method === 'gas.topUp' ? last.proposal.destination : currentDestination,
-                maxFeePerGas: fees.maxFeePerGas.toString(),
-                maxPriorityFeePerGas: fees.maxPriorityFeePerGas.toString(),
-              })
+            const next = buildReplacement(last.proposal, status, market, HEADROOM_PCT)
+            if (next) {
+              this.#store.addAttempt(next)
               await this.#sign(op, this.#store.attempts(op.id).at(-1)!, status)
               if (this.#store.attempts(op.id).length > attempts.length) {
                 this.#retryBackoff.delete(op.id)
@@ -423,22 +378,12 @@ export class Sweeper {
         const last = this.#store.attempts(op.id).findLast((a) => a.raw !== null)
         if (last) {
           const { address } = this.#address(op.index)
-          const [tokenBal, ethBal, baseFee, rawFees] = await Promise.all([
+          const [tokenBal, ethBal, { fees }] = await Promise.all([
             this.#sources.primary.readContract({ address: op.asset, abi: erc20Abi, functionName: 'balanceOf', args: [address] }).catch(() => null),
             this.#sources.primary.getBalance({ address }),
-            this.#sources.latestBaseFee(),
-            this.#sources.currentFees(),
+            this.#initialFees(status),
           ])
-          const feeCap = BigInt(status.maxFeePerGas)
-          const tipCap = BigInt(status.maxPriorityFeePerGas)
-          if (baseFee <= feeCap && rawFees.maxPriorityFeePerGas <= tipCap) {
-            const safeInitialFeeCap = feeCap >= 11n ? (feeCap * 10n) / 11n : feeCap
-            const safeInitialTipCap = tipCap >= 11n ? (tipCap * 10n) / 11n : tipCap
-            const effectiveInitialFeeCap = baseFee <= safeInitialFeeCap ? safeInitialFeeCap : feeCap
-            const effectiveInitialTipCap = baseFee > safeInitialFeeCap && rawFees.maxPriorityFeePerGas > safeInitialTipCap ? tipCap : safeInitialTipCap
-            const maxFeePerGas = max(baseFee, min(rawFees.maxFeePerGas, effectiveInitialFeeCap))
-            const maxPriorityFeePerGas = min(rawFees.maxPriorityFeePerGas, min(effectiveInitialTipCap, maxFeePerGas - baseFee))
-            const fees: Fees = { maxFeePerGas, maxPriorityFeePerGas: min(maxPriorityFeePerGas, maxFeePerGas) }
+          if (fees) {
             const opAmount = BigInt(last.proposal.amount)
             if (tokenBal !== null && tokenBal >= opAmount) {
               const tokenInfo = status.tokens.find((t) => t.address === op.asset)
@@ -490,6 +435,18 @@ export class Sweeper {
     }
   }
 
+  async #market(): Promise<Market> {
+    const [baseFee, { maxPriorityFeePerGas }] = await Promise.all([this.#sources.latestBaseFee(), this.#sources.currentFees()])
+    return { baseFee, marketTip: maxPriorityFeePerGas }
+  }
+
+  /** 首签出价；网络费用已超出策略上限时 fees 为 null。 */
+  async #initialFees(status: SignerStatus): Promise<{ market: Market; fees: Fees | null }> {
+    const market = await this.#market()
+    const policy = feePolicyOf(status)
+    return { market, fees: market.marketTip > policy.tipCap ? null : computeInitialFees(policy, market, HEADROOM_PCT) }
+  }
+
   #address(index: number): DepositAddress {
     return this.#store.addresses().find((a) => a.index === index)!
   }
@@ -504,51 +461,6 @@ export class Sweeper {
     const failures = (prev?.failures ?? 0) + 1
     const delayMs = Math.min(3_600_000, 30_000 * (1 << Math.min(failures - 1, 10)))
     this.#retryBackoff.set(opId, { failures, nextAt: Date.now() + delayMs })
-  }
-}
-
-function raise(p: Proposal): Pick<Proposal, 'maxFeePerGas' | 'maxPriorityFeePerGas'> {
-  const up = (v: string) => ((BigInt(v) * 115n) / 100n + 1n).toString()
-  return { maxFeePerGas: up(p.maxFeePerGas), maxPriorityFeePerGas: up(p.maxPriorityFeePerGas) }
-}
-
-function nextFees(last: Proposal, status: SignerStatus, now?: Fees, baseFee?: bigint): Fees | null {
-  if (last.attempt >= 200) return null
-  const maxFeeCap = BigInt(status.maxFeePerGas)
-  const maxTipCap = BigInt(status.maxPriorityFeePerGas)
-  if (baseFee !== undefined && baseFee > maxFeeCap) return null
-  if (now && now.maxPriorityFeePerGas > maxTipCap) return null
-  const minBump = (v: string) => {
-    const n = BigInt(v)
-    return n === 0n ? 1n : (n * 11n + 9n) / 10n
-  }
-  const minFee = minBump(last.maxFeePerGas)
-  const minTip = minBump(last.maxPriorityFeePerGas)
-  const effectiveTipCap = max(maxTipCap, minTip)
-  const bumped = raise(last)
-  const clampedNowTip = now ? min(now.maxPriorityFeePerGas, effectiveTipCap) : 0n
-  const targetTip = min(max(clampedNowTip, BigInt(bumped.maxPriorityFeePerGas)), effectiveTipCap)
-  const atOrAboveFeeCap = baseFee !== undefined && baseFee >= maxFeeCap
-  // R24-01 / F-03 / RT27-06B / F7 紧急替换安全梯：旧签贴顶或 baseFee 抵近/触及 feeCap 时，按最小合规步进上浮并留足有效小费
-  const effectiveFeeCap = atOrAboveFeeCap
-    ? max(max(maxFeeCap, minFee), baseFee + targetTip)
-    : max(maxFeeCap, minFee)
-  if (minTip > effectiveFeeCap) return null
-  const clampedNowFee = now ? min(now.maxFeePerGas, effectiveFeeCap) : 0n
-  const minBaseWithTip = atOrAboveFeeCap ? baseFee + targetTip : (baseFee ?? 0n)
-  const maxFeePerGas = min(max(max(clampedNowFee, minBaseWithTip), BigInt(bumped.maxFeePerGas)), effectiveFeeCap)
-  const maxPriorityFeePerGas = min(targetTip, maxFeePerGas)
-  if (maxFeePerGas < minFee || maxPriorityFeePerGas < minTip) return null
-  return { maxFeePerGas, maxPriorityFeePerGas }
-}
-
-function isSelfCancelRaw(raw: `0x${string}` | null | undefined, relayer: Address): boolean {
-  if (!raw) return false
-  try {
-    const tx = parseTransaction(raw)
-    return Boolean(tx.to && tx.to.toLowerCase() === relayer.toLowerCase() && (tx.value ?? 0n) === 0n && (!tx.data || tx.data === '0x'))
-  } catch {
-    return false
   }
 }
 

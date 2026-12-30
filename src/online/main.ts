@@ -48,8 +48,10 @@ async function main([command, arg]: string[]): Promise<void> {
       }
       case 'address': {
         if (!arg) throw new Error('缺少 ref')
+        // 先验证再落盘：误填的 xprv 不能进数据库（INV-8）
+        const book = new AddressBook(config.xpub)
         store.pin('xpub', config.xpub)
-        console.log(toJson(store.allocate(arg, new AddressBook(config.xpub), config.maxUsers), 2))
+        console.log(toJson(store.allocate(arg, book, config.maxUsers), 2))
         return
       }
       case 'deposits':

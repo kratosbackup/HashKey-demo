@@ -16,21 +16,24 @@ export function tokenOf(o: Observation, asset: string): TokenView {
   return token
 }
 
-/** 正常出价：优先预留 25% base fee 上涨空间并夹紧到策略上限内；仅当实际 base fee 超过策略上限时返回 null。 */
+/**
+ * 正常出价：预留 25% base fee 上涨空间，小费至少 1 gwei；策略不允许出价时返回 null。
+ * 本文件运行在只能读取 src/agent 的沙箱里，不能引用 shared/fees.ts，所以单独写一份；
+ * 它必须与 computeInitialFees 逐点相等，由费率网格测试锁定。
+ */
 export function marketBid(o: Observation): Bid | null {
+  const reserve = (cap: bigint) => (cap >= 11n ? (cap * 10n) / 11n : cap)
   const baseFee = BigInt(o.baseFeePerGas)
   const feeCap = BigInt(o.maxFeePerGas)
   const tipCap = BigInt(o.maxPriorityFeePerGas)
-  if (baseFee > feeCap) return null
-  const safeInitialFeeCap = feeCap >= 11n ? (feeCap * 10n) / 11n : feeCap
-  const safeInitialTipCap = tipCap >= 11n ? (tipCap * 10n) / 11n : tipCap
-  const effectiveInitialFeeCap = baseFee <= safeInitialFeeCap ? safeInitialFeeCap : feeCap
-  const observedTip = o.marketPriorityFeePerGas ? BigInt(o.marketPriorityFeePerGas) : 0n
-  const desiredTip = observedTip > GWEI ? observedTip : GWEI
-  const tipLimit = baseFee > safeInitialFeeCap && desiredTip > safeInitialTipCap ? tipCap : safeInitialTipCap
-  const tip = min(desiredTip, min(tipLimit, effectiveInitialFeeCap - baseFee))
-  const maxFeePerGas = min((baseFee * 5n) / 4n + tip, effectiveInitialFeeCap)
-  return { maxFeePerGas, maxPriorityFeePerGas: min(tip, maxFeePerGas) }
+  if (baseFee >= feeCap) return null
+  const observedTip = BigInt(o.marketPriorityFeePerGas ?? 0)
+  const wantedTip = observedTip > GWEI ? observedTip : GWEI
+  const crowded = baseFee > reserve(feeCap)
+  const feeLimit = crowded ? feeCap : reserve(feeCap)
+  const tipLimit = crowded && wantedTip > reserve(tipCap) ? tipCap : reserve(tipCap)
+  const tip = min(min(wantedTip, tipLimit), feeLimit - baseFee)
+  return { maxFeePerGas: min((baseFee * 125n) / 100n + tip, feeLimit), maxPriorityFeePerGas: tip }
 }
 
 export function capBid(o: Observation): Bid {

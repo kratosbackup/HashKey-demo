@@ -100,7 +100,7 @@ export interface Operation {
   /** EIP-3009 授权 nonce；其他方法为 null。 */
   authNonce: Hex | null
   startBlock: number
-  /** 签发时 latest 区块哈希（用于识别未确认浅重组致盲 #detectSilentDrain，兼容旧库时可能为 null）。 */
+  /** 签发时 latest 区块哈希，用于识别浅重组：不再匹配时改用安全祖先块核对余额；旧库可能为 null。 */
   startBlockHash?: Hash | null
   status: 'open' | 'settled' | 'failed' | 'suspended' | 'reorged'
   /** 转给充值地址的 gas（仅 gas.topUp）。 */

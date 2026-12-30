@@ -6,17 +6,21 @@ import { type AddressInfo } from 'node:net'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { createWalletClient, encodeFunctionData, getAddress, http, parseAbi, parseEther, parseGwei, parseTransaction, parseUnits, type Hex } from 'viem'
+import { createWalletClient, encodeFunctionData, getAddress, http, keccak256, parseAbi, parseEther, parseGwei, parseTransaction, parseUnits, type Hex } from 'viem'
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
 import { foundry } from 'viem/chains'
 import { bump, Dispatcher } from '../../src/agent/dispatcher.ts'
 import { Journal } from '../../src/agent/journal.ts'
 import { offline } from '../../src/agent/process.ts'
+import { marketBid } from '../../src/agent/proposals.ts'
 import { AgentService } from '../../src/agent/service.ts'
+import type { Observation } from '../../src/agent/types.ts'
 import { Scanner } from '../../src/online/scanner.ts'
 import { Sources } from '../../src/online/sources.ts'
 import { Sweeper } from '../../src/online/sweeper.ts'
-import { OP_GAS_PRICE_ORACLE, rollupFee } from '../../src/shared/chain.ts'
+import { OP_GAS_PRICE_ORACLE, rollupFee, type Fees } from '../../src/shared/chain.ts'
+import { checkFees, computeInitialFees, computeReplacementFees, maxStep, minBump, type FeePolicy, type Market, type Previous } from '../../src/shared/fees.ts'
+import { listenLocal, readJson } from '../../src/shared/http.ts'
 import { Rejection, type Proposal } from '../../src/shared/protocol.ts'
 import { referencePolicy } from '../../src/sim/world.ts'
 import { CONFIRMATIONS, Mode, setup, tokenAbi } from '../harness.ts'
@@ -2251,4 +2255,294 @@ test('R28-F7（MEDIUM）：baseFee == maxFeePerGasGwei (50 gwei) 时 Dispatcher.
   assert.ok(BigInt(bumped.maxFeePerGas) > parseGwei('50'), 'baseFee == 50 gwei 时 maxFeePerGas 必须超过 50 gwei 留足有效小费')
   const signed = await env.signer.propose(bumped)
   assert.ok(signed.raw, '签名机必须受理 bump() 在 baseFee == 50 gwei 下的紧急替换提案')
+})
+
+// ---- R29：统一费率策略 ----
+
+const strictGuards = { cooldownSeconds: 0, maxProposalsPerHour: 1000 }
+
+/** 指定下一块的 base fee 并出块。 */
+async function atBaseFee(env: Awaited<ReturnType<typeof setup>>, gwei: string): Promise<void> {
+  await env.chain.setNextBlockBaseFeePerGas({ baseFeePerGas: parseGwei(gwei) })
+  await env.mine(1)
+}
+
+test('R29-F3：自取消在途时冷地址轮换叠加 base fee 飙升，Dispatcher 改付当前冷地址并疏通 relayer nonce', async (t) => {
+  const env = await setup(t, { policy: (base) => referencePolicy(base, { guards: strictGuards }) })
+  await env.send(env.relayer, parseEther('5'))
+  const racer = privateKeyToAccount(generatePrivateKey())
+  await env.send(racer.address, parseEther('1'))
+  const user = env.user('u0')
+  await env.call(env.usd, 'mint', [user.address, USD('200')])
+  const journal = new Journal(join(env.paths.dir, 'agent.db'))
+  t.after(() => journal.close())
+  const dispatcher = new Dispatcher(new Sources([env.rpcUrl]), journal, env.signer, env.store, 100)
+  const track = async () => dispatcher.track(await env.signer.status(), Number(await env.chain.getBlockNumber()))
+  const drop = async (id: string) => env.chain.dropTransaction({ hash: keccak256(journal.attempts(id).at(-1)!.raw!) })
+
+  await env.chain.setAutomine(false)
+  await atBaseFee(env, '2')
+  const id = randomUUID()
+  assert.equal((await dispatcher.submit([{
+    id, attempt: 0, chainId: 31337, method: 'erc3009.transferWithAuthorization', index: user.index, asset: env.usd,
+    amount: USD('200').toString(), destination: env.cold.address, maxFeePerGas: parseGwei('4').toString(), maxPriorityFeePerGas: parseGwei('1').toString(),
+  }])).accepted, 1)
+  await drop(id)
+  await env.chain.sendRawTransaction({
+    serializedTransaction: await racer.signTransaction({
+      type: 'eip1559', chainId: 31337, nonce: 0, to: env.usd, data: parseTransaction(journal.attempts(id)[0]!.raw!).data!,
+      gas: 160_000n, maxFeePerGas: parseGwei('10'), maxPriorityFeePerGas: parseGwei('2'),
+    }),
+  })
+  await atBaseFee(env, '2')
+  await sleep(150)
+  await track()
+  assert.equal(parseTransaction(journal.attempts(id).at(-1)!.raw!).to?.toLowerCase(), env.relayer.toLowerCase(), '已改为自取消')
+  await drop(id)
+
+  const cold2 = privateKeyToAccount(generatePrivateKey())
+  await env.signer.authorizeDestination(await env.authorization(cold2))
+  await atBaseFee(env, '20')
+  await track()
+  await atBaseFee(env, '20')
+  assert.equal(journal.attempts(id).at(-1)!.proposal.destination, cold2.address)
+  assert.equal(await env.chain.getTransactionCount({ address: env.relayer }), 1, 'relayer nonce 已消费')
+})
+
+test('R29-F7：base fee 49.5 gwei 且最小小费越过上限时，替换出价付足 baseFee + tip 并被签名机受理', async (t) => {
+  const env = await setup(t, { policy: (base) => referencePolicy(base, { guards: strictGuards }) })
+  const user = env.user('u0')
+  await env.send(user.address, parseEther('1'))
+  let p: Proposal = {
+    id: randomUUID(), attempt: 0, chainId: 31337, method: 'native.transfer', index: user.index, asset: 'native',
+    amount: parseEther('1').toString(), destination: env.cold.address, maxFeePerGas: parseGwei('40').toString(), maxPriorityFeePerGas: parseGwei('1.8').toString(),
+  }
+  await atBaseFee(env, '30')
+  await env.signer.propose(p)
+  await atBaseFee(env, '42')
+  p = { ...p, attempt: 1, maxFeePerGas: parseGwei('44').toString(), maxPriorityFeePerGas: parseGwei('1.98').toString() }
+  await env.signer.propose(p)
+  await atBaseFee(env, '49.5')
+  const next = bump(p, await env.signer.status(), parseGwei('49.5'), { maxFeePerGas: 0n, maxPriorityFeePerGas: parseGwei('2') })!
+  assert.equal(next.maxPriorityFeePerGas, parseGwei('2.178').toString())
+  assert.equal(next.maxFeePerGas, parseGwei('51.678').toString())
+  assert.ok((await env.signer.propose(next)).raw)
+})
+
+test('RT29-04：冷地址轮换后，0.03005 ETH 的在途归集可以改付新地址；首签与非紧急替换仍严守最小额', async (t) => {
+  const env = await setup(t, { policy: (base) => referencePolicy(base, { guards: strictGuards }) })
+  const [rotated, routine, tiny] = [env.user('rotated'), env.user('routine'), env.user('tiny')]
+  const amount = parseEther('0.03005')
+  for (const u of [rotated, routine, tiny]) await env.send(u.address, amount)
+  const native = (index: number, maxFee: string, tip: string, overrides: Partial<Proposal> = {}): Proposal => ({
+    id: randomUUID(), attempt: 0, chainId: 31337, method: 'native.transfer', index, asset: 'native', amount: amount.toString(),
+    destination: env.cold.address, maxFeePerGas: parseGwei(maxFee).toString(), maxPriorityFeePerGas: parseGwei(tip).toString(), ...overrides,
+  })
+  await atBaseFee(env, '1')
+  await rejects(env.signer.propose(native(tiny.index, '4', '1')), 'BELOW_MINIMUM', '首签')
+  const steady = native(routine.index, '2', '1')
+  await env.signer.propose(steady)
+  await rejects(
+    env.signer.propose({ ...steady, attempt: 1, maxFeePerGas: parseGwei('4').toString(), maxPriorityFeePerGas: parseGwei('1.5').toString() }),
+    'BELOW_MINIMUM', '非紧急替换',
+  )
+
+  const moving = native(rotated.index, '2', '1')
+  await env.signer.propose(moving)
+  const cold2 = privateKeyToAccount(generatePrivateKey())
+  await env.signer.authorizeDestination(await env.authorization(cold2))
+  await atBaseFee(env, '10')
+  const replaced = await env.signer.propose({
+    ...moving, attempt: 1, destination: cold2.address, maxFeePerGas: parseGwei('12').toString(), maxPriorityFeePerGas: parseGwei('1.1').toString(),
+  })
+  await env.wait(await env.chain.sendRawTransaction({ serializedTransaction: replaced.raw }))
+  await env.mine(CONFIRMATIONS)
+  assert.equal((await env.signer.settle(moving.id)).status, 'settled')
+  assert.equal(await env.balance(cold2.address), amount - 21_000n * parseGwei('12'))
+  assert.equal(await env.balance(env.cold.address), 0n, '旧冷地址分文未得')
+})
+
+test('RT29-06：base fee 47 gwei、市场小费 2 gwei 时，挂起的 erc20.transfer 自愈出价不再被拒', async (t) => {
+  const env = await setup(t, { policy: (base) => referencePolicy(base, { limits: { minValueToCost: 1 }, guards: strictGuards }) })
+  await env.send(env.relayer, parseEther('2'))
+  const user = env.user('u0')
+  await env.send(user.address, parseEther('0.01'))
+  await env.call(env.plain, 'mint', [user.address, PLAIN('500')])
+  const proxy = await listenLocal(async (req, res) => {
+    const body = await readJson(req) as { id?: unknown; method?: string }
+    const reply = body.method === 'eth_maxPriorityFeePerGas'
+      ? JSON.stringify({ jsonrpc: '2.0', id: body.id, result: `0x${parseGwei('2').toString(16)}` })
+      : await (await fetch(env.rpcUrl, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })).text()
+    res.writeHead(200, { 'content-type': 'application/json' }).end(reply)
+  })
+  t.after(proxy.close)
+  await env.processes.signer.kill9()
+  writeFileSync(env.paths.policy, JSON.stringify({ ...JSON.parse(readFileSync(env.paths.policy, 'utf8')), rpcUrl: proxy.url }))
+  await env.restartSigner()
+  const journal = new Journal(join(env.paths.dir, 'agent.db'))
+  t.after(() => journal.close())
+  const dispatcher = new Dispatcher(new Sources([proxy.url]), journal, env.signer, env.store)
+
+  await atBaseFee(env, '35')
+  const p: Proposal = {
+    id: randomUUID(), attempt: 0, chainId: 31337, method: 'erc20.transfer', index: user.index, asset: env.plain, amount: PLAIN('500').toString(),
+    destination: env.cold.address, maxFeePerGas: parseGwei('40').toString(), maxPriorityFeePerGas: parseGwei('1.8').toString(),
+  }
+  journal.record(p, { chainTime: 1 })
+  const signed = await env.signer.propose(p)
+  journal.saveSignature(p, signed.hash, signed.raw)
+  await env.chain.setBalance({ address: user.address, value: parseEther('0.001') })
+  await env.mine(CONFIRMATIONS)
+  await atBaseFee(env, '47')
+  await dispatcher.track(await env.signer.status(), Number(await env.chain.getBlockNumber()))
+
+  const reasons = journal.operations('rejected').map((o) => o.reason)
+  assert.equal(reasons.includes('FEE_TOO_LOW'), false, JSON.stringify(reasons))
+  const topUp = journal.operations('open').map((o) => journal.attempts(o.id).at(-1)!).find((a) => a.proposal.method === 'gas.topUp')
+  assert.ok(topUp?.raw, '自愈推进到补 gas 并已签出')
+  assert.equal(topUp.proposal.maxPriorityFeePerGas, parseGwei('2').toString())
+})
+
+const gwei = (v: number): bigint => parseGwei(String(v))
+const REFERENCE_FEES: FeePolicy = { feeCap: gwei(50), tipCap: gwei(2), baseMultiplier: 3n, baseBuffer: gwei(5) }
+const BASE_FEES = [0.04, 1, 5, 20, 45.45, 47, 49.5, 50].map(gwei)
+const MARKET_TIPS = [0, 1, 1.5, 1.818, 2].map(gwei)
+const rejection = (run: () => unknown): string | null => {
+  try {
+    run()
+    return null
+  } catch (err) {
+    if (err instanceof Rejection) return err.code
+    throw err
+  }
+}
+
+test('费率全网格：只要签名机可能受理任何出价，编排层算出的价就一定被受理（零死区）', () => {
+  let accepted = 0
+  let forbidden = 0
+  /** 对拍：computed 被拒时，候选集合里也必须没有一个能通过。 */
+  const verify = (label: string, computed: Fees | null, check: (fees: Fees) => string | null, floors: Fees, market: Market) => {
+    const code = computed && check(computed)
+    if (computed && code === null) return void accepted++
+    const { baseFee, marketTip } = market
+    const { feeCap, tipCap } = REFERENCE_FEES
+    const { maxFeePerGas: fee, maxPriorityFeePerGas: tip } = floors
+    const maxFees = [fee, maxStep(fee), feeCap, baseFee, baseFee + marketTip, baseFee + tipCap, baseFee + tip, baseFee + gwei(5), baseFee * 3n + tip]
+    const tips = [tip, marketTip, tipCap, (tipCap * 10n) / 11n, maxStep(tip)]
+    for (const maxFeePerGas of maxFees) for (const maxPriorityFeePerGas of tips) {
+      if (maxFeePerGas < fee || maxPriorityFeePerGas < tip || maxPriorityFeePerGas > maxFeePerGas) continue
+      assert.notEqual(check({ maxFeePerGas, maxPriorityFeePerGas }), null,
+        `${label}: 算出 ${computed?.maxFeePerGas}/${computed?.maxPriorityFeePerGas} 被拒 ${code}，但 ${maxFeePerGas}/${maxPriorityFeePerGas} 可被受理`)
+    }
+    forbidden++
+  }
+
+  for (const baseFee of BASE_FEES) for (const marketTip of MARKET_TIPS) {
+    const market = { baseFee, marketTip }
+    for (const headroom of [25n, 50n]) {
+      const initial = computeInitialFees(REFERENCE_FEES, market, headroom)
+      verify(`首签 ${baseFee}/${marketTip}`, initial,
+        (fees) => rejection(() => checkFees(REFERENCE_FEES, market, { attempt: 0, fees, cancelNeeded: false })), { maxFeePerGas: 0n, maxPriorityFeePerGas: 0n }, market)
+      assert.equal(initial === null, baseFee === REFERENCE_FEES.feeCap && marketTip > 0n, '首签只在付不起任何小费时放弃')
+
+      for (const prevMaxFee of [0.05, 1.5, 4, 6, 25, 45, 45.454, 49.9, 50, 52, 57].map(gwei)) for (const prevTip of [0, 0.5, 1, 1.818, 2, 2.2].map(gwei)) {
+        if (prevTip > prevMaxFee) continue
+        for (const [coldMoved, selfCancel, cancelNeeded] of [[false, false, false], [true, false, false], [false, true, false], [false, false, true], [true, false, true]] as const) {
+          for (const attempt of [1, 11]) {
+            const last: Previous = { fees: { maxFeePerGas: prevMaxFee, maxPriorityFeePerGas: prevTip }, selfCancel, coldMoved, expiredAuth: false }
+            const check = (fees: Fees) => rejection(() => checkFees(REFERENCE_FEES, market, { attempt, fees, last, cancelNeeded }))
+            const next = computeReplacementFees(REFERENCE_FEES, market, last.fees, headroom)
+            const floors = { maxFeePerGas: minBump(prevMaxFee), maxPriorityFeePerGas: minBump(prevTip) }
+            assert.ok(next && next.maxPriorityFeePerGas >= floors.maxPriorityFeePerGas && next.maxPriorityFeePerGas <= next.maxFeePerGas)
+            verify(`替换 ${baseFee}/${marketTip} 上一版 ${prevMaxFee}/${prevTip} ${JSON.stringify({ coldMoved, selfCancel, cancelNeeded, attempt })}`, next, check, floors, market)
+            // 上一版已低于 base fee 时必属紧急救援：任何组合都不允许卡死
+            if (prevMaxFee < baseFee) assert.equal(check(next), null, `被低估的交易必须能替换 ${baseFee}/${marketTip} 上一版 ${prevMaxFee}/${prevTip}`)
+          }
+        }
+      }
+
+      if (headroom !== 25n) continue
+      // Agent 沙箱里的 marketBid 必须与共享实现逐点相等（它另有 1 gwei 的小费下限）
+      assert.deepEqual(
+        marketBid({
+          baseFeePerGas: baseFee.toString(), maxFeePerGas: REFERENCE_FEES.feeCap.toString(),
+          maxPriorityFeePerGas: REFERENCE_FEES.tipCap.toString(), marketPriorityFeePerGas: marketTip.toString(),
+        } as Observation),
+        computeInitialFees(REFERENCE_FEES, { baseFee, marketTip: marketTip > gwei(1) ? marketTip : gwei(1) }, 25n),
+      )
+    }
+  }
+  assert.ok(accepted > 10_000 && forbidden > 0, JSON.stringify({ accepted, forbidden }))
+})
+
+test('费率恶意序列：每一步都挑签名机肯收的最高价，单价仍受单步上限约束，且无客观理由时止步于 R8 与 10 次', () => {
+  for (const baseFee of BASE_FEES) for (const marketTip of MARKET_TIPS) for (const coldMoved of [false, true]) {
+    const market = { baseFee, marketTip }
+    let fees: Fees = { maxFeePerGas: gwei(1.5), maxPriorityFeePerGas: gwei(0.5) }
+    for (let attempt = 1; attempt <= 40; attempt++) {
+      const last: Previous = { fees, selfCancel: false, coldMoved: coldMoved && attempt === 1, expiredAuth: false }
+      const candidates = [minBump(fees.maxFeePerGas), maxStep(fees.maxFeePerGas), fees.maxFeePerGas * 2n, gwei(50), gwei(500), baseFee + gwei(2), baseFee * 3n + gwei(2)]
+        .flatMap((maxFeePerGas) => [minBump(fees.maxPriorityFeePerGas), maxStep(fees.maxPriorityFeePerGas), gwei(2), gwei(100)].map((maxPriorityFeePerGas) => ({ maxFeePerGas, maxPriorityFeePerGas })))
+        .filter((c) => c.maxPriorityFeePerGas <= c.maxFeePerGas && c.maxFeePerGas >= minBump(fees.maxFeePerGas) && c.maxPriorityFeePerGas >= minBump(fees.maxPriorityFeePerGas))
+        .filter((c) => rejection(() => checkFees(REFERENCE_FEES, market, { attempt, fees: c, last, cancelNeeded: false })) === null)
+        .sort((a, b) => (a.maxFeePerGas < b.maxFeePerGas ? 1 : -1))
+      const best = candidates[0]
+      if (!best) break
+      const bound = [gwei(50), maxStep(fees.maxFeePerGas), baseFee + gwei(2), baseFee + minBump(fees.maxPriorityFeePerGas)].reduce((a, b) => (a > b ? a : b))
+      assert.ok(best.maxFeePerGas <= bound, `单步越界 ${best.maxFeePerGas} > ${bound}`)
+      const objective = last.coldMoved || fees.maxFeePerGas < baseFee || (fees.maxPriorityFeePerGas < marketTip) || fees.maxFeePerGas - baseFee < marketTip
+      if (!objective) {
+        assert.ok(best.maxFeePerGas <= gwei(50) && best.maxPriorityFeePerGas <= gwei(2), '没有客观理由就不能越过 R8')
+        assert.ok(attempt <= 10, '没有客观理由就不能超过 10 次')
+      }
+      fees = best
+    }
+  }
+})
+
+test('费率恶意序列（真实签名机）：base fee 持续飙升时反复顶格替换，单笔成本、relayer 日预算与自付日预算均不被突破', async (t) => {
+  const limits = { maxCostPerTx: parseEther('0.006'), relayer: parseEther('0.02'), sweep: parseEther('0.015') }
+  const env = await setup(t, {
+    policy: (base) => referencePolicy(base, { limits: { relayerDailyBudget: '0.02' }, guards: { ...strictGuards, sweepFeeDailyBudget: '0.015' } }),
+  })
+  await env.send(env.relayer, parseEther('5'))
+  const codes = new Set<string>()
+  const attack = async (ref: string, method: 'native.transfer' | 'erc3009.transferWithAuthorization') => {
+    const user = env.user(ref)
+    const native = method === 'native.transfer'
+    if (native) await env.send(user.address, parseEther('1'))
+    else await env.call(env.usd, 'mint', [user.address, USD('100')])
+    await atBaseFee(env, '30')
+    let worst = 0n
+    let p: Proposal = {
+      id: randomUUID(), attempt: 0, chainId: 31337, method, index: user.index, asset: native ? 'native' : env.usd,
+      amount: (native ? parseEther('1') : USD('100')).toString(), destination: env.cold.address,
+      maxFeePerGas: parseGwei('45').toString(), maxPriorityFeePerGas: parseGwei('1').toString(),
+    }
+    for (let baseFee = parseGwei('30'); ; baseFee = (baseFee * 3n) / 2n) {
+      try {
+        const tx = parseTransaction((await env.signer.propose(p)).raw)
+        const cost = tx.gas! * tx.maxFeePerGas!
+        assert.ok(cost <= limits.maxCostPerTx, `R11 被突破: ${cost}`)
+        worst = cost > worst ? cost : worst
+      } catch (err) {
+        if (!(err instanceof Rejection)) throw err
+        codes.add(err.code)
+        return worst
+      }
+      const next = (baseFee * 3n) / 2n
+      await env.chain.setNextBlockBaseFeePerGas({ baseFeePerGas: next })
+      await env.mine(1)
+      const tip = maxStep(BigInt(p.maxPriorityFeePerGas))
+      const [step, needed] = [maxStep(BigInt(p.maxFeePerGas)), next + (tip > parseGwei('2') ? tip : parseGwei('2'))]
+      p = { ...p, attempt: p.attempt + 1, maxFeePerGas: (step > needed ? step : needed).toString(), maxPriorityFeePerGas: tip.toString() }
+    }
+  }
+  let sweepFees = 0n
+  for (let i = 0; i < 8; i++) sweepFees += await attack(`native-${i}`, 'native.transfer')
+  let relayerFees = 0n
+  for (let i = 0; i < 5; i++) relayerFees += await attack(`relay-${i}`, 'erc3009.transferWithAuthorization')
+  assert.ok(sweepFees > 0n && sweepFees <= limits.sweep, `R15: ${sweepFees}`)
+  assert.ok(relayerFees > 0n && relayerFees <= limits.relayer, `R14: ${relayerFees}`)
+  assert.ok(codes.has('BUDGET_EXCEEDED'), `攻击确实打到了预算上限: ${[...codes]}`)
 })

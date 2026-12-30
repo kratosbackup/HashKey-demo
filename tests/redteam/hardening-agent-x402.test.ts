@@ -9,19 +9,23 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
+import { generateMnemonic, mnemonicToSeedSync } from '@scure/bip39'
+import { wordlist } from '@scure/bip39/wordlists/english.js'
 import { decodeFunctionData, getAddress, parseEther, parseGwei, parseTransaction, parseUnits, type Hex } from 'viem'
-import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
+import { generatePrivateKey, HDKey, privateKeyToAccount } from 'viem/accounts'
 import { ContextBuilder } from '../../src/agent/context.ts'
 import { Dispatcher } from '../../src/agent/dispatcher.ts'
 import { Journal } from '../../src/agent/journal.ts'
 import { offline } from '../../src/agent/process.ts'
 import { batch } from '../../src/agent/proposals.ts'
+import { AgentService } from '../../src/agent/service.ts'
 import type { Observation } from '../../src/agent/types.ts'
 import { SourceDisagreement, Sources } from '../../src/online/sources.ts'
+import { LedgerStore } from '../../src/online/store.ts'
 import { connect, eip3009Abi } from '../../src/shared/chain.ts'
 import { Rejection, SignerUnavailable, type Proposal, type SignerClient } from '../../src/shared/protocol.ts'
 import { referencePolicy } from '../../src/sim/world.ts'
-import { Keystore } from '../../src/signer/keystore.ts'
+import { DEPOSIT_ACCOUNT_PATH, Keystore } from '../../src/signer/keystore.ts'
 import { policySchema } from '../../src/signer/policy.ts'
 import { serve } from '../../src/signer/server.ts'
 import { type SlaAlert } from '../../src/watchdog/watchdog.ts'
@@ -1416,4 +1420,95 @@ test('R28-F6（MEDIUM）：X402Guard.delivered() 先刷新链上状态再判定�
       (e: unknown) => e instanceof Rejection && e.code === 'RESOURCE_SUSPENDED',
     )
   })
+})
+
+// ---- R29：提案 id 与 xpub ----
+
+const relayProposal = (env: Awaited<ReturnType<typeof setup>>, index: number, amount: bigint, overrides: Partial<Proposal> = {}): Proposal => ({
+  id: randomUUID(), attempt: 0, chainId: 31337, method: 'erc3009.transferWithAuthorization', index, asset: env.usd,
+  amount: amount.toString(), destination: env.cold.address,
+  maxFeePerGas: parseGwei('4').toString(), maxPriorityFeePerGas: parseGwei('1').toString(), ...overrides,
+})
+
+test('RT29-01（PoC-1A）：已被拒绝的 id 不得复用，绝不出现签名机已签出而日志记为已结束的脱节', async (t) => {
+  const env = await setup(t, { policy: (base) => referencePolicy(base) })
+  await env.send(env.relayer, parseEther('2'))
+  const user = env.user('u0')
+  await env.call(env.usd, 'mint', [user.address, USD('500')])
+  const journal = new Journal(join(env.paths.dir, 'agent.db'))
+  t.after(() => journal.close())
+  const dispatcher = new Dispatcher(new Sources([env.rpcUrl]), journal, env.signer, env.store)
+  const unverified = async () => (await env.signer.status()).tokens.find((x) => x.address === env.usd)!.unverified
+
+  const valid = relayProposal(env, user.index, USD('500'))
+  const poisoned = { ...valid, destination: privateKeyToAccount(generatePrivateKey()).address }
+  assert.deepEqual(await dispatcher.submit([poisoned, valid]), {
+    accepted: 0, replayed: 0, rejected: { DESTINATION_NOT_ALLOWED: 1, OPERATION_CLOSED: 1 },
+  })
+  assert.equal(await unverified(), '0', '签名机从未见过复用的 id')
+  assert.throws(() => journal.record(valid), (e: unknown) => e instanceof Rejection && e.code === 'OPERATION_CLOSED')
+  assert.throws(() => journal.saveSignature(valid, `0x${'11'.repeat(32)}`, '0x02'), /没有对应的未决意图/)
+
+  assert.equal((await dispatcher.submit([{ ...valid, id: randomUUID() }])).accepted, 1, '换新 id 立即恢复')
+  await env.mine(CONFIRMATIONS + 1)
+  await dispatcher.track(await env.signer.status(), Number(await env.chain.getBlockNumber()))
+  assert.equal(journal.operations('settled').length, 1)
+  assert.equal(await unverified(), '0')
+})
+
+test('RT29-01（PoC-1B）：与未签名意图冲突的提案只在本地拒绝，原意图仍能签出、广播并结算', async (t) => {
+  const env = await setup(t, { policy: (base) => referencePolicy(base) })
+  await env.send(env.relayer, parseEther('2'))
+  const user = env.user('u0')
+  await env.call(env.usd, 'mint', [user.address, USD('500')])
+  const journal = new Journal(join(env.paths.dir, 'agent.db'))
+  t.after(() => journal.close())
+  const dispatcher = new Dispatcher(new Sources([env.rpcUrl]), journal, env.signer, env.store)
+  const track = async () => dispatcher.track(await env.signer.status(), Number(await env.chain.getBlockNumber()))
+
+  const original = relayProposal(env, user.index, USD('500'), { maxFeePerGas: parseGwei('3').toString() })
+  const conflicting = { ...original, maxFeePerGas: parseGwei('4').toString() }
+  journal.record(original, { chainTime: 1 })
+  assert.deepEqual(await dispatcher.submit([conflicting]), { accepted: 0, replayed: 0, rejected: { ID_REUSED: 1 } })
+  assert.equal((await env.signer.status()).tokens.find((x) => x.address === env.usd)!.unverified, '0', '冲突内容没有被签出')
+  assert.equal(journal.lastRejection(user.index, env.usd), 'ID_REUSED')
+
+  await track()
+  assert.ok(journal.attempts(original.id)[0]!.raw, '原意图照常签出')
+  // 已签名之后再冲突，由签名机裁决并计入它的限流，原意图不受影响
+  assert.deepEqual((await dispatcher.submit([conflicting])).rejected, { ID_REUSED: 1 })
+  await env.mine(CONFIRMATIONS + 1)
+  await track()
+  assert.equal(journal.operations('settled')[0]?.id, original.id)
+  assert.equal(await env.tokenBalance(env.usd, env.cold.address), USD('500'))
+})
+
+test('RT29-05（INV-8）：误填 xprv 时 AgentService 与 address 命令都拒绝启动，数据库里不留任何痕迹', async (t) => {
+  const env = await setup(t)
+  const xprv = HDKey.fromMasterSeed(mnemonicToSeedSync(generateMnemonic(wordlist, 256))).derive(DEPOSIT_ACCOUNT_PATH).privateExtendedKey
+  const journal = new Journal(join(env.paths.dir, 'agent.db'))
+  t.after(() => journal.close())
+  const clean = (path: string) => {
+    const files = [path, `${path}-wal`].filter((f) => existsSync(f))
+    assert.ok(files.length > 0, '数据库已创建')
+    for (const f of files) assert.equal(readFileSync(f).includes('xprv'), false, `${f} 含有扩展私钥`)
+  }
+
+  const agentDb = join(env.paths.dir, 'agent-ledger.db')
+  const ledger = new LedgerStore(agentDb)
+  t.after(() => ledger.close())
+  const create = (xpub: string) => AgentService.create({ ...env.config, xpub, dbPath: agentDb }, { engine: offline('scheduler') }, ledger, journal)
+  await assert.rejects(create(xprv), /扩展私钥/)
+  clean(agentDb)
+  const foreign = HDKey.fromMasterSeed(mnemonicToSeedSync(generateMnemonic(wordlist, 256))).derive(DEPOSIT_ACCOUNT_PATH).publicExtendedKey
+  await assert.rejects(create(foreign), /与签名机不一致/)
+  await create(env.config.xpub) // 之前的失败没有把错误的 xpub 钉死在库里
+
+  const cliDb = join(env.paths.dir, 'cli-ledger.db')
+  const result = await runNode(t, [fileURLToPath(new URL('../../src/online/main.ts', import.meta.url)), 'address', 'u0'], {
+    DEPOSIT_XPUB: xprv, RPC_URLS: env.rpcUrl, ALLOW_SINGLE_RPC: 'true', DB_PATH: cliDb,
+  })
+  assert.notEqual(result.code, 0)
+  assert.equal(result.output.includes('xprv'), false)
+  clean(cliDb)
 })

@@ -16,7 +16,18 @@
 
 ## 2. Signing Policy
 
-`src/signer/engine.ts` validates each proposal in order and returns an explicit rejection code on any failure:
+The signer's policy logic is split so that each rule has exactly one implementation:
+
+| Module | Responsibility |
+| --- | --- |
+| `src/signer/engine.ts` | Cold-address authorization chain, proposal admission, exposure, budgets, transaction construction, and signing |
+| `src/signer/settlement.ts` | Decides what a signed operation actually did on-chain: per-transaction state verification, sender conservation, revert attribution, and EIP-3009 authorization tracking |
+| `src/shared/fees.ts` | The only EIP-1559 fee policy: pricing for the Sweeper and Dispatcher, and admission checks for the signer |
+| `src/shared/self-cancel.ts` | The only definition of a relayer self-cancel |
+
+The last two are pure functions under `src/shared` because the online process must never import signer code. The Agent worker's sandbox can only read `src/agent`, so `marketBid` keeps its own copy of the initial bid; a differential test locks it to the shared implementation.
+
+`engine.ts` validates each proposal in order and returns an explicit rejection code on any failure:
 
 1. **Schema**: strict object; unknown fields (`data`, `to`, `nonce`, etc.) are rejected immediately.
 2. **Allowlists**: fixed chain ID, four allowed methods (`approve`/`permit` → `METHOD_NOT_ALLOWED`), whitelisted tokens, bounded derivation index. Signer constructs all calldata.
@@ -82,7 +93,7 @@ On rotation, in-flight sweeps replace onto the new cold address using the same n
 | Pre-persist in signer | Signature never left process; re-signs cleanly |
 | Post-persist, pre-reply in signer | Retry returns persisted signature |
 
-Settlement is decided by the signer at finality by comparing actual cold-wallet balance delta (adding back cold-wallet-originated outflows and OP Stack `l1Fee`, requiring that the cold wallet never grant third-party ERC-20 allowances) against signer-signed transfers in that block, plus sender balance conservation. `tests/crash.test.ts` halts child processes at each point and sends real `SIGKILL`, plus a randomized continuous-kill stress test.
+Settlement is decided by the signer at finality. For tokens it measures the balance change of the settling transaction itself, replaying the block with `eth_simulateV1` when other transactions share it, and fails closed on any mismatch ([THREAT_MODEL.md](../THREAT_MODEL.md) §7.3); it also requires sender balance conservation. Native arrivals compare the cold wallet's balance change over the block (adding back its own outflows and OP Stack `l1Fee`) against signer-signed transfers. The cold wallet must never grant third-party ERC-20 allowances. `tests/crash.test.ts` halts child processes at each point and sends real `SIGKILL`, plus a randomized continuous-kill stress test.
 
 ## 7. Chain Reorgs
 

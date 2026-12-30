@@ -8,8 +8,9 @@ import { createWalletClient, decodeFunctionData, encodeFunctionData, getAddress,
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
 import { foundry } from 'viem/chains'
 import { offline } from '../../src/agent/process.ts'
-import { connect, eip3009Abi, isContractFault } from '../../src/shared/chain.ts'
+import { connect, eip3009Abi, erc20Abi, isContractFault } from '../../src/shared/chain.ts'
 import { changeTypedData, checkAuthorization, deploymentId, type DestinationChange } from '../../src/shared/destination.ts'
+import { listenLocal, readJson } from '../../src/shared/http.ts'
 import { Rejection, type Proposal } from '../../src/shared/protocol.ts'
 import { referencePolicy } from '../../src/sim/world.ts'
 import { SignerEngine } from '../../src/signer/engine.ts'
@@ -20,7 +21,7 @@ import { SignerStore } from '../../src/signer/store.ts'
 import { createMarket } from '../../src/x402/market.ts'
 import { CONFIRMATIONS, setup, tokenAbi } from '../harness.ts'
 import { agentWith, broadcast, createWorld, paused, PLAIN, rejects, relay, round, USD } from './support.ts'
-import { compileSolidity, EVIL_BATCH_SOL, EVIL_SILENT_STEAL_SOL, EVIL_ZOMBIE_EIP3009_SOL, MULTICALL_SOL } from './hardening-helpers.ts'
+import { compileSolidity, EVIL_BATCH_SOL, EVIL_LEDGER_SOL, EVIL_SILENT_STEAL_SOL, EVIL_ZOMBIE_EIP3009_SOL, MULTICALL_SOL } from './hardening-helpers.ts'
 
 test('CRIT-1：EIP-3009 relayer 交易回滚后僵尸授权在 validBefore 前保持 pending 锁住敞口，外部执行短缺立即熔断', async (t) => {
   const env = await setup(t, { authorize: true, plain: 'EdgeToken', policy: (base) => referencePolicy(base) })
@@ -2870,4 +2871,257 @@ contract EvilZeroTransferUSD {
   const res = await env.signer.settle(id)
   assert.equal(res.status, 'failed', 'selfCancel (relayer, 0n) 绝不可在 #matchArrival 中被匹配为 settled(received=0)')
   assert.equal((await env.signer.status()).tokens.find((tk) => tk.address === env.usd)?.paused, true)
+})
+
+// ---- R29：逐笔状态核对 ----
+
+const EVIL_STEAL = 1, EVIL_SKIM = 2, EVIL_DISGUISE = 3, EVIL_MUTE = 4, EVIL_OVERDRAW = 5
+
+/** 参考策略下的一套结算环境；evil 时把 mUSD 换成 EvilLedgerUSD。 */
+async function settlementLab(t: TestContext, { evil = true } = {}) {
+  const env = await setup(t, { policy: (base) => referencePolicy(base, { guards: { cooldownSeconds: 0, maxProposalsPerHour: 1000 } }) })
+  const { abi, runtime } = compileSolidity(EVIL_LEDGER_SOL, 'EvilLedgerUSD')
+  const sink = privateKeyToAccount(generatePrivateKey()).address
+  const outsider = privateKeyToAccount(generatePrivateKey())
+  for (const to of [env.relayer, env.cold.address, outsider.address]) await env.send(to, parseEther('5'))
+  const act = (name: string, ...args: unknown[]) => env.call(env.usd, name, args, 0n, evil ? abi : tokenAbi)
+  if (evil) {
+    await env.chain.setCode({ address: env.usd, bytecode: runtime })
+    await act('configure', env.relayer, sink)
+  }
+  const nonces = new Map<Address, number>()
+  return {
+    env, sink, outsider, act,
+    funded: async (ref: string, amount: bigint) => {
+      const user = env.user(ref)
+      await act('mint', user.address, amount)
+      return user
+    },
+    sweep: async (index: number, amount: bigint, overrides: Partial<Proposal> = {}) => {
+      const p: Proposal = {
+        id: randomUUID(), attempt: 0, chainId: 31337, method: 'erc3009.transferWithAuthorization', index, asset: env.usd,
+        amount: amount.toString(), destination: env.cold.address,
+        maxFeePerGas: parseGwei('5').toString(), maxPriorityFeePerGas: parseGwei('1').toString(), ...overrides,
+      }
+      return { ...p, raw: (await env.signer.propose(p)).raw }
+    },
+    /** 其他账户对代币合约的调用，只签名不广播。 */
+    callFrom: async (account: ReturnType<typeof privateKeyToAccount>, data: Hex, to: Address = env.usd) => {
+      const nonce = nonces.get(account.address) ?? (await env.chain.getTransactionCount({ address: account.address }))
+      nonces.set(account.address, nonce + 1)
+      return account.signTransaction({
+        type: 'eip1559', chainId: 31337, nonce, to, data, gas: 200_000n, maxFeePerGas: parseGwei('5'), maxPriorityFeePerGas: parseGwei('1'),
+      })
+    },
+    transfer: (to: Address, value: bigint) => encodeFunctionData({ abi: erc20Abi, functionName: 'transfer', args: [to, value] }),
+    /** 按给定顺序装进同一个区块，再等到最终确认。 */
+    sameBlock: async (...raws: Hex[]) => {
+      await env.chain.setAutomine(false)
+      const hashes: Hex[] = []
+      for (const raw of raws) hashes.push(await env.chain.sendRawTransaction({ serializedTransaction: raw }))
+      await env.mine(1)
+      await env.chain.setAutomine(true)
+      const receipts = await Promise.all(hashes.map((hash) => env.chain.getTransactionReceipt({ hash })))
+      assert.equal(new Set(receipts.map((r) => r.blockHash)).size, 1, '测试前提：全部交易在同一区块')
+      await env.mine(CONFIRMATIONS)
+      return receipts
+    },
+    paused: async (token: Address = env.usd) => (await env.signer.status()).tokens.find((x) => x.address === token)!.paused,
+  }
+}
+
+test('R29-F1：冷地址同块转出只扣 1 wei 却伪造 500 日志，首笔即刻熔断；诚实的同块转出 500 与归集 500 正常结算', async (t) => {
+  const lab = await settlementLab(t)
+  const { env } = lab
+  const amount = USD('500')
+  const treasury = privateKeyToAccount(generatePrivateKey()).address
+  await lab.act('mint', env.cold.address, amount * 2n)
+
+  const honest = await lab.sweep((await lab.funded('honest', amount)).index, amount)
+  await lab.sameBlock(await lab.callFrom(env.cold, lab.transfer(treasury, amount)), honest.raw)
+  assert.equal((await env.signer.settle(honest.id)).status, 'settled')
+  assert.equal(await lab.paused(), false)
+
+  const victim = await lab.funded('victim', amount)
+  await lab.act('setShortDebit', env.cold.address, true)
+  await lab.act('setBehavior', victim.address, EVIL_SKIM)
+  const robbed = await lab.sweep(victim.index, amount)
+  await lab.sameBlock(await lab.callFrom(env.cold, lab.transfer(treasury, amount)), robbed.raw)
+  assert.equal(await env.tokenBalance(env.usd, lab.sink), amount - 1n, '攻击确实发生')
+  assert.equal((await env.signer.settle(robbed.id)).status, 'failed')
+  assert.equal(await lab.paused(), true)
+  const next = await lab.funded('next', amount)
+  await rejects(lab.sweep(next.index, amount), 'TOKEN_PAUSED')
+})
+
+test('R29-F2：无日志充值配合无日志的兄弟授权掩盖盗窃，首笔即刻熔断', async (t) => {
+  const lab = await settlementLab(t)
+  const { env } = lab
+  const amount = USD('250')
+  const [mask, victim] = [await lab.funded('mask', amount), await lab.funded('victim', amount)]
+  await lab.act('mint', lab.outsider.address, amount)
+  await lab.act('setBehavior', mask.address, EVIL_MUTE)
+  await lab.act('setBehavior', victim.address, EVIL_STEAL)
+  await lab.act('setSilent', lab.outsider.address, true)
+
+  const masking = await lab.sweep(mask.index, amount)
+  await env.chain.sendRawTransaction({ serializedTransaction: masking.raw })
+  await env.mine(1)
+  const robbed = await lab.sweep(victim.index, amount)
+  await lab.sameBlock(
+    robbed.raw,
+    await lab.callFrom(lab.outsider, parseTransaction(masking.raw).data!),
+    await lab.callFrom(lab.outsider, lab.transfer(mask.address, amount)),
+  )
+  assert.equal(await env.tokenBalance(env.usd, lab.sink), amount, '攻击确实发生')
+  assert.equal(await env.tokenBalance(env.usd, mask.address), amount, '掩护地址余额看不出变化')
+  assert.equal((await env.signer.settle(robbed.id)).status, 'failed')
+  assert.equal(await lab.paused(), true)
+})
+
+test('R29-F2（诚实侧）：同一地址两笔归集遇 5 块重组后只有一笔重新上链，诚实 MockUSD 正常结算且不熔断', async (t) => {
+  const lab = await settlementLab(t, { evil: false })
+  const { env } = lab
+  const user = await lab.funded('honest', USD('400'))
+  await env.mine(1)
+  const snapshot = await env.chain.snapshot()
+  const first = await lab.sweep(user.index, USD('200'))
+  await lab.sameBlock(first.raw)
+  assert.equal((await env.signer.settle(first.id)).status, 'settled')
+  await lab.sweep(user.index, USD('200'))
+
+  await env.chain.revert({ id: snapshot })
+  await env.mine(1)
+  await lab.sameBlock(first.raw)
+  assert.equal((await env.signer.settle(first.id)).status, 'settled')
+  assert.equal(await lab.paused(), false)
+})
+
+test('R29-F5 / RT29-02：兄弟操作的自取消签名不能解释同块到账，被整笔盗走的操作首笔即刻熔断', async (t) => {
+  const lab = await settlementLab(t)
+  const { env } = lab
+  const amount = USD('250')
+  const [victim, sibling] = [await lab.funded('victim', amount), await lab.funded('sibling', amount)]
+  await lab.act('setBehavior', victim.address, EVIL_STEAL)
+  await lab.act('setBehavior', sibling.address, EVIL_DISGUISE)
+
+  const robbed = await lab.sweep(victim.index, amount)
+  const masking = await lab.sweep(sibling.index, amount)
+  // 最终确认之前，兄弟操作的授权已被外部消费，替换只能得到付给 relayer 的 0 额自取消
+  await env.chain.setAutomine(false)
+  for (const raw of [robbed.raw, await lab.callFrom(lab.outsider, parseTransaction(masking.raw).data!)]) {
+    await env.chain.sendRawTransaction({ serializedTransaction: raw })
+  }
+  await env.mine(1)
+  const { raw: _, ...proposal } = masking
+  const cancel = await env.signer.propose({
+    ...proposal, attempt: 1, maxFeePerGas: parseGwei('5.75').toString(), maxPriorityFeePerGas: parseGwei('1.2').toString(),
+  })
+  assert.equal(parseTransaction(cancel.raw).to?.toLowerCase(), env.relayer.toLowerCase())
+  await env.mine(CONFIRMATIONS)
+
+  assert.equal(await env.tokenBalance(env.usd, lab.sink), amount, '攻击确实发生')
+  assert.equal((await env.signer.settle(robbed.id)).status, 'failed')
+  assert.equal(await lab.paused(), true)
+})
+
+test('R29-F4：浅重组退回安全祖先块时余额读取被合约回滚，结算不抛 INTERNAL 而是立即熔断', async (t) => {
+  const lab = await settlementLab(t)
+  const { env } = lab
+  const amount = USD('200')
+  const user = await lab.funded('anchor', amount)
+  await lab.act('setUnreadable', user.address, true) // 这一块恰好是重组后的安全祖先
+  await lab.act('setUnreadable', user.address, false)
+  await env.mine(CONFIRMATIONS - 2)
+  const snapshot = await env.chain.snapshot()
+  await env.mine(1)
+  const op = await lab.sweep(user.index, amount)
+
+  await env.chain.revert({ id: snapshot })
+  await env.chain.increaseTime({ seconds: 10 })
+  await env.mine(1)
+  await lab.sameBlock(op.raw)
+  assert.equal((await env.signer.settle(op.id)).status, 'settled', '冷地址确已足额收到')
+  assert.equal(await lab.paused(), true)
+})
+
+test('R29：代币只让付款地址在前一块不可读，借机多扣，仍须首笔熔断', async (t) => {
+  const lab = await settlementLab(t)
+  const { env } = lab
+  const user = await lab.funded('overdraw', USD('900'))
+  await lab.act('setBehavior', user.address, EVIL_OVERDRAW)
+  // 两个收款方都已有余额，多扣才不会超出按预演估出的 gas
+  for (const to of [lab.sink, env.cold.address]) await lab.act('mint', to, 1n)
+  const op = await lab.sweep(user.index, USD('100'))
+  await lab.act('setUnreadable', user.address, true)
+  await lab.sameBlock(op.raw)
+  assert.equal(await env.tokenBalance(env.usd, lab.sink), USD('800') + 1n, '攻击确实发生')
+  assert.equal((await env.signer.settle(op.id)).status, 'settled')
+  assert.equal(await lab.paused(), true)
+})
+
+for (const { token, method } of [
+  { token: 'MockUSD', method: 'erc3009.transferWithAuthorization' },
+  { token: 'PlainToken', method: 'erc20.transfer' },
+] as const) {
+  test(`RT29-03：浅重组把 [充值, 归集] 重排为 [归集, 充值]，诚实 ${token} 的 3 个地址全部回滚也不熔断`, async (t) => {
+    const lab = await settlementLab(t, { evil: false })
+    const { env } = lab
+    const plain = method === 'erc20.transfer'
+    const asset = plain ? env.plain : env.usd
+    const amount = plain ? PLAIN('100') : USD('100')
+    await env.call(asset, 'mint', [lab.outsider.address, amount * 3n])
+    const users = [0, 1, 2].map((i) => env.user(`reordered-${i}`))
+    if (plain) for (const u of users) await env.send(u.address, parseEther('0.01'))
+    await env.mine(CONFIRMATIONS)
+
+    const snapshot = await env.chain.snapshot()
+    const deposits: Hex[] = []
+    for (const u of users) deposits.push(await lab.callFrom(lab.outsider, lab.transfer(u.address, amount), asset))
+    for (const raw of deposits) await env.wait(await env.chain.sendRawTransaction({ serializedTransaction: raw }))
+    const sweeps = []
+    for (const u of users) sweeps.push(await lab.sweep(u.index, amount, { method, asset, maxPriorityFeePerGas: parseGwei('1.5').toString() }))
+
+    await env.chain.revert({ id: snapshot })
+    const receipts = await lab.sameBlock(...sweeps.map((s) => s.raw), ...deposits)
+    assert.deepEqual(receipts.map((r) => r.status), [...Array(3).fill('reverted'), ...Array(3).fill('success')], '归集先执行，充值后到账')
+    for (const s of sweeps) await env.signer.settle(s.id)
+    assert.equal(await lab.paused(asset), false)
+  })
+}
+
+test('R29：节点无法重放历史区块时，无争议的区块照常结算，有争议的区块一律按未到账处理并熔断', async (t) => {
+  const lab = await settlementLab(t, { evil: false })
+  const { env } = lab
+  const amount = USD('100')
+  let replayable = true
+  const proxy = await listenLocal(async (req, res) => {
+    const body = await readJson(req) as { id?: unknown; method?: string }
+    if (!replayable && body.method === 'eth_simulateV1') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+        .end(JSON.stringify({ jsonrpc: '2.0', id: body.id, error: { code: -32000, message: 'missing trie node' } }))
+      return
+    }
+    const upstream = await fetch(env.rpcUrl, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
+    res.writeHead(upstream.status, { 'content-type': 'application/json' }).end(await upstream.text())
+  })
+  t.after(proxy.close)
+  await env.processes.signer.kill9()
+  writeFileSync(env.paths.policy, JSON.stringify({ ...JSON.parse(readFileSync(env.paths.policy, 'utf8')), rpcUrl: proxy.url }))
+  await env.restartSigner()
+
+  const settleWith = async (ref: string, companion?: () => Promise<Hex>) => {
+    const op = await lab.sweep((await lab.funded(ref, amount)).index, amount)
+    await lab.sameBlock(...(companion ? [await companion()] : []), op.raw)
+    replayable = false
+    const result = await env.signer.settle(op.id)
+    replayable = true
+    return result.status
+  }
+  assert.equal(await settleWith('alone'), 'settled')
+  assert.equal(await settleWith('unrelated', () => lab.callFrom(lab.outsider, '0x', lab.outsider.address)), 'settled')
+  assert.equal(await lab.paused(), false)
+  await lab.act('mint', env.cold.address, amount)
+  assert.equal(await settleWith('contested', () => lab.callFrom(env.cold, lab.transfer(lab.outsider.address, amount))), 'failed')
+  assert.equal(await lab.paused(), true)
 })

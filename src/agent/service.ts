@@ -1,4 +1,5 @@
 import type { Hash } from 'viem'
+import { AddressBook } from '../online/addresses.ts'
 import type { Config } from '../online/config.ts'
 import { assertTraceSupport, Scanner } from '../online/scanner.ts'
 import { Sources } from '../online/sources.ts'
@@ -86,10 +87,12 @@ export class AgentService {
   }
 
   static async create(config: Config, agent: AgentConfig, ledger: LedgerStore, journal: Journal): Promise<AgentService> {
-    ledger.pin('xpub', config.xpub)
+    // 先确认它是扩展公钥且与签名机一致，再落盘：有人误填 xprv 时，私钥不能进数据库（INV-8）
+    new AddressBook(config.xpub)
     const signer = new SignerClient(config.signerSocket)
     const status = await signer.status()
     if (status.xpub !== config.xpub) throw new Error('DEPOSIT_XPUB 与签名机不一致，拒绝启动')
+    ledger.pin('xpub', config.xpub)
     if (config.maxUsers > status.maxIndex + 1) throw new Error('MAX_USERS 超过签名机允许的地址范围')
     const service = new AgentService(config, agent, ledger, journal, signer, status)
     for (const client of service.#sources.all) {

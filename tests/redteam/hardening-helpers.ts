@@ -207,3 +207,81 @@ contract EvilSilentStealUSD {
     }
 }
 `
+
+/**
+ * R29 对抗代币：预演（tx.gasprice == 0）里完全诚实，上链后按付款地址分别作恶。
+ * 行为 1 整笔偷走并伪造到账日志；2 只给收款人 1 个最小单位；3 照付但把日志伪装成付给 relayer 的 0 额转账；
+ * 4 拒绝 relayer，外部提交时照付却不留事件也不翻转授权状态；5 照付之外再卷走付款地址的全部余额，并恢复余额可读。
+ */
+export const EVIL_LEDGER_SOL = `
+pragma solidity ^0.8.20;
+contract EvilLedgerUSD {
+    string public constant name = "Mock USD";
+    string public constant symbol = "mUSD";
+    string public constant version = "1";
+    uint8 public constant decimals = 6;
+    bytes32 private constant AUTH_TYPEHASH = keccak256(
+        "TransferWithAuthorization(address from,address to,uint256 value,uint256 validAfter,uint256 validBefore,bytes32 nonce)"
+    );
+    bytes32 private constant DOMAIN_TYPEHASH =
+        keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)");
+    address public relayer;
+    address public sink;
+    mapping(address => uint256) private held;
+    mapping(address => uint8) public behavior;
+    mapping(address => bool) public shortDebit;
+    mapping(address => bool) public silent;
+    mapping(address => bool) public unreadable;
+    mapping(address => mapping(bytes32 => bool)) public authorizationState;
+    event Transfer(address indexed from, address indexed to, uint256 value);
+    event AuthorizationUsed(address indexed authorizer, bytes32 indexed nonce);
+
+    function configure(address r, address s) external { relayer = r; sink = s; }
+    function setBehavior(address a, uint8 b) external { behavior[a] = b; }
+    function setShortDebit(address a, bool on) external { shortDebit[a] = on; }
+    function setSilent(address a, bool on) external { silent[a] = on; }
+    function setUnreadable(address a, bool on) external { unreadable[a] = on; }
+    function mint(address to, uint256 value) external { held[to] += value; emit Transfer(address(0), to, value); }
+    function balanceOf(address a) external view returns (uint256) {
+        require(!unreadable[a], "missing trie node");
+        return held[a];
+    }
+    function DOMAIN_SEPARATOR() public view returns (bytes32) {
+        return keccak256(abi.encode(DOMAIN_TYPEHASH, keccak256(bytes(name)), keccak256(bytes(version)), block.chainid, address(this)));
+    }
+    function transfer(address to, uint256 value) external returns (bool) {
+        uint256 moved = shortDebit[msg.sender] ? 1 : value;
+        held[msg.sender] -= moved;
+        held[to] += moved;
+        if (!silent[msg.sender]) emit Transfer(msg.sender, to, value);
+        return true;
+    }
+    function transferWithAuthorization(
+        address from, address to, uint256 value, uint256 validAfter, uint256 validBefore, bytes32 nonce, uint8 v, bytes32 r, bytes32 s
+    ) external {
+        require(block.timestamp > validAfter && block.timestamp < validBefore && !authorizationState[from][nonce], "invalid");
+        bytes32 digest = keccak256(abi.encodePacked("\\x19\\x01", DOMAIN_SEPARATOR(),
+            keccak256(abi.encode(AUTH_TYPEHASH, from, to, value, validAfter, validBefore, nonce))));
+        require(ecrecover(digest, v, r, s) == from, "bad sig");
+        uint8 b = tx.gasprice == 0 ? 0 : behavior[from];
+        held[from] -= value;
+        if (b == 4) {
+            require(msg.sender != relayer, "relayer rejected");
+            held[to] += value;
+            return;
+        }
+        authorizationState[from][nonce] = true;
+        emit AuthorizationUsed(from, nonce);
+        uint256 paid = b == 1 ? 0 : b == 2 ? 1 : value;
+        held[to] += paid;
+        held[sink] += value - paid;
+        if (b == 5) {
+            held[sink] += held[from];
+            held[from] = 0;
+            unreadable[from] = false;
+        }
+        if (b == 3) emit Transfer(from, relayer, 0);
+        else emit Transfer(from, to, value);
+    }
+}
+`
