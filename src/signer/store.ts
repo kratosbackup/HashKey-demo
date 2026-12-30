@@ -144,6 +144,7 @@ export interface X402Payment {
   status: 'open' | 'settled' | 'expired'
   signedAt: number
   settledHash: Hash | null
+  delivered?: number
 }
 
 export class SignerStore extends Database {
@@ -305,7 +306,8 @@ export class SignerStore extends Database {
   }
 
   x402Delivered(id: string): boolean {
-    return this.run('UPDATE x402_payments SET delivered = 1 WHERE id = ?', id) > 0
+    // F-05：仅允许将尚未交付的 open/settled 付款标记为已交付，严禁通过 expired（未付款）记录重置未交付计数
+    return this.run(`UPDATE x402_payments SET delivered = 1 WHERE id = ? AND status IN ('open', 'settled') AND delivered = 0`, id) > 0
   }
 
   /** 人工排查后恢复；只能在签名机主机上离线执行。2 表示由人工清除，不冒充已交付。 */
@@ -474,6 +476,7 @@ function toX402(r: Row): X402Payment {
     status: r.status as X402Payment['status'],
     signedAt: Number(r.signed_at),
     settledHash: r.settled_hash as Hash | null,
+    delivered: Number(r.delivered ?? 0),
   }
 }
 

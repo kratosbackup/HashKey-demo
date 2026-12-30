@@ -159,8 +159,19 @@ export class X402Guard {
     return { status: status === 'open' ? 'pending' : status, hash: settledHash }
   }
 
-  /** 调用方确认拿到了资源。只影响「收款不交付」的计数，放宽不了金额、频率与收款人。 */
+  /** 调用方确认拿到了资源。只影响「收款不交付」的计数，放宽不了金额、频率与收款人；已触发 R35 熔断的资源只能离线手工 reset-x402。 */
   delivered(id: string): void {
+    const x402 = this.#policy.x402
+    if (!x402) throw new Rejection('X402_DISABLED', '策略未启用 x402 付款')
+    const payment = this.#store.x402Payment(id)
+    if (!payment) throw new Rejection('UNKNOWN_OPERATION', '没有该付款的签名记录')
+    if (this.#store.x402Undelivered(payment.resource) >= x402.maxUndelivered) {
+      throw new Rejection('RESOURCE_SUSPENDED', '该资源已因多次收款未交付被暂停，需离线手工 reset-x402 恢复')
+    }
+    if (payment.status === 'expired') {
+      throw new Rejection('UNKNOWN_OPERATION', '已过期的未付款记录不能标记为已交付')
+    }
+    if (payment.delivered) return
     if (!this.#store.x402Delivered(id)) throw new Rejection('UNKNOWN_OPERATION', '没有该付款的签名记录')
   }
 

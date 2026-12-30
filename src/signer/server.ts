@@ -13,6 +13,8 @@ const MAX_QUEUE_DEPTH = 64
 const RATE_WINDOW_MS = 60_000
 /** 非 propose 端点的分档 IPC 限流（每分钟），既不影响高频测试与 24h 加速模拟，又阻断失控进程洪泛。 */
 const NON_PROPOSE_LIMITS = {
+  ingress: 2_000,
+  badRequest: 60,
   authorizeDestination: 30,
   x402Pay: 120,
   readAndSettle: 1_500,
@@ -21,7 +23,7 @@ const NON_PROPOSE_LIMITS = {
 type RateBucket = keyof typeof NON_PROPOSE_LIMITS
 
 class SlidingLimiter {
-  readonly #hits: Record<RateBucket, number[]> = { authorizeDestination: [], x402Pay: [], readAndSettle: [] }
+  readonly #hits: Record<RateBucket, number[]> = { ingress: [], badRequest: [], authorizeDestination: [], x402Pay: [], readAndSettle: [] }
 
   admit(bucket: RateBucket, now = Date.now()): boolean {
     const list = this.#hits[bucket]
@@ -115,14 +117,25 @@ export async function serve(engine: SignerEngine, socketPath: string, options?: 
 
 async function handle(engine: SignerEngine, line: string, limiter: SlidingLimiter): Promise<Response> {
   try {
+    // F-07：解析前即施加总入站速率限制，防止畸形报文绕过全部限流桶
+    if (!limiter.admit('ingress')) {
+      throw new Rejection('RATE_LIMITED', 'IPC 请求总频率超过上限')
+    }
     let json: unknown
     try {
       json = JSON.parse(line)
     } catch {
+      if (!limiter.admit('badRequest')) throw new Rejection('RATE_LIMITED', '非法请求频率超过上限')
       throw new Rejection('BAD_REQUEST', '不是合法的 JSON')
     }
     const parsed = requestSchema.safeParse(json)
     if (!parsed.success) {
+      // F-07：R1 schema 拒绝的 propose 请求（如夹带 to/data/nonce）同样计入 R19 每小时提案速率上限，与 POLICY.md R19 一致
+      if (typeof json === 'object' && json !== null && (json as Record<string, unknown>).op === 'propose') {
+        await engine.countRejectedProposal()
+      } else if (!limiter.admit('badRequest')) {
+        throw new Rejection('RATE_LIMITED', '非法请求频率超过上限')
+      }
       throw new Rejection('BAD_REQUEST', parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; '))
     }
     const request = parsed.data

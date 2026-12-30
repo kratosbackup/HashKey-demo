@@ -322,7 +322,8 @@ export class Scanner {
           continue
         }
         const windowBlocks = [orderedBlocks[i]!]
-        while (i + 1 < orderedBlocks.length && orderedBlocks[i + 1]!.blockNumber < firstReadable.block) {
+        // F-01：边界包含 firstReadable.block（<=），防止盲窗尾块内的虚假事件劫持首个可读块内的真实充值
+        while (i + 1 < orderedBlocks.length && orderedBlocks[i + 1]!.blockNumber <= firstReadable.block) {
           i++
           windowBlocks.push(orderedBlocks[i]!)
         }

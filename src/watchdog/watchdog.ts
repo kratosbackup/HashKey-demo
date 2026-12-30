@@ -77,23 +77,32 @@ export class SlaWatchdog {
         const row = this.#db.get('SELECT since, level FROM watch WHERE idx = ? AND asset = ?', index, asset)
         if (row && Number(row.level) < 2 && (now - Number(row.since)) / 3600 >= SLA_WARN_HOURS && head > 0) {
           // 资金在两次轮询之间离场：二分查找离场前最后一个余额仍 >= T 的区块，避免跨阈值边界、重组回退或非 archive 裁剪后漏报
-          const exitLo = prevCanonical && prevBlock !== null && prevBlock < head
-            ? prevBlock
-            : await this.#blockAtOrAfterTimestamp(Math.max(0, head - 50_000), head - 1, Number(row.since))
-          let exit = exitLo !== null
-            ? await this.#lastAboveTimestamp(address, asset, threshold, exitLo, head - 1)
-            : { kind: 'pruned' as const }
+          let exit: { kind: 'found'; at: number } | { kind: 'below' } | { kind: 'pruned' } | { kind: 'transient' }
+          if (prevCanonical && prevBlock !== null && prevBlock < head) {
+            exit = await this.#lastAboveTimestamp(address, asset, threshold, prevBlock, head - 1)
+          } else {
+            const loRes = await this.#blockAtOrAfterTimestamp(Math.max(0, head - 50_000), head - 1, Number(row.since))
+            exit = loRes.kind === 'transient'
+              ? { kind: 'transient' }
+              : loRes.kind === 'ok'
+                ? await this.#lastAboveTimestamp(address, asset, threshold, loRes.block, head - 1)
+                : { kind: 'pruned' }
+          }
           if (exit.kind === 'below') {
             // 1 块浅重组或上次离场探测遇瞬态错误可能使 exitLo 处于已离场之后；
-            // 一律从全历史下界重新定位 9h / 12h 门槛块检索离场时刻，绝不复用已证伪的 exitLo
+            // 一律从全历史下界重新定位 9h / 12h 门槛块检索离场时刻，遇瞬态传输错误立即保留 watch 且不推进 last_block（RT26-01）
             const sinceSec = Number(row.since)
             const searchBase = Math.max(0, head - 50_000)
             const probes = [sinceSec + SLA_WARN_HOURS * 3600]
             if ((now - sinceSec) / 3600 >= SLA_MAX_HOURS) probes.push(sinceSec + SLA_MAX_HOURS * 3600)
             for (const targetTs of probes) {
               const thresholdBlock = await this.#blockAtOrAfterTimestamp(searchBase, head - 1, targetTs)
-              if (thresholdBlock === null) continue
-              const retry = await this.#lastAboveTimestamp(address, asset, threshold, thresholdBlock, head - 1)
+              if (thresholdBlock.kind === 'transient') {
+                exit = { kind: 'transient' }
+                break
+              }
+              if (thresholdBlock.kind === 'missing') continue
+              const retry = await this.#lastAboveTimestamp(address, asset, threshold, thresholdBlock.block, head - 1)
               if (retry.kind !== 'below') {
                 exit = retry
                 break
@@ -236,7 +245,7 @@ export class SlaWatchdog {
         }
         if (below === null) {
           const ts = await this.#blockTimestamp(high)
-          return ts === null ? null : { since: ts, pruned: true, earliestAboveBlock: high }
+          return ts.kind === 'ok' ? { since: ts.value, pruned: true, earliestAboveBlock: high } : null
         }
         break
       }
@@ -249,7 +258,7 @@ export class SlaWatchdog {
     }
     if (below === null) {
       const ts = await this.#blockTimestamp(lo)
-      return ts === null ? null : { since: ts, pruned: false, earliestAboveBlock: lo }
+      return ts.kind === 'ok' ? { since: ts.value, pruned: false, earliestAboveBlock: lo } : null
     }
     let left = below + 1
     let right = above
@@ -259,30 +268,36 @@ export class SlaWatchdog {
       if (bal.kind === 'transient') return null
       if (bal.kind === 'pruned') {
         const ts = await this.#blockTimestamp(right)
-        return ts === null ? null : { since: ts, pruned: true, earliestAboveBlock: right }
+        return ts.kind === 'ok' ? { since: ts.value, pruned: true, earliestAboveBlock: right } : null
       }
       if (bal.value >= threshold) right = mid
       else left = mid + 1
     }
     const ts = await this.#blockTimestamp(left)
-    return ts === null ? null : { since: ts, pruned: false, earliestAboveBlock: left }
+    return ts.kind === 'ok' ? { since: ts.value, pruned: false, earliestAboveBlock: left } : null
   }
 
-  /** 在 [lo, hi] 中二分查找首个时间戳 >= targetTs 的区块号（用于重组后重新定位离场检索起点）。 */
-  async #blockAtOrAfterTimestamp(lo: number, hi: number, targetTs: number): Promise<number | null> {
-    if (lo > hi) return null
+  /** 在 [lo, hi] 中二分查找首个时间戳 >= targetTs 的区块号（区分瞬态传输错误与缺失，RT26-01）。 */
+  async #blockAtOrAfterTimestamp(
+    lo: number,
+    hi: number,
+    targetTs: number,
+  ): Promise<{ kind: 'ok'; block: number } | { kind: 'transient' } | { kind: 'missing' }> {
+    if (lo > hi) return { kind: 'missing' }
     const hiTs = await this.#blockTimestamp(hi)
-    if (hiTs === null || hiTs < targetTs) return null
+    if (hiTs.kind === 'transient') return { kind: 'transient' }
+    if (hiTs.kind === 'missing' || hiTs.value < targetTs) return { kind: 'missing' }
     let left = lo
     let right = hi
     while (left < right) {
       const mid = Math.floor((left + right) / 2)
       const ts = await this.#blockTimestamp(mid)
-      if (ts === null) return null
-      if (ts >= targetTs) right = mid
+      if (ts.kind === 'transient') return { kind: 'transient' }
+      if (ts.kind === 'missing') return { kind: 'missing' }
+      if (ts.value >= targetTs) right = mid
       else left = mid + 1
     }
-    return left
+    return { kind: 'ok', block: left }
   }
 
   /**
@@ -310,7 +325,7 @@ export class SlaWatchdog {
       if (hiBal.kind === 'pruned') return { kind: 'pruned' }
       if (hiBal.value >= threshold) {
         const ts = await this.#blockTimestamp(hi)
-        return ts === null ? { kind: 'transient' } : { kind: 'found', at: ts }
+        return ts.kind === 'ok' ? { kind: 'found', at: ts.value } : ts.kind === 'transient' ? { kind: 'transient' } : { kind: 'pruned' }
       }
       let low = lo
       let high = hi
@@ -341,14 +356,14 @@ export class SlaWatchdog {
       else right = mid - 1
     }
     const ts = await this.#blockTimestamp(left)
-    return ts === null ? { kind: 'transient' } : { kind: 'found', at: ts }
+    return ts.kind === 'ok' ? { kind: 'found', at: ts.value } : ts.kind === 'transient' ? { kind: 'transient' } : { kind: 'pruned' }
   }
 
-  async #blockTimestamp(number: number): Promise<number | null> {
+  async #blockTimestamp(number: number): Promise<{ kind: 'ok'; value: number } | { kind: 'transient' } | { kind: 'missing' }> {
     try {
-      return Number((await this.#client.getBlock({ blockNumber: BigInt(number) })).timestamp)
-    } catch {
-      return null
+      return { kind: 'ok', value: Number((await this.#client.getBlock({ blockNumber: BigInt(number) })).timestamp) }
+    } catch (err) {
+      return isTransportError(err) ? { kind: 'transient' } : { kind: 'missing' }
     }
   }
 

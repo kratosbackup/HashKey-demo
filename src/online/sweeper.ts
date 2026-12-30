@@ -204,8 +204,8 @@ export class Sweeper {
       return
     }
     if (err.code === 'RATE_LIMITED') {
-      if (attempt.attempt > 0) this.#store.removeAttempt(op.id, attempt.attempt)
-      alert(`rate-limited:${op.id}`, '签名机触发频率限制，保留未决操作稍后重试', { id: op.id, attempt: attempt.attempt })
+      // F-03：禁止删除本地未保存签名的 attempt（崩前可能已被签名机持久化），一律保留待下轮幂等重放
+      alert(`rate-limited:${op.id}`, '签名机触发频率限制，保留未决操作与当前 attempt 稍后重试', { id: op.id, attempt: attempt.attempt })
       return
     }
     if (attempt.attempt > 0) {

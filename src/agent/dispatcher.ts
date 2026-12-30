@@ -85,7 +85,7 @@ export class Dispatcher {
   }
 
   /** 请求签名、落盘、广播；对同一 attempt 可以安全地重复执行。返回拒绝码，成功为 null。 */
-  async #sign(p: Proposal, depth = 0, nowSec?: number, recordBackoff = false): Promise<string | null> {
+  async #sign(p: Proposal, depth = 0, nowSec?: number, recordBackoff = false, recovery = false): Promise<string | null> {
     try {
       const signed = await this.#signer.propose(p)
       crashpoint('agent:before-store-signature')
@@ -97,15 +97,17 @@ export class Dispatcher {
     } catch (err) {
       if (!(err instanceof Rejection) || err.code === 'INTERNAL') throw err
       if (err.code === 'BUSY') {
-        // IPC 请求队列满属于瞬态拒绝（请求尚未进入签名机状态机，无法判断崩前是否已签出），绝不得丢弃 open 日志条目标记为 rejected
-        alert(`signer-busy:${p.id}`, '签名机请求队列已满，保留未决操作稍后重试', { id: p.id, attempt: p.attempt })
+        // IPC 请求队列满或 open 重放瞬态限流（F-03）：绝不得丢弃 open 日志条目标记为 rejected
+        alert(`signer-busy:${p.id}`, '签名机繁忙或重放限流，保留未决操作稍后重试', { id: p.id, attempt: p.attempt })
         return err.code
       }
       if (err.code === 'RATE_LIMITED') {
-        // 签名机已对当前 open/reorged 崩溃恢复重放豁免 R19；凡返回 RATE_LIMITED 者必未被签名机签发，
-        // 必须立刻清理未签名意图（raw IS NULL），防止不可信 Agent 垃圾提案以 open 状态永久毒化 Journal。
-        this.#journal.reject(p, err.code)
-        alert(`rate-limited:${p.id}`, '签名机触发频率限制，已清理未签意图稍后重试', { id: p.id, attempt: p.attempt })
+        // F-03：track() 崩溃恢复重放或 attempt > 0 替换路径严禁删除本地意图，避免签名机已签发却被本地标记 rejected 导致永久 INDEX_BUSY；
+        // 仅对全新 attempt === 0 提交清理未签名意图（R7-HIGH-1），防止不可信 Agent 垃圾提案毒化 Journal。
+        if (!recovery && p.attempt === 0) {
+          this.#journal.reject(p, err.code)
+        }
+        alert(`rate-limited:${p.id}`, '签名机触发频率限制，稍后重试', { id: p.id, attempt: p.attempt })
         return err.code
       }
       if (err.code === 'DESTINATION_SUPERSEDED') {
@@ -185,7 +187,7 @@ export class Dispatcher {
   async #settle(op: JournalOperation, status: SignerStatus, cursor: number): Promise<void> {
     const attempts = this.#journal.attempts(op.id)
     const last = attempts.at(-1)!
-    if (last.raw === null) return void (await this.#sign(last.proposal))
+    if (last.raw === null) return void (await this.#sign(last.proposal, 0, undefined, false, true))
 
     const result = await this.#signer.settle(op.id)
     switch (result.status) {
