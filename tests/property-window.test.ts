@@ -8,7 +8,7 @@ import { Random, seeds } from './fuzz.ts'
 
 const STEPS = 160
 const USERS = 12
-const BUDGET = { relayer: '0.01', sweep: '0.003' }
+const BUDGET = { relayer: '0.015', sweep: '0.003' }
 
 /**
  * 攻击者随机签名、任意压住或放出签名、跳跃时间、重启签名机、选择何时查询结算。

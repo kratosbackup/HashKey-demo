@@ -40,7 +40,7 @@
 **Design choice**: prefer EIP-3009 whenever supported; fall back to the capped gas station otherwise.
 
 EIP-3009 considerations:
-- **Front-running**: Anyone can submit a seen authorization, but `to` is signed so funds only reach the cold wallet. If our relayer tx reverts, settlement checks `AuthorizationUsed` and verifies actual cold-wallet inflow. `receiveWithAuthorization` is not used because it requires `msg.sender == to`, which would require the cold wallet to send online transactions.
+- **Front-running**: Anyone can submit a seen authorization, but `to` is signed so funds only reach the cold wallet. Settlement checks `AuthorizationUsed` and actual cold-wallet inflow immediately for circuit-breaking, but never concludes the operation or releases the relayer nonce / 24h budget until `mined > op.nonce` at finality (either the original relayer tx mines/reverts or a 21,000-gas relayer self-cancel fills the nonce). `receiveWithAuthorization` is not used because it requires `msg.sender == to`, which would require the cold wallet to send online transactions.
 - **Retries & reorgs**: While the previous authorization remains unused on-chain, the signer reuses the same `authNonce` so old and new authorizations are mutually exclusive.
 - **Why not EIP-2612 `permit`**: `permit` grants a reusable allowance rather than a single directed transfer, enlarging key/signature leak blast radius.
 
@@ -51,7 +51,7 @@ Gas station bounds: top-up amounts are sized to 1.5× the simulated transfer cos
 1. **Finality**: minimum of the `finalized`/`safe` block tag and confirmation count (`latest` with confirmations is test-only).
 2. **Native ETH**: `callTracer` traverses the full call tree—covering top-level transfers, internal contract transfers, and self-destruct transfers while ignoring reverted subcalls. Startup refuses RPCs without trace support.
 3. **Multi-RPC consensus**: block scans must match byte-for-byte across all configured RPC sources before advancing the cursor.
-4. **Balance conservation**: the ledger records every movement (deposits, top-ups, sweeps, fees). Before crediting, on-chain balance must be at least book balance (checked per block and at multi-block batch end); otherwise deposits are marked `held` and **excluded from `accounts.balance`** (sub-dividing batches per block and distinguishing confirmed `deficit` from RPC `unavailable`). `releaseHeld` only releases `unavailable` holds once verified against net on-chain delta above any prior `deficit` baseline (excluding already-accounted `unavailable` deposits), and **never auto-releases confirmed `deficit` events**—preventing positive rebases from laundering fake `Transfer` logs.
+4. **Balance conservation**: the ledger records every movement (deposits, top-ups, sweeps, fees). Before crediting, on-chain balance must be at least book balance (checked per block and at multi-block batch end); otherwise deposits are marked `held` and **excluded from `accounts.balance`** (sub-dividing batches per block and distinguishing confirmed `deficit` from RPC `unavailable`). `releaseHeld` verifies `getCode` via multi-RPC consensus (`sources.agree`), merges contiguous unreadable blind windows inclusively up to `firstReadable.block` (`<=`), requires single-block/single-tx zero-baseline provenance for contract-blinded windows, and **never auto-releases confirmed `deficit` events**—preventing positive rebases or blind-window splits from laundering fake `Transfer` logs.
 5. **Reconciliation**: surplus balance above book is recorded as `unattributed` (swept normally, not auto-credited to users) only when the account has zero `held` deposits; while `held` exists, discrepancies alert without sweeping.
 6. **Idempotency key**: `log:<receiptLogIndex>` or `call:<tracePath>`, invariant across reorgs. If content (`asset`, `delta`, `kind`, `counterparty`) changes after a reorg, a new `#2`/`#3` record is created while the old record stays `orphaned`.
 
@@ -77,7 +77,7 @@ On rotation, in-flight sweeps replace onto the new cold address using the same n
 | --- | --- |
 | Mid ledger commit | SQLite transaction rolls back; next tick rescans |
 | Intent saved, pre-propose | Retries with same `id` |
-| Signed by signer, unsaved online | Same `(id, attempt)` replays identical signature (exempt from R19; IPC queue-full returns `BUSY` so open intent is never dropped) |
+| Signed by signer, unsaved online | Same `(id, attempt)` replays identical signature (exempt from R19; queue-full or >30/min replay throttling returns transient `BUSY` so local open intents/attempts are never dropped) |
 | Saved, pre-broadcast / pre-settle | Rebroadcasts identical raw tx and polls settlement |
 | Pre-persist in signer | Signature never left process; re-signs cleanly |
 | Post-persist, pre-reply in signer | Retry returns persisted signature |

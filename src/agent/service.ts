@@ -353,6 +353,7 @@ export class AgentService {
     const hitRateLimit = (outcome.rejected.RATE_LIMITED ?? 0) > 0
     // 识别「少量合法 + 大量垃圾」混杂洪泛（例如 1 合法 + 15 垃圾），防止借单笔合法归集每轮清零退化计数并耗尽 R19
     const rejectedFlood = rejectedTotal >= 8 && rejectedTotal > outcome.accepted * 3
+    const replayedOnly = outcome.accepted === 0 && (outcome.replayed ?? 0) > 0
 
     if (agentError !== null) {
       reason = 'agent-error'
@@ -364,8 +365,10 @@ export class AgentService {
       this.#ineffectiveRounds++
       if (uncoveredApproaching.length > 0 || partialStarved.length > 0) reason = 'sla-approaching'
       else if (this.#ineffectiveRounds >= this.#fallbackAfterRounds) reason = 'consecutive-rejected'
-    } else if (decision.proposals.length === 0 && allCandidates.length > 0) {
-      if (uncoveredApproaching.length > 0) {
+    } else if ((decision.proposals.length === 0 || replayedOnly) && allCandidates.length > 0) {
+      // RT27-06A：纯重放既有 open 提案（accepted === 0 && replayed > 0）对可归集账户零推进，纳入无效轮次计数防止无限阻断 fallback:scheduler
+      if (uncoveredApproaching.length > 0 || partialStarved.length > 0) {
+        this.#ineffectiveRounds++
         reason = 'sla-approaching'
       } else if (getPlanned().proposals.length > 0) {
         this.#ineffectiveRounds++
@@ -373,7 +376,7 @@ export class AgentService {
       }
     } else if (uncoveredApproaching.length > 0 || partialStarved.length > 0) {
       reason = 'sla-approaching'
-    } else {
+    } else if (outcome.accepted > 0 || (allCandidates.length === 0 && rejectedTotal === 0)) {
       this.#ineffectiveRounds = 0
     }
 

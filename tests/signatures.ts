@@ -9,7 +9,7 @@ export interface Decoded {
   index: number
   /** 钱最终付给谁。 */
   recipient: Address
-  kind: 'native' | 'topup' | 'erc20' | 'eip3009'
+  kind: 'native' | 'topup' | 'cancel' | 'erc20' | 'eip3009'
   /** relayer 或充值地址为这笔交易最多付出的原生币（不含归集本金）。 */
   maxCost: bigint
   topUp: bigint
@@ -35,8 +35,11 @@ export function signed(env: Env): Decoded[] {
       assert.equal(tx.chainId, 31337)
       const to = tx.to!.toLowerCase() as Address
       if (tx.data === undefined || tx.data === '0x') {
-        const topup = row.sender === env.relayer
-        return { ...base, kind: topup ? 'topup' : 'native', recipient: to, topUp: topup ? (tx.value ?? 0n) : 0n }
+        const isRelayer = row.sender === env.relayer
+        if (isRelayer && to === env.relayer.toLowerCase() && (tx.value ?? 0n) === 0n) {
+          return { ...base, kind: 'cancel', recipient: to, topUp: 0n }
+        }
+        return { ...base, kind: isRelayer ? 'topup' : 'native', recipient: to, topUp: isRelayer ? (tx.value ?? 0n) : 0n }
       }
       // INV-2：带 calldata 的交易只可能是白名单代币上的两个方法，且不附带原生币
       assert.equal(tx.value ?? 0n, 0n, 'INV-2：代币调用不得附带原生币')
@@ -59,10 +62,12 @@ export function signed(env: Env): Decoded[] {
 /** INV-1、INV-2、INV-6：对新产生的签名逐条检查；cold 是签名时已授权的冷地址。 */
 export function checkSignatures(env: Env, all: Decoded[], from: number, cold: Address): void {
   for (const s of all.slice(from)) {
-    const expected = s.kind === 'topup' ? env.book.address(s.index) : cold
+    const expected = s.kind === 'cancel' ? env.relayer : s.kind === 'topup' ? env.book.address(s.index) : cold
     assert.equal(s.recipient, expected.toLowerCase(), `INV-1：${s.kind} 付给了未授权地址`)
   }
   for (const group of Map.groupBy(all, (s) => s.operation).values()) {
-    assert.equal(new Set(group.map((s) => `${s.sender}:${s.nonce}:${s.authNonce}`)).size, 1, 'INV-6：同一操作的签名必须互斥')
+    assert.equal(new Set(group.map((s) => `${s.sender}:${s.nonce}`)).size, 1, 'INV-6：同一操作的签名必须共享同一 (sender, nonce) 互斥')
+    const authNonces = new Set(group.map((s) => s.authNonce).filter((n) => n !== null))
+    assert.ok(authNonces.size <= 1, 'INV-6：同一操作的 EIP-3009 签名必须共享同一 authNonce')
   }
 }

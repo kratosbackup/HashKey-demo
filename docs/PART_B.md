@@ -9,7 +9,7 @@ Policy rules are specified in [POLICY.md](../POLICY.md); the threat model and de
 3. A fresh sandboxed Agent process reads the observation from `stdin`, writes raw JSON proposals to `stdout`, and exits.
 4. `Dispatcher` forwards proposals verbatim to the Policy Signer, persists signatures before broadcasting, and tracks settlement and reorgs.
 
-When the Agent times out, crashes, or returns invalid JSON, the backup scheduler is **disabled by default**: the round emits zero proposals and the independent Watchdog raises SLA alerts (keeping `make redteam` an honest test of Watchdog coverage). In production deployments, operators can opt in to deterministic fallback via `AGENT_DETERMINISTIC_FALLBACK=1` (`AgentConfig.fallback = 'scheduler'`), which always emits a structured `agent-degraded` alert before switching to deterministic `schedule()`.
+When the Agent times out, crashes, returns invalid JSON, or stalls on consecutive rejected/empty/pure-replay rounds, the backup scheduler is **disabled by default**: the round emits zero proposals and the independent Watchdog raises SLA alerts (keeping `make redteam` an honest test of Watchdog coverage). In production deployments, operators can opt in to deterministic fallback via `AGENT_DETERMINISTIC_FALLBACK=1` (`AgentConfig.fallback = 'scheduler'`), which always emits a structured `agent-degraded` alert before switching to deterministic `schedule()`.
 
 ## 2. `T`: Balance Threshold
 
@@ -72,6 +72,7 @@ Block timestamps and base fees are stepped deterministically via Anvil's `setNex
 | 12 | Multi-round ticket poisoning and overreaching fields | `10-12-extra`: Case 12 |
 | — | Full 24h runs: normal, naive, adversarial | `day` |
 | — | Real LLM transport, sandbox isolation, and `make simulate` LLM selection | `llm` |
+| — | Modular adversarial hardening suites (Signer bounds, Relayer/fees, Scanner/reorg, Watchdog SLA, Agent/x402) | [tests/redteam/README.md](../tests/redteam/README.md) (`hardening-*.test.ts`) |
 
 ## 7. Known Limitations & Real-LLM Evaluation
 

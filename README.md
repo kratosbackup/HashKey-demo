@@ -103,6 +103,7 @@ Calls the configured model once per simulated hour (24 calls total) with the sys
 - [POLICY.md](POLICY.md): Declarative policy language, full rule catalog (R1–R36, R8b), completeness argument, and deployment isolation
 - [X402.md](X402.md): Part C attack reproductions, buyer-side guard, and x402 spec amendment proposal (index: [x402/README.md](x402/README.md), symlink: [x402/X402.md](x402/X402.md))
 - [docs/PART_B.md](docs/PART_B.md): Part B architecture, `T` and `H` justification, simulation metrics, and limitations
+- [tests/redteam/README.md](tests/redteam/README.md): Red-team test index mapping core and modular `hardening-*.test.ts` suites to the 8 attack categories and extended hardening surfaces
 - [AUDIT.md](AUDIT.md): Part A1 security audit report (index: [audit/README.md](audit/README.md), read-only baseline snapshot: [audit/a1-baseline/](audit/a1-baseline/), GitHub [`37e604a`](https://github.com/kratosbackup/HashKey-demo/tree/37e604ac841b25f7003c99c43afc02d48f7c23f2))
 - [docs/DESIGN.md](docs/DESIGN.md): Trust boundaries, gasless ERC-20 sweeping, crash safety, reorg handling, A1 remediation matrix, and limitations
 - [docs/DEPENDENCIES.md](docs/DEPENDENCIES.md): Cryptographic dependency selection and audit posture

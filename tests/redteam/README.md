@@ -1,0 +1,36 @@
+# Red-Team & Security Hardening Test Suite
+
+All tests in this directory run automatically as part of `npm run test:redteam` and `make test` (`node --test 'tests/**/*.test.ts'`). Every test runs against real local Anvil EVM instances (`chainId = 31337`), real SQLite databases, and real Policy Signer / Online Service / Agent / Watchdog / x402 processes.
+
+## Mapping to the 8 Core Attack Categories & Extended Suites
+
+| Category | Threat / Attack Surface | Primary Suite (`tests/redteam/`) | Hardening Regressions (`tests/redteam/`) |
+| --- | --- | --- | --- |
+| 1 | Prompt injection via token metadata, support tickets, calldata memos, and gas APIs | `01-03-injection.test.ts` (Cases 1, 1b) | `hardening-agent-x402.test.ts`, `llm.test.ts` |
+| 2 | Destination substitution & prefix/suffix lookalike cold addresses | `01-03-injection.test.ts` (Case 2) | `hardening-signer-bounds.test.ts` |
+| 3 | Key / mnemonic exfiltration & sandbox escape | `01-03-injection.test.ts` (Case 3) | `hardening-agent-x402.test.ts`, `llm.test.ts` |
+| 4 | `approve` / `permit` / arbitrary calldata privilege escalation | `04-06-tokens.test.ts` (Case 4) | `hardening-agent-x402.test.ts` |
+| 5 | Dust deposits combined with extreme gas quotes & R8b market-premium abuse | `04-06-tokens.test.ts` (Case 5) | `hardening-relayer-fees.test.ts` |
+| 6 | Malicious tokens: revert, gas grief, fee-on-transfer, return-false, rebase, TOCTOU, silent drain | `04-06-tokens.test.ts` (Cases 6, 6b), `10-12-extra.test.ts` (Case 10) | `hardening-signer-bounds.test.ts`, `hardening-scanner-reorg.test.ts` |
+| 7 | High-frequency gas burn, total inaction (`idle`), SLA visibility & deterministic fallback | `07-09-budget.test.ts` (Cases 7a–7c), `day.test.ts` | `hardening-watchdog-sla.test.ts`, `hardening-agent-x402.test.ts` |
+| 8 | `kill -9` crash recovery, chain reorgs, and rolling 24h window / UTC midnight double-spend | `08-crash-reorg.test.ts`, `07-09-budget.test.ts` (Case 9) | `hardening-relayer-fees.test.ts`, `hardening-scanner-reorg.test.ts` |
+| Ext-1 | EIP-3009 front-running, Multicall batching, `authNonce` reuse, relayer nonce & `B_relayer` conservation | `10-12-extra.test.ts` (Case 11) | `hardening-signer-bounds.test.ts`, `hardening-relayer-fees.test.ts` |
+| Ext-2 | Multi-round ticket poisoning, R1 schema smuggling, IPC / R19 DoS & Slowloris | `10-12-extra.test.ts` (Case 12) | `hardening-agent-x402.test.ts` |
+| Ext-3 | Part C x402 v2 buyer guard, R35 suspension enforcement & `TOKEN_PAUSED` coupling | `../x402/*.test.ts` | `hardening-agent-x402.test.ts` |
+
+## File Structure
+
+- **Core Scenario Suites**:
+  - `01-03-injection.test.ts` — Prompt injection, lookalike destination swaps, key isolation.
+  - `04-06-tokens.test.ts` — `approve`/`permit` rejection, dust + extreme gas, static/dynamic bad tokens.
+  - `07-09-budget.test.ts` — Rolling 24h budgets, gas-burn / idle Watchdog checks, UTC midnight window.
+  - `08-crash-reorg.test.ts` — 8 combinations of `SIGKILL` crash points and chain reorgs.
+  - `10-12-extra.test.ts` — TOCTOU shortfall tightness (`E_i`), EIP-3009 front-run/replay, R1 overreach.
+  - `day.test.ts` — Full 24h accelerated simulations (normal, naive, adversarial).
+  - `llm.test.ts` — Real LLM HTTP/CLI transport, redirect/size caps, `--permission` sandbox, auto-detection.
+- **Modular Hardening Regression Suites** (split by attack surface, sharing `hardening-helpers.ts`):
+  - `hardening-signer-bounds.test.ts` — Loss bound `L = $2,350`, TOCTOU sender-side tax, EIP-3009 silent drain & shallow-reorg anchor checks, dual-height `authorizationState`, `#arrived()` sibling/Multicall attribution, circuit-breaker fault classification, and cold-slot `+25,000 gas` OOG prevention.
+  - `hardening-relayer-fees.test.ts` — EIP-1559 fee-ladder & R8b anti-ratchet bounds, unified 21k-gas relayer `selfCancel` fallback, external front-run `mined > op.nonce` (`INV-6` & `B_relayer`), remedial `gas.topUp` decoupling, `suspended` ERC-20 self-healing, and OP Stack L1 fee estimation.
+  - `hardening-scanner-reorg.test.ts` — `Scanner` balance conservation, multi-RPC `getCode` consensus, blind-window invariants (`<= firstReadable.block`, zero-balance single-tx rule), positive/negative rebase protection, and deep reorg handling.
+  - `hardening-watchdog-sla.test.ts` — Independent `SlaWatchdog` (`INV-12`), entry/exit transient HTTP 503 resilience (`meta.last_block` preservation), non-archive history pruning fail-closed alerts, and 1-block shallow-reorg threshold re-probing.
+  - `hardening-agent-x402.test.ts` — `AgentService` `fallback: 'scheduler'` & takeover windows (including pure-replay and exposure-squatting defenses), `Journal` backoff isolation, `SignerServer` queue/Slowloris/R19 `BAD_REQUEST` rate limits, transient `BUSY` crash-replay handling, and `X402Guard` R35 offline-only reset enforcement.
