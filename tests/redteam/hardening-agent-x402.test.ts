@@ -1526,7 +1526,7 @@ test('R31-F5：宣告交付的付款自身刚结算，不能把诚实资源算�
       await m.preempt(await m.authorize(id))
       await m.env.mine(CONFIRMATIONS)
       assert.equal((await m.env.signer.x402Settle(id)).status, 'settled')
-      await m.pass(31)
+      await m.pass(46)
       return id
     }
     for (let i = 1; i < maxUndelivered; i++) await skip()
@@ -1556,7 +1556,7 @@ async function unpaidDelivery(m: Market): Promise<string> {
   await m.preempt(await m.authorize(id))
   await m.env.mine(CONFIRMATIONS)
   assert.equal((await m.env.signer.x402Settle(id)).status, 'settled')
-  await m.pass(31)
+  await m.pass(46)
   return id
 }
 
@@ -1651,11 +1651,27 @@ test('R33-F3：旧付款不能借新付款的响应窗口补登交付；拒绝�
   assert.equal(await gasSuspended(m), false)
   await m.env.signer.x402Delivered(current)
 
-  await m.pass(31)
+  await m.pass(46)
   const abandoned = await unpaidDelivery(m)
   const last = await inFlight()
   await rejects(m.env.signer.x402Delivered(abandoned), 'OPERATION_CLOSED')
-  await m.pass(31)
+  await m.pass(46)
   await rejects(m.authorize(), 'RESOURCE_SUSPENDED')
   for (const id of [abandoned, last]) await rejects(m.env.signer.x402Delivered(id), 'RESOURCE_SUSPENDED')
+})
+
+// ---- R34 ----
+
+test('R34-F6：响应窗口 45 秒，签发 36 秒后仍可登记诚实交付；第 46 秒起照常计为未交付并固化暂停', async (t) => {
+  for (const [seconds, honest] of [[36, true], [46, false]] as const) {
+    const m = await createMarket(t, { x402: { maxUndelivered: 2, cooldownSeconds: 0, dailyBudget: '0.10' } })
+    await unpaidDelivery(m)
+    const id = randomUUID()
+    assert.equal((await exchange(m.gas, await m.authorize(id))).status, 200)
+    await m.env.chain.increaseTime({ seconds })
+    await m.env.mine(CONFIRMATIONS)
+    if (honest) await m.env.signer.x402Delivered(id)
+    else await rejects(m.env.signer.x402Delivered(id), 'RESOURCE_SUSPENDED')
+    assert.equal(await gasSuspended(m), !honest)
+  }
 })

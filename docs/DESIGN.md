@@ -23,7 +23,7 @@ The signer's policy logic is split so that each rule has exactly one implementat
 | `src/signer/engine.ts` | Cold-address authorization chain, proposal admission, exposure, budgets, transaction construction, and signing |
 | `src/signer/settlement.ts` | Decides what a signed operation actually did on-chain: per-transaction state verification, sender conservation, revert attribution, and EIP-3009 authorization tracking |
 | `src/shared/fees.ts` | The only EIP-1559 fee policy: pricing for the Sweeper and Dispatcher, and admission checks for the signer |
-| `src/shared/self-cancel.ts` | The only definition of a relayer self-cancel |
+| `src/shared/self-cancel.ts` | The only definition of a self-cancel (relayer or deposit address), and of when a signature must be replaced instead of rebroadcast |
 
 The last two are pure functions under `src/shared` because the online process must never import signer code. The Agent worker's sandbox can only read `src/agent`, so `marketBid` keeps its own copy of the initial bid; a differential test locks it to the shared implementation.
 
@@ -88,12 +88,12 @@ On rotation, in-flight sweeps replace onto the new cold address using the same n
 | --- | --- |
 | Mid ledger commit | SQLite transaction rolls back; next tick rescans |
 | Intent saved, pre-propose | Retries with same `id` |
-| Signed by signer, unsaved online | Same `(id, attempt)` replays identical signature (exempt from R19; queue-full or >30/min replay throttling returns transient `BUSY` so local open intents/attempts are never dropped) |
+| Signed by signer, unsaved online | Same `(id, attempt)` replays identical signature (exempt from R19; a full queue, >30/min replay throttling, or a reorg during signing returns transient `BUSY` so local open intents/attempts are never dropped) |
 | Saved, pre-broadcast / pre-settle | Rebroadcasts identical raw tx and polls settlement |
 | Pre-persist in signer | Signature never left process; re-signs cleanly |
 | Post-persist, pre-reply in signer | Retry returns persisted signature |
 
-Settlement is decided by the signer at finality. For tokens it measures the balance change of the settling transaction itself, replaying the block with `eth_simulateV1` when other transactions share it (balance probes run in a separate simulated block), and fails closed on any mismatch ([THREAT_MODEL.md](../THREAT_MODEL.md) §7.3); a reorg during the check discards the round and leaves the operation `pending`; it also requires sender balance conservation, measured from the block that was final at signing if the signing block was reorged out. Signing and settlement count logged deposits with the same function, and only token principal that is already final is signed for. Native arrivals compare the cold wallet's balance change over the block (adding back its own outflows, including OP Stack L1 data and operator fees; `receiptRollupFee` in `src/shared/chain.ts` is the single conversion shared with the ledger scanner) against signer-signed transfers. The cold wallet must never grant third-party ERC-20 allowances. `tests/crash.test.ts` halts child processes at each point and sends real `SIGKILL`, plus a randomized continuous-kill stress test.
+Settlement is decided by the signer at finality. For tokens it measures the balance change of the settling transaction itself, replaying the block with `eth_simulateV1` when other transactions share it (balance probes run in a separate simulated block), and fails closed on any mismatch ([THREAT_MODEL.md](../THREAT_MODEL.md) §7.3); a reorg during the check discards the round and leaves the operation `pending`; it also requires sender balance conservation, measured from the block that was final at signing if the signing block was reorged out. Signing and settlement count logged deposits and outflows with the same function, and only token principal that is already final is signed for. Native arrivals compare the cold wallet's balance change over the block (adding back its own outflows, including OP Stack L1 data and operator fees; `receiptRollupFee` in `src/shared/chain.ts` is the single conversion shared with the ledger scanner) against signer-signed transfers. The cold wallet must never grant third-party ERC-20 allowances. `tests/crash.test.ts` halts child processes at each point and sends real `SIGKILL`, plus a randomized continuous-kill stress test.
 
 ## 7. Chain Reorgs
 
@@ -102,7 +102,7 @@ Reorgs shallower than finality never enter the ledger. Deeper reorgs are handled
 1. **Cursor check first**: every tick verifies the cursor block hash is still canonical before scanning; on divergence, rolls back to the common ancestor and skips reconciliation on failed scans.
 2. **Rollback**: affected movements become `orphaned` and reverse from `accounts.balance`. Re-included transactions reactivate with updated block numbers and unchanged idempotency keys.
 3. **Non-final conclusions & fault isolation**: rolled-back sweeps are re-evaluated by the signer on the new canonical chain (`settled`, reopened `pending`, or `suspended`). If an op reopens while its `idx` is held by another `open` op, the signer clears stale `settled` state into `reorged` so its nonce and budget remain reserved. Per-token contract read reverts on `suspended` EIP-3009 ops stay isolated as `suspended` without halting unrelated healthy ETH or token sweeps.
-4. **No duplicate sweeps**: native/ERC-20 retries share account nonces; EIP-3009 retries share `authNonce`.
+4. **No duplicate sweeps**: native/ERC-20 retries share account nonces; EIP-3009 retries share `authNonce`. A sweep whose deposit vanished is cleared by a self-cancel on the same nonce, topped up first if the address cannot pay for it.
 5. **No budget refund**: monotonic-max worst-case costs remain reserved for 24h after conclusion because rolled-back or replaced txs may still mine.
 
 Downstream systems must reverse credits on `orphaned`; production deployments should use `finalized`.

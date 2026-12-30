@@ -2885,11 +2885,16 @@ contract EvilZeroTransferUSD {
 
 // ---- R29：逐笔状态核对 ----
 
-const EVIL_STEAL = 1, EVIL_SKIM = 2, EVIL_DISGUISE = 3, EVIL_MUTE = 4, EVIL_OVERDRAW = 5, EVIL_DIVERT = 6, EVIL_UNDEAD = 7
+const EVIL_STEAL = 1, EVIL_SKIM = 2, EVIL_DISGUISE = 3, EVIL_MUTE = 4, EVIL_OVERDRAW = 5, EVIL_DIVERT = 6, EVIL_UNDEAD = 7, EVIL_INFLATE = 8, EVIL_RESTORE = 9
 
 /** 参考策略下的一套结算环境；evil 时把 mUSD 换成 EvilLedgerUSD。 */
-async function settlementLab(t: TestContext, { evil = true } = {}) {
-  const env = await setup(t, { policy: (base) => referencePolicy(base, { guards: { cooldownSeconds: 0, maxProposalsPerHour: 1000 } }) })
+async function settlementLab(t: TestContext, { evil = true, tag = 'latest' }: { evil?: boolean; tag?: 'latest' | 'finalized' } = {}) {
+  const env = await setup(t, {
+    policy: (base) => ({
+      ...referencePolicy(base, { guards: { cooldownSeconds: 0, maxProposalsPerHour: 1000 } }),
+      finality: { tag, confirmations: CONFIRMATIONS },
+    }),
+  })
   const { abi, runtime } = compileSolidity(EVIL_LEDGER_SOL, 'EvilLedgerUSD')
   const sink = privateKeyToAccount(generatePrivateKey()).address
   const outsider = privateKeyToAccount(generatePrivateKey())
@@ -3347,18 +3352,18 @@ test('R31-F1：预演所依据的区块随后被重组掉，由此产生的回�
     }
     return { error: { code: 3, message: 'execution reverted', data: '0x' } }
   })
-  const attempt = async () => {
+  const attempt = async (code: 'BUSY' | 'SIMULATION_FAILED') => {
     for (const u of users) {
       await env.mine(1)
       failing = 1
-      await rejects(lab.sweep(u.index, amount), 'SIMULATION_FAILED')
+      await rejects(lab.sweep(u.index, amount), code)
       assert.equal(failing, 0)
     }
   }
-  await attempt()
+  await attempt('BUSY')
   assert.equal(await lab.paused(), false, '重组造成的回滚不是代币的错')
   reorg = false
-  await attempt()
+  await attempt('SIMULATION_FAILED')
   assert.equal(await lab.paused(), true, '同样的回滚发生在稳定的区块上仍计为故障')
 })
 
@@ -3727,5 +3732,194 @@ test('R33-F2：授权归给兄弟操作时，它的 relayer nonce 未被消费�
   assert.equal((await env.signer.settle(second.id)).status, 'failed')
   assert.deepEqual([row(first.id).status, row(first.id).settled_hash], ['settled', taken!.transactionHash])
   assert.equal((await env.signer.settle(third.id)).status, 'settled')
+  assert.equal(await lab.paused(), false)
+})
+
+// ---- R34 ----
+
+for (const tag of ['latest', 'finalized'] as const) {
+  test(`R34-F1（${tag}）：未终结的本方转出与同额无日志入账相互抵消时不可签发，否则随后的静默盗币查不出来`, async (t) => {
+    const lab = await settlementLab(t, { tag })
+    const { env } = lab
+    const amount = USD('250')
+    // finalized 模式下由测试决定终结到哪一块，其余一律未终结
+    let pinned: bigint | null = null
+    if (tag === 'finalized') {
+      await signerBehindProxy(t, env, async (method, params) => {
+        if (method !== 'eth_getBlockByNumber' || params[0] !== 'finalized') return
+        const number = pinned ?? (await env.chain.getBlockNumber())
+        return { result: await env.chain.request({ method, params: [`0x${number.toString(16)}`, false] } as never) }
+      })
+    }
+    await lab.act('mint', lab.outsider.address, amount)
+    await lab.act('setSilent', lab.outsider.address, true)
+    const first = await suspendedRelay(lab, 'u0', amount)
+    const { address } = env.user('u0')
+    pinned = await env.chain.getBlockNumber()
+
+    // 同一个未终结区块里：旧授权被外部如实执行，充值地址又收到同额的无日志入账
+    await env.chain.setAutomine(false)
+    for (const data of [parseTransaction(first.raw).data!, lab.transfer(address, amount)]) {
+      await env.chain.sendRawTransaction({ serializedTransaction: await lab.callFrom(lab.outsider, data) })
+    }
+    await env.mine(1)
+    await env.chain.setAutomine(true)
+    assert.equal(await env.tokenBalance(env.usd, address), amount)
+    const fork = await env.chain.snapshot()
+    await env.mine(1)
+
+    const signed = await lab.sweep(first.index, amount).catch((err: unknown) => err)
+    if (!(signed instanceof Rejection)) {
+      const { id, raw } = signed as { id: string; raw: Hex }
+      await env.chain.revert({ id: fork })
+      await env.chain.increaseTime({ seconds: 7 })
+      await lab.act('setBehavior', address, EVIL_MUTE)
+      await lab.sameBlock(await lab.callFrom(lab.outsider, parseTransaction(raw).data!))
+      await lab.sameBlock(raw)
+      await env.chain.increaseTime({ seconds: 3600 })
+      await env.mine(CONFIRMATIONS + 1)
+      pinned = null
+      for (const op of [first.id, id]) await env.signer.settle(op)
+      assert.equal(await env.tokenBalance(env.usd, address), 0n)
+      assert.fail(`250 被盗，熔断 ${await lab.paused()}`)
+    }
+    assert.equal(signed.code, 'INSUFFICIENT_BALANCE')
+    assert.equal(await lab.paused(), false)
+    // 入账终结后就是可核对的本金，照常签发
+    await env.mine(CONFIRMATIONS)
+    pinned = null
+    await lab.sweep(first.index, amount)
+  })
+}
+
+for (const { name, change } of [
+  { name: '分批归集', change: null },
+  { name: '同时有未终结充值', change: 'deposit' },
+  { name: '转出后负向 rebase', change: 'rebase' },
+] as const) {
+  test(`R34-F1（活性）：${name}时，本方转出尚未终结也不耽误诚实代币的下一笔归集`, async (t) => {
+    const lab = await settlementLab(t)
+    const { env } = lab
+    const first = await suspendedRelay(lab, 'u0', USD('250'))
+    const { address } = await lab.funded('u0', USD('250'))
+    await env.wait(await env.chain.sendRawTransaction({ serializedTransaction: await lab.callFrom(lab.outsider, parseTransaction(first.raw).data!) }))
+    if (change === 'deposit') await lab.act('mint', address, USD('250'))
+    if (change === 'rebase') await lab.act('distort', address, 0n, USD('50'))
+    await lab.sweep(first.index, change === 'rebase' ? USD('200') : USD('250'))
+    assert.equal(await lab.paused(), false)
+  })
+}
+
+for (const trigger of ['eth_getLogs', 'eth_estimateGas'] as const) {
+  test(`R34-F2：签发途中读到 ${trigger} 时发生重组，返回 BUSY 而不签名、不误报余额不足、不计代币故障；重试即签发`, async (t) => {
+    const lab = await settlementLab(t, { evil: false })
+    const { env } = lab
+    const amount = USD('500')
+    const user = await lab.funded('u0', amount)
+    const fork = await env.chain.snapshot()
+    await env.mine(1)
+    const orphan = (await env.chain.getBlock()).hash
+    let reorged: boolean | null = null
+    await signerBehindProxy(t, env, async (method, params) => {
+      if (reorged === false && method === trigger) {
+        reorged = true
+        await env.chain.revert({ id: fork })
+        await env.chain.increaseTime({ seconds: 7 })
+        // 新分叉上多出一笔未终结充值：与旧分叉的余额混在一起，就会算出本金不足
+        await lab.act('mint', user.address, USD('200'))
+      }
+      // 有的节点仍会提供孤块状态
+      const at = params.findIndex((p) => (p as { blockHash?: string } | null)?.blockHash === orphan)
+      if (reorged && at >= 0) return { result: await env.chain.request({ method, params: params.with(at, 'latest') } as never) }
+    })
+    reorged = false
+    await rejects(lab.sweep(user.index, amount), 'BUSY')
+    assert.equal(reorged, true)
+    const { paused, unverified } = (await env.signer.status()).tokens.find((x) => x.address === env.usd)!
+    assert.deepEqual([paused, unverified], [false, '0'])
+    await lab.sweep(user.index, amount)
+  })
+}
+
+test('R34-F2：余额取自旧分叉、日志取自新分叉时，不会据此签出未终结的本金', async (t) => {
+  const lab = await settlementLab(t)
+  const { env } = lab
+  const amount = USD('250')
+  await lab.act('mint', lab.outsider.address, amount)
+  await lab.act('setSilent', lab.outsider.address, true)
+  const first = await suspendedRelay(lab, 'u0', amount)
+  const { address } = env.user('u0')
+  const take = await lab.callFrom(lab.outsider, parseTransaction(first.raw).data!)
+  const credit = await lab.callFrom(lab.outsider, lab.transfer(address, amount))
+  const fork = await env.chain.snapshot()
+  await env.wait(await env.chain.sendRawTransaction({ serializedTransaction: take }))
+  await lab.act('mint', address, amount)
+  await rejects(lab.sweep(first.index, amount), 'INSUFFICIENT_BALANCE')
+
+  const orphan = (await env.chain.getBlock()).hash
+  let reorged: boolean | null = null
+  await signerBehindProxy(t, env, async (method, params) => {
+    if (reorged === false && method === 'eth_getLogs') {
+      reorged = true
+      await env.chain.revert({ id: fork })
+      await env.chain.increaseTime({ seconds: 7 })
+      for (const raw of [credit, take]) await env.chain.sendRawTransaction({ serializedTransaction: raw }).catch(() => {})
+      await env.mine(1)
+    }
+    const at = params.findIndex((p) => (p as { blockHash?: string } | null)?.blockHash === orphan)
+    if (reorged && at >= 0) return { result: await env.chain.request({ method, params: params.with(at, 'latest') } as never) }
+  })
+  reorged = false
+  await rejects(lab.sweep(first.index, amount), 'BUSY')
+  assert.equal(reorged, true)
+})
+
+for (const { name, behavior, order, method } of [
+  { name: '盗走后先虚报冷地址到账、同块内再撤回', behavior: EVIL_INFLATE, order: 'after', method: 'erc3009.transferWithAuthorization' },
+  { name: '同块内先压低冷地址余额、盗走时再复位', behavior: EVIL_RESTORE, order: 'before', method: 'erc3009.transferWithAuthorization' },
+  { name: '多扣充值地址后虚报其余额、同块内再撤回', behavior: EVIL_INFLATE, order: 'after', method: 'erc20.transfer' },
+] as const) {
+  test(`R34-F5：${name}，区块两端的余额全部诚实也首笔熔断`, async (t) => {
+    const lab = await settlementLab(t)
+    const { env, sink } = lab
+    const amount = USD('200')
+    const user = env.user('u0')
+    const token = method === 'erc20.transfer' ? env.plain : env.usd
+    const { abi, runtime } = compileSolidity(EVIL_LEDGER_SOL, 'EvilLedgerUSD')
+    const units = token === env.plain ? PLAIN('200') : amount
+    if (token === env.plain) {
+      await env.chain.setCode({ address: env.plain, bytecode: runtime })
+      await env.call(env.plain, 'configure', [env.relayer, sink], 0n, abi)
+      await env.send(user.address, parseEther('0.05'))
+    }
+    const act = (name: string, ...args: unknown[]) => env.call(token, name, args, 0n, abi)
+    for (const to of [env.cold.address, sink]) await act('mint', to, units)
+    for (const a of [env.cold.address, user.address]) await act('distort', a, 0n, 0n)
+    await act('mint', user.address, method === 'erc20.transfer' ? units * 2n : units)
+    await act('setBehavior', user.address, behavior)
+    await env.mine(CONFIRMATIONS)
+
+    const op = await lab.sweep(user.index, units, { method, asset: token })
+    const liar = method === 'erc20.transfer' ? user.address : env.cold.address
+    const distort = await lab.callFrom(lab.outsider, encodeFunctionData({ abi, functionName: 'distort', args: [liar, 0n, order === 'before' ? units : 0n] }), token)
+    const receipts = await lab.sameBlock(...(order === 'before' ? [distort, op.raw] : [op.raw, distort]))
+    assert.deepEqual(receipts.map((r) => r.status), ['success', 'success'])
+    assert.equal(await env.tokenBalance(token, sink), units * 2n, '攻击确实发生')
+    await env.signer.settle(op.id)
+    assert.equal(await lab.paused(token), true)
+  })
+}
+
+test('R34-F5（活性）：冷地址在同一区块内归集到账前后都转出过，诚实代币照常结算', async (t) => {
+  const lab = await settlementLab(t)
+  const { env } = lab
+  const amount = USD('500')
+  await lab.act('mint', env.cold.address, amount)
+  const op = await lab.sweep((await lab.funded('u0', amount)).index, amount)
+  const treasury = privateKeyToAccount(generatePrivateKey()).address
+  const spend = () => lab.callFrom(env.cold, lab.transfer(treasury, amount))
+  await lab.sameBlock(await spend(), op.raw, await spend())
+  assert.equal(await env.tokenBalance(env.usd, env.cold.address), 0n)
+  assert.equal((await env.signer.settle(op.id)).status, 'settled')
   assert.equal(await lab.paused(), false)
 })

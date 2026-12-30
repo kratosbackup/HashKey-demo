@@ -12,6 +12,10 @@ export type Asset = 'native' | Address
 /** 签名机认识的全部动作。approve、permit、任意 calldata 都不在协议里。 */
 export const METHODS = ['native.transfer', 'erc20.transfer', 'erc3009.transferWithAuthorization', 'gas.topUp'] as const
 export type Method = (typeof METHODS)[number]
+/** 由 relayer 发送并支付手续费；其余由充值地址自己发送。 */
+export const isRelayed = (method: string): boolean => method === 'gas.topUp' || method === 'erc3009.transferWithAuthorization'
+/** 补 gas 只占 relayer 的 nonce，可以与同地址的一笔归集或清理并存；其余任意两笔互斥。 */
+export const conflicts = (a: Method, b: Method): boolean => (a === 'gas.topUp') === (b === 'gas.topUp')
 
 /**
  * 归集提案。只描述意图：nonce、gas 用量、calldata 都由签名机自己决定。

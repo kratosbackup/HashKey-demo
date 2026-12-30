@@ -282,7 +282,7 @@ test('冷地址变更且替换受策略上限/预算阻断时，#track 不重播
     await service.tick()
     const replacement = env.store.attempts(op.id).at(-1)!
     assert.equal(replacement.attempt, 1)
-    assert.ok(isSelfCancelRaw(replacement.raw!, env.relayer), '前提：原样替换超出预算，只签出不付款的自取消')
+    assert.ok(await isSelfCancelRaw(replacement.raw!), '前提：原样替换超出预算，只签出不付款的自取消')
     assert.equal(await env.tokenBalance(env.usd, env.cold.address), 0n, '绝不能重播指向旧冷地址的签名')
     assert.equal(await env.tokenBalance(env.usd, next.address), 0n)
   })

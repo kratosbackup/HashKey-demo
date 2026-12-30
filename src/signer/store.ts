@@ -1,5 +1,5 @@
 import type { Address, Hash, Hex } from 'viem'
-import type { Asset, Method } from '../shared/protocol.ts'
+import { conflicts, type Asset, type Method } from '../shared/protocol.ts'
 import { authorizationSchema, type Authorization } from '../shared/destination.ts'
 import { Database, META_SCHEMA, type Row } from '../shared/sqlite.ts'
 
@@ -415,17 +415,8 @@ export class SignerStore extends Database {
         `SELECT 1 FROM operations WHERE status = 'open' AND id <> ? AND sender = ? AND nonce = ?`,
         op.id, op.sender, op.nonce,
       )
-      const sameIndexOpen = this.all(
-        `SELECT method, asset FROM operations WHERE status = 'open' AND id <> ? AND idx = ?`,
-        op.id, op.index,
-      )
-      const indexConflict = sameIndexOpen.some((other) => {
-        const m = other.method as Method
-        const a = other.asset as Asset
-        const remedialPair = (op.method === 'gas.topUp' && m === 'erc20.transfer' && op.asset === a)
-          || (op.method === 'erc20.transfer' && m === 'gas.topUp' && op.asset === a)
-        return !remedialPair
-      })
+      const indexConflict = this.all(`SELECT method FROM operations WHERE status = 'open' AND id <> ? AND idx = ?`, op.id, op.index)
+        .some((other) => conflicts(op.method, other.method as Method))
       if (!nonceConflict && !indexConflict) {
         this.run(`UPDATE operations SET status = 'open', settled_hash = NULL WHERE id = ?`, op.id)
         return true

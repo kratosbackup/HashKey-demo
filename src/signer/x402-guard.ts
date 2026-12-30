@@ -16,8 +16,11 @@ import type { SignerStore, X402Payment } from './store.ts'
 const DAY_MS = 86_400_000
 /** 规范建议单个头不超过 8,190 字节；构造付款负载时严格遵守，防止不可信报价反射膨胀。 */
 const MAX_PAYLOAD_HEADER_CHARS = 8_190
-/** 签发后留给响应送达并登记交付的时间，覆盖客户端两次各 15 秒的 HTTP 尝试。以签发时刻起算，不受报价或链上时钟影响。 */
-const DELIVERY_GRACE_MS = 30_000
+/**
+ * 签发后留给响应送达并登记交付的时间：客户端两次各 15 秒的 HTTP 尝试，再留 15 秒给 IPC、RPC 与慢区块。
+ * 按签名机自身时钟（guards.clock：生产用系统时钟，确定性模拟用链上时钟）从签发时刻起算，不采信报价里的超时。
+ */
+const DELIVERY_GRACE_MS = 45_000
 const HEX64 = /^[0-9a-f]{64}$/
 const REORG_MARGIN = 512
 /** 只认识这些 extra 字段。splits 等未知字段可能改变付款含义，一律视为不支持。 */

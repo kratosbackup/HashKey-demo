@@ -168,10 +168,12 @@ export function receiptRollupFee(receipt: TransactionReceipt): bigint {
   return l1Fee + (daScalar > 0n ? scaled * 100n : scaled / 1_000_000n) + constant
 }
 
-/** 只为消费 nonce 的 0 值转账的完整成本，含 OP Stack 的 L1 费用。 */
-export async function nonceCleanupCost(client: Client, to: Address, nonce: number, fees: Fees): Promise<bigint> {
-  const gas = 21_000n
-  return gas * fees.maxFeePerGas + (await rollupFee(client, { nonce, to, value: 0n, data: '0x', gas, ...fees }))
+/** 自取消只是一笔付给自己的空转账。 */
+export const CANCEL_GAS = 21_000n
+
+/** 自取消交易的完整成本，含 OP Stack 的 L1 费用。 */
+export async function selfCancelCost(client: Client, sender: Address, nonce: number, fees: Fees): Promise<bigint> {
+  return CANCEL_GAS * fees.maxFeePerGas + (await rollupFee(client, { nonce, to: sender, value: 0n, data: '0x', gas: CANCEL_GAS, ...fees }))
 }
 
 /** 节点或网络层面的失败（应重试），区别于合约执行失败。 */

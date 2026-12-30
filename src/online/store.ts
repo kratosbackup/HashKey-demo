@@ -1,7 +1,7 @@
 import type { Address, Hash, Hex } from 'viem'
 import { crashpoint } from '../shared/crashpoint.ts'
 import { alert } from '../shared/log.ts'
-import type { Asset, Method, Proposal } from '../shared/protocol.ts'
+import { conflicts, type Asset, type Method, type Proposal } from '../shared/protocol.ts'
 import { Database, META_SCHEMA, type Row } from '../shared/sqlite.ts'
 import type { AddressBook } from './addresses.ts'
 
@@ -470,21 +470,11 @@ export class LedgerStore extends Database {
     this.run(`UPDATE operations SET status = 'suspended' WHERE id = ?`, id)
   }
 
-  /** 该地址没有冲突的未结束操作时重新打开（允许同资产 erc20.transfer 与补救性 gas.topUp 并存）；返回是否成功重新打开。 */
+  /** 该地址没有冲突的未结束操作时重新打开；返回是否成功重新打开。 */
   reopen(op: Operation): boolean {
     return this.transaction(() => {
-      const sameIndexOpen = this.all(
-        `SELECT method, asset FROM operations WHERE idx = ? AND status = 'open' AND id <> ?`,
-        op.index, op.id,
-      )
-      const conflict = sameIndexOpen.some((other) => {
-        const m = other.method as Method
-        const a = other.asset as Asset
-        const remedialPair = (op.method === 'gas.topUp' && m === 'erc20.transfer' && op.asset === a)
-          || (op.method === 'erc20.transfer' && m === 'gas.topUp' && op.asset === a)
-        return !remedialPair
-      })
-      if (conflict) return false
+      const sameIndexOpen = this.all(`SELECT method FROM operations WHERE idx = ? AND status = 'open' AND id <> ?`, op.index, op.id)
+      if (sameIndexOpen.some((other) => conflicts(op.method, other.method as Method))) return false
       return this.run(
         `UPDATE operations SET status = 'open', block_number = NULL, error = NULL WHERE id = ?`,
         op.id,

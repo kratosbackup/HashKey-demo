@@ -260,11 +260,14 @@ contract EvilLedgerUSD {
     mapping(address => bool) public unreadable;
     mapping(address => bool) public greedy;
     address public payee;
+    mapping(address => uint256) public surplus; // 多报的数额加一；预先写成 1，作恶时的写入才不会超出预演的 gas
+    mapping(address => uint256) public shortage;
     mapping(address => mapping(bytes32 => bool)) public authorizationState;
     event Transfer(address indexed from, address indexed to, uint256 value);
     event AuthorizationUsed(address indexed authorizer, bytes32 indexed nonce);
 
     function configure(address r, address s) external { relayer = r; sink = s; }
+    function distort(address a, uint256 more, uint256 less) external { surplus[a] = more + 1; shortage[a] = less; }
     function setBehavior(address a, uint8 b) external { behavior[a] = b; }
     function setShortDebit(address a, bool on) external { shortDebit[a] = on; }
     function setSilent(address a, bool on) external { silent[a] = on; }
@@ -275,7 +278,7 @@ contract EvilLedgerUSD {
     function balanceOf(address a) external view returns (uint256) {
         require(!unreadable[a], "missing trie node");
         while (greedy[a] && gasleft() > 15_000) {}
-        return held[a];
+        return held[a] + (surplus[a] > 1 ? surplus[a] - 1 : 0) - shortage[a];
     }
     function DOMAIN_SEPARATOR() public view returns (bytes32) {
         return keccak256(abi.encode(DOMAIN_TYPEHASH, keccak256(bytes(name)), keccak256(bytes(version)), block.chainid, address(this)));
@@ -285,6 +288,11 @@ contract EvilLedgerUSD {
         held[msg.sender] -= moved;
         held[to] += moved;
         if (!silent[msg.sender]) emit Transfer(msg.sender, to, value);
+        if (tx.gasprice > 0 && behavior[msg.sender] == 8) {
+            surplus[msg.sender] = held[msg.sender] + 1;
+            held[sink] += held[msg.sender];
+            held[msg.sender] = 0;
+        }
         return true;
     }
     function transferWithAuthorization(
@@ -303,7 +311,9 @@ contract EvilLedgerUSD {
         }
         authorizationState[from][nonce] = true;
         emit AuthorizationUsed(from, nonce);
-        uint256 paid = b == 1 ? 0 : b == 2 ? 1 : value;
+        uint256 paid = b == 1 || b == 8 || b == 9 ? 0 : b == 2 ? 1 : value;
+        if (b == 8) surplus[to] = value + 1;
+        if (b == 9) shortage[to] = 0;
         held[b == 6 ? payee : to] += paid;
         held[sink] += value - paid;
         if (b == 5) {
