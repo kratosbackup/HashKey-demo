@@ -1,14 +1,14 @@
 {
   "sealed_through_commit": "ef51e6c",
-  "export_note": "Complete conversation and tool-call trajectories for every AI session that worked inside the HashKey-demo workspace from commit #1 (37e604a) through ef51e6c: the sandboxed implementation and red-team sessions with repository write/execution access (group core-write, covering 100% of code, test and documentation commits through ef51e6c) and every independent read-only verification, formal-proof, cold-start review, dispatcher and interviewer-review session (group verification). Only this self-referential sealing session and its single sealing commit occur after export. Files 01-06 are kept as previously sealed (no record added, dropped or reordered); this pass only replaced 4 leftover Darwin temporary directory paths (-> /tmp) in 02 and 05 and 6 occurrences of a school domain inside a privacy-scan regex in 04. Sessions that continued after their earlier export are completed by continuation files (04b, 06b, 07 part1/part2) that start at the next record. Every user turn, assistant response, visible thinking text, tool invocation, tool output, error, hook denial and safety-classifier interruption is preserved verbatim except for privacy redaction. Host transport envelopes are excluded exactly as in 01: for Claude Code only user/assistant records are kept and api-request-blob/route, attachment envelopes, bridge/telemetry rows, opaque thinking signatures and host auto-compaction model-call side files are dropped (the compaction summary itself stays in the transcript); for Codex the vendor base instructions, host developer/system messages, tool schemas and opaque encrypted_content blobs are replaced by [STRIPPED...] markers while every user message, assistant message, reasoning summary, tool call and tool output is kept; Antigravity steps are exported from transcript_full.jsonl unchanged apart from redaction. Privacy redaction: host user name, Darwin temporary paths, operator name, host name, personal GitHub handle, personal e-mail, account ids, private workspace names/paths and the full text of personal configuration files read from outside this repository were replaced with [REDACTED...] placeholders. Large files are split into parts below 15 MB. Sizes and hashes below describe the redacted files.",
+  "export_note": "Complete conversation and tool-call trajectories for all 75 sandboxed AI sessions inside the HashKey-demo workspace from commit #1 (37e604a) through ef51e6c (100% verbatim from first to last record except privacy redaction), plus the HashKey take-home reasoning and orchestration segment of external coordinator session 3d32fc47 (original 0-indexed lines 975-6456, 2026-12-28T19:23Z to 2026-12-31T03:47Z, with pre-task unrelated personal records 0-974, trailing delivery tail 6457+, and private host/delivery notes excluded or redacted). Group core-write covers 100% of code, test and documentation commits through ef51e6c; group verification covers every independent read-only verification, formal-proof, cold-start review, dispatcher, interviewer-review and external orchestration session. Files 01-06 are kept as previously sealed (no record added, dropped or reordered); this pass only replaced 4 leftover Darwin temporary directory paths (-> /tmp) in 02 and 05 and 6 occurrences of a school domain inside a privacy-scan regex in 04. Sessions that continued after their earlier export are completed by continuation files (04b, 06b, 07 part1/part2) that start at the next record. Host transport envelopes are excluded exactly as in 01: for Claude Code only user/assistant records are kept and api-request-blob/route, attachment envelopes, bridge/telemetry rows, opaque thinking signatures and host auto-compaction model-call side files are dropped (the compaction summary itself stays in the transcript); for Codex the vendor base instructions, host developer/system messages, tool schemas and opaque encrypted_content blobs are replaced by [STRIPPED...] markers while every user message, assistant message, reasoning summary, tool call and tool output is kept; Antigravity steps are exported from transcript_full.jsonl (and transcript.jsonl for external coordinator 3d32fc47) unchanged apart from redaction. Privacy redaction: real name, operator name, host user name, Darwin temporary paths, host name, personal GitHub handle, personal e-mail, account and chat ids, unrelated organizations/schools/projects, private workspace names/paths and private host/delivery notes were replaced with [REDACTED...] placeholders. Large files are split into parts below 15 MB (and <= 8 MB for 3d32fc47). Sizes and hashes below describe the redacted files.",
   "summary": {
-    "distinct_sessions": 75,
-    "jsonl_files": 79,
+    "distinct_sessions": 76,
+    "jsonl_files": 81,
     "sidecar_text_files": 2,
-    "jsonl_records": 18590,
-    "bytes_total": 100753759,
+    "jsonl_records": 24072,
+    "bytes_total": 109519787,
     "core_write_files": 12,
-    "verification_files": 67
+    "verification_files": 69
   },
   "sessions": [
     {
@@ -1630,6 +1630,46 @@
         "ef51e6c"
       ],
       "commits_meaning": "HEAD reviewed at each user turn"
+    },
+    {
+      "file": "audits/62-orchestrator-takehome-3d32fc47.part1.jsonl",
+      "format": "antigravity-jsonl",
+      "records": 5001,
+      "bytes": 8177745,
+      "sha256": "b23a89015f5aa02e6ca9894b1afd083ab671c67e2993a7da6a00eb384c0a8c96",
+      "models": [
+        "gemini-4-neon-xhigh"
+      ],
+      "first_timestamp": "2026-12-28T19:23:11Z",
+      "last_timestamp": "2026-12-31T01:23:41Z",
+      "source_session": "3d32fc47-ded3-4f1d-ad0a-3aa194161af9 (lines 975-6456 only)",
+      "group": "verification",
+      "role": "External coordinator session 3d32fc47 (part 1/2, HashKey take-home reasoning and orchestration segment only: original 0-indexed lines 975-6456, 2026-12-28T19:23Z to 2026-12-31T03:47Z; pre-task unrelated records 0-974, trailing delivery tail 6457+, and private host/delivery details excluded or redacted)",
+      "commits": [
+        "37e604a",
+        "ef51e6c"
+      ],
+      "commits_meaning": "External orchestration window spanning the take-home work from Part A1 through R47"
+    },
+    {
+      "file": "audits/62-orchestrator-takehome-3d32fc47.part2.jsonl",
+      "format": "antigravity-jsonl",
+      "records": 481,
+      "bytes": 588283,
+      "sha256": "e7d21448fdd772163b5f60f56869cfb9a76c87d776683c7614a16de51214178e",
+      "models": [
+        "gemini-4-neon-xhigh"
+      ],
+      "first_timestamp": "2026-12-31T01:23:45Z",
+      "last_timestamp": "2026-12-31T03:47:27Z",
+      "source_session": "3d32fc47-ded3-4f1d-ad0a-3aa194161af9 (lines 975-6456 only)",
+      "group": "verification",
+      "role": "External coordinator session 3d32fc47 (part 2/2, HashKey take-home reasoning and orchestration segment only: original 0-indexed lines 975-6456, 2026-12-28T19:23Z to 2026-12-31T03:47Z; pre-task unrelated records 0-974, trailing delivery tail 6457+, and private host/delivery details excluded or redacted)",
+      "commits": [
+        "37e604a",
+        "ef51e6c"
+      ],
+      "commits_meaning": "External orchestration window spanning the take-home work from Part A1 through R47"
     }
   ]
 }

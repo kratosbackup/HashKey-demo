@@ -26,7 +26,7 @@
 
 ## 完整轨迹索引（`ai-log/`）
 
-截至 `ef51e6c`，`ai-log/` 收录仓内全部 **75 个沙箱会话**的完整轨迹：**79 个 JSONL 文件，共 18,590 条原始记录**，另有 2 个 Claude Code 落盘的完整工具输出文本，总计约 96 MB，单文件均小于 15 MB。每个文件的格式、记录数、字节数、SHA-256、模型、首末时间戳、角色和对应 commit 见 [ai-log/MANIFEST.json](ai-log/MANIFEST.json)。
+截至 `ef51e6c`，`ai-log/` 收录 **76 个会话**的轨迹（仓内全部 75 个沙箱原生会话 + 1 个外部主协调思考会话）：**81 个 JSONL 文件，共 24,072 条原始记录**，另有 2 个 Claude Code 落盘的完整工具输出文本，总计约 104 MB，单文件均小于 15 MB（外部主协调段按 `≤ 8 MB` 分片）。每个文件的格式、记录数、字节数、SHA-256、模型、首末时间戳、角色和对应 commit 见 [ai-log/MANIFEST.json](ai-log/MANIFEST.json)。
 
 ### 有写入／执行权限的会话（8 个，覆盖 `37e604a` 至 `ef51e6c` 的全部代码、测试与文档 commit）
 
@@ -44,7 +44,7 @@
 | [08-antigravity-r45-0fa59562.jsonl](ai-log/08-antigravity-r45-0fa59562.jsonl) | Antigravity（`gemini-4-neon-xhigh`） | R45 续做 `e66dc4d` | 263 |
 | [09-antigravity-r47-c874cf63.jsonl](ai-log/09-antigravity-r47-c874cf63.jsonl) | Antigravity（`claude-opus-5-5-high`） | R47 实现 `ef51e6c` | 233 |
 
-### 独立只读验证会话（67 个）
+### 独立只读验证与外部协调会话（68 个）
 
 | 位置 | 内容 | 会话数 |
 | --- | --- | ---: |
@@ -52,10 +52,11 @@
 | [audits/](ai-log/audits/) `01`–`03` | 早期红队 worker、双路终审（Claude 形式化审查、Neon 第二路） | 3 |
 | [audits/](ai-log/audits/) `04`–`41` | R16、R23–R41 冷启动白盒终审（R35 起按 Signer／Online／Supply／Diff 分路） | 38 |
 | [audits/](ai-log/audits/) `42`–`61` | 方案 D：R42 三条及格线、R43 调度与 3 路 Claude、R44 调度与 4 路 Claude 及 Neon 复核、R46 四路、R48 两路复核与面试官视角全卷审阅（`033dd66d`） | 20 |
+| [audits/62-…3d32fc47.part1](ai-log/audits/62-orchestrator-takehome-3d32fc47.part1.jsonl) / [part2](ai-log/audits/62-orchestrator-takehome-3d32fc47.part2.jsonl) | 外部主协调会话 `3d32fc47` 的纯 HashKey 思考与调度段（涵盖威胁模型、架构重构、多模型攻防循环与收敛决策；前期无关个人事务与隐私细节已脱敏排除） | 1 |
 
 ### 导出原则与权限边界
 
-- **逐条完整**：收录仓内全部 75 个沙箱会话，保留每条用户输入、模型回复、可见思考、工具调用与输出、报错、钩子拦截和安全分类器中断；0 截取、0 删减、0 重排。`01`–`06` 保持原封存内容，本轮只把 `02`、`05` 里 4 处 Darwin 临时路径换成 `/tmp`，并脱敏 `04` 里一条隐私扫描正则中的 6 处学校域名。之后继续的会话用续篇文件（`04b`、`06b`、`07`）从下一条记录接上。
-- **只剥离宿主封装**：Claude Code 与 `01` 一致，只保留 user/assistant 记录，去掉 `api-request-blob`/`route`、宿主 `attachment` 外壳、遥测行、`thinking.signature` 和自动压缩的辅助调用（压缩摘要本身仍在轨迹中）；Codex 把厂商基础指令、宿主 developer 消息、工具 schema 和不透明的 `encrypted_content` 换成 `[STRIPPED…]` 标记；Antigravity 直接导出 `transcript_full.jsonl`。
-- **隐私脱敏**：宿主用户名、临时路径、操作者称呼、主机名、个人 GitHub 账号、个人邮箱、账号 ID、私人工作区名称与路径，以及从仓库外读取的个人配置文件全文，都替换为 `[REDACTED…]` 占位符。对全部 Git 跟踪文件和 `ai-log/**` 扫描上述项与 API key、私钥样式，结果均为 0 命中；轨迹中仅出现 Anvil 公开测试助记词／私钥和公开 BIP-39 测试向量。
-- **权限边界**：仓库级 fail-closed 钩子禁止工作区外写入、外网客户端和个人 MCP；只读验证会话不改代码，结论作为修复输入交给写入会话。本封装会话及其唯一封口 commit 发生在导出之后，不在清单内。
+- **逐条完整**：仓内全部 75 个开发与审计沙箱会话 100% 完整未截取，保留每条用户输入、模型回复、可见思考、工具调用与输出、报错、钩子拦截和安全分类器中断（0 删减、0 重排）；`62-orchestrator-takehome-3d32fc47` 为外部主协调会话的纯 HashKey 思考与调度段，前期无关个人事务与隐私细节已脱敏排除。`01`–`06` 保持原封存内容，本轮只把 `02`、`05` 里 4 处 Darwin 临时路径换成 `/tmp`，并脱敏 `04` 里一条隐私扫描正则中的 6 处学校域名。之后继续的会话用续篇文件（`04b`、`06b`、`07`）从下一条记录接上。
+- **只剥离宿主封装**：Claude Code 与 `01` 一致，只保留 user/assistant 记录，去掉 `api-request-blob`/`route`、宿主 `attachment` 外壳、遥测行、`thinking.signature` 和自动压缩的辅助调用（压缩摘要本身仍在轨迹中）；Codex 把厂商基础指令、宿主 developer 消息、工具 schema 和不透明的 `encrypted_content` 换成 `[STRIPPED…]` 标记；Antigravity 直接导出 `transcript_full.jsonl`（外部主协调会话导出 `transcript.jsonl` 对应段）。
+- **隐私脱敏**：真实姓名、操作者称呼、宿主用户名、临时路径、主机名、个人 GitHub 账号、个人邮箱、账号与聊天 ID、无关机构／学校／项目名、私人工作区名称与路径，以及私人交付与宿主配置记录，都替换为 `[REDACTED…]` 占位符。对全部 Git 跟踪文件和 `ai-log/**` 扫描上述项与 API key、私钥样式，结果均为 0 命中；轨迹中仅出现 Anvil 公开测试助记词／私钥和公开 BIP-39 测试向量。
+- **权限边界**：仓库级 fail-closed 钩子禁止工作区外写入、外网客户端和个人 MCP；只读验证与外部协调会话不改代码，结论作为修复输入交给写入会话。本封装会话及其封口 commit 发生在导出之后，不在清单内。
