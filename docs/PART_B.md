@@ -13,16 +13,19 @@ When the Agent times out, crashes, returns invalid JSON, or stalls on consecutiv
 
 ## 2. `T`: Balance Threshold
 
-`T` = 100 stablecoins / 0.03 ETH (≈ $100 at the policy's conservative price ceilings), enforced directly by the Policy Signer as `minSweep` and `nativeMinSweep`.
+`T` = 100 tokens / 0.03 ETH, enforced directly by the Policy Signer as `minSweep` and `nativeMinSweep`. Two sets of parameters are involved, and they serve different purposes:
+
+- **Economics** (`nativePerToken = 0.0003 ETH`): R13 values a token sweep in ETH, so 100 tokens count as `0.03 ETH`. This is what makes the two thresholds equal.
+- **Loss accounting** (`usdCeiling = $1.05`, `ethUsdCeiling = $10,000`): deliberately high prices used only for `L`. At these ceilings the two thresholds are worth at most `$105` and `$300`. They are not meant to agree, and neither is a market estimate.
 
 Measured gas usage: EIP-3009 sweep `82,598`; ERC-20 sweep `56,595` plus `21,000` gas top-up; native ETH transfer `21,000`.
 
-- **Why not lower**: At the 50 gwei fee cap, the ERC-20 path (top-up + sweep) costs up to `0.0061 ETH`, roughly 20% of `0.03 ETH`. Because rule R13 requires swept value to be at least 4× the fee, lowering `T` would cause `UNECONOMIC` rejections during peak fees and jeopardize the SLA.
-- **Why not higher**: At typical ~5 gwei scheduling windows, an EIP-3009 sweep costs ~1.7% of `T`—already acceptable. Raising `T` leaves larger balances idling on hot deposit addresses outside SLA monitoring.
+- **Why not lower**: At the 50 gwei fee cap, the ERC-20 path (top-up + sweep) takes up to `0.0061 ETH`, roughly 20% of `0.03 ETH`. This figure includes the 1.2× gas-limit margin and the 1.5× top-up headroom; the measured gas alone costs `0.0039 ETH`. Because rule R13 requires swept value to be at least 4× the fee, lowering `T` would cause `UNECONOMIC` rejections during peak fees and jeopardize the SLA.
+- **Why not higher**: At typical ~5 gwei scheduling windows, an EIP-3009 sweep reserves ~1.7% of `T` with the 1.2× gas-limit margin (1.4% on measured gas), which is already acceptable. Raising `T` leaves larger balances idling on hot deposit addresses outside SLA monitoring.
 
 ## 3. `H`: Maximum Dwell Time
 
-`H` = 12 hours, with Watchdog warnings starting at 9 hours. The dwell clock starts once balance continuously stays `≥ T` and resets once funds leave, judged at the end of each block. The signer accepts a sweep of every balance `≥ T`, including native balances from which the fee is still to be deducted, so no timed balance is unsweepable.
+`H` = 12 hours, with Watchdog warnings starting at 9 hours. The dwell clock starts once balance continuously stays `≥ T` and resets once funds leave, judged at the end of each block. Every balance `≥ T` meets the minimum amount of R12, including native balances from which the fee is still to be deducted, so the Watchdog never times a balance that is too small to sweep. A sweep must still pass R13 and the budgets, use final principal, and be executable on chain.
 
 - **Lower bound**: In the simulated 24-hour fee curve (`src/sim/gas.ts`), the longest consecutive interval where `baseFee` exceeds the 50 gwei policy cap (`marketBid() === null`) is **4 hours (hours 8–11: 120, 220, 140, 60 gwei)**; the longest gap between cheap windows is 8 hours. `H` must exceed 8 hours so the scheduler can reliably wait for the next trough.
 - **Upper bound**: Every hour funds sit on deposit addresses extends hot-seed exposure. A 24-hour SLA covers every intraday trough but doubles exposure for marginal fee savings.
@@ -41,7 +44,7 @@ Because the forecast comes from an untrusted endpoint, any response failing stri
 | Cost-optimized scheduler | 0.0062 ETH | 17 | 21 | 0 |
 | Naive immediate sweep | 0.0263 ETH | 19 | 23 | 0 |
 
-Savings: **~76.3%** (representative run on the fixed curve; live savings depend on fee volatility).
+Savings: **~76.2%** (representative run on the fixed curve; live savings depend on fee volatility).
 
 ## 5. Simulation Environment
 
@@ -93,6 +96,12 @@ Block timestamps and base fees are stepped deterministically via Anvil's `setNex
 - **Slower sweeping for large balances**: With `maxUnverified = 500`, a 5,000-token deposit requires at least 10 rounds. Size `maxUnverified` to expected deposit volume, balancing throughput against `L`.
 - **Manual breaker reset**: A legitimately paused or upgrading token remains halted until an operator runs `reset-breaker`; Watchdog alerts surface the stall.
 - **Denial of service by a compromised Agent**: A rogue Agent can exhaust proposal quotas or fee budgets and halt sweeping for the day without stealing funds; recovery requires alerting and replacing the Agent (or enabling `AGENT_DETERMINISTIC_FALLBACK=1`).
-- **Conservative budget/exposure reservation across reorgs**: Suspended operations continue reserving budget and token exposure until their nonce is consumed or `validBefore` passes.
+- **Conservative budget/exposure reservation across reorgs**: Four events are easy to confuse:
+  1. *The authorization can no longer execute*: its nonce is used, or the final block time has passed `validBefore`. This alone releases nothing.
+  2. *The operation is concluded*: its account nonce is consumed on the final chain, and the outcome is settled one way or the other: the delivery is proven, event 1 holds with the principal still in place, or a shortfall has been recorded and the breaker has tripped.
+  3. *Exposure is released* (R21): at event 2.
+  4. *Budget is released* (R17): 24 h after event 2, or 24 h after the last signature if that is later.
+
+  A suspended operation has not reached event 2, so it keeps both its exposure and its budget.
 - **RPC requirements**: The signer RPC must support `eth_simulateV1` and historical state reads and simulation (back to `startBlock`; see [THREAT_MODEL.md](../THREAT_MODEL.md) §7.5, Assumption 3); without `eth_simulateV1`, all token sweeps are rejected.
 - **Watchdog precision**: The Watchdog monitors all policy-signable indices `0..maxIndex`. For each account it remembers the last block it checked and replays every outflow since then (`Transfer` logs of the account, or its nonce for the native coin), so a drain-and-refill between two polls, or a whole dwell during downtime, is measured to the block. Limits: (1) this needs historical state for the blocks since the last check. Where the node has pruned it, token balances are rebuilt backwards from `Transfer` logs and must equal the balance read at the last check; the native coin has no logs, so there, and wherever the rebuild fails, the Watchdog alerts rather than stay silent, and may alert early. The rebuild assumes a whitelisted token whose logs reflect real balance changes; for a token whose logs anyone can forge, history checks need an archive node ([THREAT_MODEL.md](../THREAT_MODEL.md) Assumption 14); (2) a drain and refill inside one block counts as one dwell; (3) an account seen for the first time is judged from its current dwell only, whose start is found the same way, at least 50,000 blocks and 12 hours back. The balance read at the last check, not the running timer, decides whether funds were waiting then, so lowering or raising `T`, or a state file torn by an older version, neither hides nor invents a breach. Zero-value and self transfers, which anyone can emit through `transferFrom`, are ignored, no outflow is dropped however many there are, and `eth_getLogs` queries shrink to whatever range the node accepts, separately for each account. A single block with too many logs to list is checked by its balance instead, so nobody can blind or slow the Watchdog by flooding an address. If the node does not answer at all, the account is retried next round with a smaller range, and funds still present are reported as `at-risk` after 9 hours even if history never becomes readable. Deploy with process health monitoring and a poll interval much smaller than `H − warn = 3h`.

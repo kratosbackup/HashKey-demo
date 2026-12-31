@@ -2,6 +2,8 @@
 
 All tests in this directory run automatically as part of `npm run test:redteam` and `make test` (`node --test 'tests/**/*.test.ts'`). Every test runs against real local Anvil EVM instances (`chainId = 31337`), real SQLite databases, and real Policy Signer / Online Service / Agent / Watchdog / x402 processes.
 
+**Naming**: identifiers in test titles such as `R39-L1-F1` or `R36-L2-F4` mean *review round 39, lane 1, finding 1*. They record which audit round a regression came from and are unrelated to the policy rules `R1`–`R36` (and `R8b`) in [POLICY.md](../../POLICY.md).
+
 ## Mapping to the 8 Core Attack Categories & Extended Suites
 
 | Category | Threat / Attack Surface | Primary Suite (`tests/redteam/`) | Hardening Regressions (`tests/redteam/`) |
@@ -26,7 +28,7 @@ All tests in this directory run automatically as part of `npm run test:redteam` 
   - `07-09-budget.test.ts` — Rolling 24h budgets, gas-burn / idle Watchdog checks, UTC midnight window.
   - `08-crash-reorg.test.ts` — 8 combinations of `SIGKILL` crash points and chain reorgs.
   - `10-12-extra.test.ts` — TOCTOU shortfall tightness (`E_i`), EIP-3009 front-run/replay, R1 overreach.
-  - `day.test.ts` — Full 24h accelerated simulations (normal, naive, adversarial).
+  - `day.test.ts` — Full 24h accelerated simulations (normal, naive, adversarial), and a term-by-term check of the documented loss bound: policy values, units, USD per term, and totals with and without x402.
   - `llm.test.ts` — Real LLM HTTP/CLI transport, redirect/size caps, `--permission` sandbox, auto-detection, CLI isolation from the host user's MCP servers and settings, and child cleanup when a child locks its own directory.
 - **Modular Hardening Regression Suites** (split by attack surface, sharing `hardening-helpers.ts`; `drivers.ts` runs one scenario through both the Sweeper and the Dispatcher):
   - `hardening-signer-bounds.test.ts` — Loss bound `L = $2,350`, TOCTOU sender-side tax, EIP-3009 silent drain & reorg anchor checks (including unfinalized reorgs deeper than `confirmations`, pruned nodes, and unfinalized or unlogged principal refused until final while in-flight replacements stay live after a deep reorg, and unfinalized outflows masked by unlogged credits), dual-height `authorizationState`, sibling/Multicall attribution, per-transaction settlement replay (forged cold-wallet outflows, unlogged deposits, self-cancel cover, double-counted sibling deliveries, expired siblings, near-full blocks, balances misreported only mid-block, gas-burning balance reads, unreadable senders, nodes that cannot replay), blocks and reorgs arriving mid-check before signing and during settlement, exact attribution across several cold addresses, replacements after a deep reorg exceeds the exposure cap, exposure counted once per shared authorization nonce, sibling exposure released only after conservation checks, sibling nonces and budgets held until consumed, circuit-breaker fault classification including honest tokens after same-block reordering, and cold-slot `+25,000 gas` OOG prevention.
