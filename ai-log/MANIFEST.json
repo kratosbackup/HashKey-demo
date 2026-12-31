@@ -6,7 +6,7 @@
     "jsonl_files": 81,
     "sidecar_text_files": 2,
     "jsonl_records": 24072,
-    "bytes_total": 109202853,
+    "bytes_total": 109199979,
     "core_write_files": 12,
     "verification_files": 69
   },
@@ -990,8 +990,8 @@
       "file": "audits/29-antigravity-coldstart-review-r38-supply-968ff3d2.jsonl",
       "format": "antigravity-jsonl",
       "records": 154,
-      "bytes": 1041739,
-      "sha256": "4eb5af7ec534f60601187fe50da4cb1d1d66f9b287e7e6d517922864e73bc61b",
+      "bytes": 1041599,
+      "sha256": "7cb77f2e1cef0214878a00531b3407a5285daa2f3bf1e5724ef217bed6055fac",
       "models": [
         "gemini-4-neon-xhigh"
       ],
@@ -1294,8 +1294,8 @@
       "file": "audits/45-antigravity-pland-r43-dispatch-3claude-3codex-c2471573.jsonl",
       "format": "antigravity-jsonl",
       "records": 56,
-      "bytes": 118025,
-      "sha256": "5ff81181f066ce9a75a7285c61047ea2be776b76f95973ea0fc5c7a1ddbe3dbc",
+      "bytes": 117272,
+      "sha256": "02ab2d861487bbc8861868627b4bc264bbc206ae8ca41986a552379042564d3f",
       "models": [
         "gemini-4-neon-high"
       ],
@@ -1635,8 +1635,8 @@
       "file": "audits/62-orchestrator-takehome-3d32fc47.part1.jsonl",
       "format": "antigravity-jsonl",
       "records": 5001,
-      "bytes": 8007573,
-      "sha256": "cbc899cb5af86c0f58e73e19ce326fd2fc8be69431e273235ac334ca4f154361",
+      "bytes": 8006626,
+      "sha256": "0962ef1820a9aef12becbf0a7fe00dd4fb1ff82418ae481c64ff8738ac9ff425",
       "models": [
         "gemini-4-neon-xhigh"
       ],
@@ -1655,8 +1655,8 @@
       "file": "audits/62-orchestrator-takehome-3d32fc47.part2.jsonl",
       "format": "antigravity-jsonl",
       "records": 481,
-      "bytes": 581776,
-      "sha256": "6e82ed015faf0669d70b521c42db91d67b09073d275fa788c381e66a6119c8b6",
+      "bytes": 580742,
+      "sha256": "78f8821cc016962fcb3b02bf9eda9dca4bf62f5007a799a3a1572daf34c1c66b",
       "models": [
         "gemini-4-neon-xhigh"
       ],
