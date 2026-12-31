@@ -237,7 +237,11 @@ export class SignerStore extends Database {
     })
   }
 
-  /** 记录代币自身造成的失败；达到阈值时熔断并返回原因。同一操作只计一次，反复查询结算不会重复累计。 */
+  /**
+   * 记录代币自身造成的失败；达到阈值时熔断并返回原因。同一操作只计一次，反复查询结算不会重复累计。
+   * 未结案的操作出现短缺则一律熔断，不论以前记过没有：它的本金还押着，恢复之后仍可能真的被盗。
+   * 已结案的损失由人工恢复时认定，不再重复触发，否则谁都能靠重查旧操作反复停掉代币。
+   */
   recordFault(
     fault: { asset: Asset; kind: FaultKind; index: number; operationId: string | null; at: number },
     window: { since: number; threshold: number },
@@ -247,7 +251,14 @@ export class SignerStore extends Database {
         'INSERT OR IGNORE INTO guard_faults (asset, kind, idx, operation_id, at) VALUES (?, ?, ?, ?, ?)',
         fault.asset, fault.kind, fault.index, fault.operationId, fault.at,
       )
-      if (added === 0 || this.paused(fault.asset)) return null
+      if (this.paused(fault.asset)) return null
+      if (added === 0) {
+        const revived = fault.kind === 'shortfall' && this.run(
+          `UPDATE guard_faults SET cleared = 0, at = ? WHERE operation_id = ? AND kind = ?
+           AND EXISTS (SELECT 1 FROM operations WHERE id = operation_id AND status IN ${LIVE})`, fault.at, fault.operationId, fault.kind,
+        ) > 0
+        if (!revived) return null
+      }
       // 按不同地址计数：单个被代币拉黑的地址不应连累整个代币
       const addresses = Number(this.get(
         'SELECT COUNT(DISTINCT idx) AS n FROM guard_faults WHERE asset = ? AND cleared = 0 AND at >= ?', fault.asset, window.since,
@@ -262,9 +273,15 @@ export class SignerStore extends Database {
     return this.get('SELECT 1 FROM guard_paused WHERE asset = ?', asset) !== undefined
   }
 
-  /** 人工排查后恢复；只能在签名机主机上离线执行，协议里没有这个动作。 */
+  /**
+   * 人工排查后恢复；只能在签名机主机上离线执行，协议里没有这个动作。
+   * 还押着本金的操作要先结案：熔断期间照样可以结算与自取消，结案之后才知道损失到底有多少。
+   */
   resetBreaker(asset: Asset): boolean {
     return this.transaction(() => {
+      if (!this.paused(asset)) return false
+      const live = this.liveOperations().filter((o) => o.asset === asset && o.method !== 'gas.topUp').length
+      if (live > 0) throw new Error(`该代币还有 ${live} 笔操作尚未结案，不能恢复；请重新启动签名机，等它们结算或自取消之后再试`)
       this.run('UPDATE guard_faults SET cleared = 1 WHERE asset = ?', asset)
       return this.run('DELETE FROM guard_paused WHERE asset = ?', asset) > 0
     })

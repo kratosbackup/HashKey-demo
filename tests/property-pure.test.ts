@@ -247,7 +247,8 @@ test('价格类拒绝码：沙箱里的调度器与两个驱动用同一张表�
   assert.deepEqual([...PRICE_REJECTIONS].sort(), [...PRICE_CODES, 'GAS_NOT_NEEDED'].sort())
 })
 
-for (const seed of seeds(3)) {
+// 1588831605：倍数为 1 且没有固定缓冲，base fee 上涨后较低的价才变得合法
+for (const seed of new Set([...seeds(3), ...(process.env.FUZZ_SEED ? [] : [1588831605])])) {
   test(`最低合法出价：费率准入放行的每一种替换，签名机都给得出一个不更贵的最低价，它随 base fee 单调，驱动也出得到，种子 ${seed}`, () => {
     const random = new Random(seed)
     const [seen, text] = [new Map<string, number>(), (o: object) => show(o)]
@@ -255,7 +256,7 @@ for (const seed of seeds(3)) {
       const gwei = (min: number, max: number) => parseGwei((min + random.next() * (max - min)).toFixed(9))
       const policy: FeePolicy = {
         feeCap: gwei(5, 80), tipCap: gwei(0.1, 5),
-        baseMultiplier: random.chance(0.7) ? BigInt(random.int(1, 4)) : undefined, baseBuffer: random.chance(0.7) ? gwei(5, 25) : undefined,
+        baseMultiplier: random.chance(0.7) ? BigInt(random.int(1, 4)) : undefined, baseBuffer: random.chance(0.7) ? (random.chance(0.3) ? gwei(0, 5) : gwei(5, 25)) : undefined,
       }
       const cap = Number(policy.feeCap) / 1e9
       const last = { maxFeePerGas: gwei(0.2 * cap, 1.3 * cap), maxPriorityFeePerGas: random.chance(0.2) ? policy.tipCap : gwei(0, 0.2 * cap) }
@@ -295,10 +296,17 @@ for (const seed of seeds(3)) {
           assert.ok(passes(lowest) || passes({ ...lowest, maxPriorityFeePerGas: fees.maxPriorityFeePerGas < lowest.maxFeePerGas ? fees.maxPriorityFeePerGas : lowest.maxFeePerGas }), `最低价过不了准入 ${context}`)
         }
       }
-      // 市价越高，最低合法价只能越高；跨过 feeCap 的那一 wei 也不例外
+      // 固定缓冲装得下整个小费上限（或没有 R8b）时，市价越高，最低合法价只能越高；跨过 feeCap 的那一 wei 也不例外。
+      // 否则 R8b 的上限会随 base fee 抬高，较低的价可能涨价后才合法：那就必须证实它在原来的市价下确实不合法
       const dearer = { ...market, baseFee: market.baseFee + (random.chance(0.5) ? 1n : gwei(0, 1)) }
       const next = lowestReplacementFees(policy, dearer, request)
-      if (passes(lowest) && passes(next, dearer)) assert.ok(next.maxFeePerGas >= lowest.maxFeePerGas, `base fee 上涨，最低价反而下降 ${text({ policy, market, dearer, request, lowest, next })}`)
+      if (passes(lowest) && passes(next, dearer) && next.maxFeePerGas < lowest.maxFeePerGas) {
+        const context = text({ policy, market, dearer, request, lowest, next })
+        const steady = policy.baseBuffer === undefined ? policy.baseMultiplier === undefined : policy.baseBuffer >= tipCap
+        assert.ok(!steady, `base fee 上涨，最低价反而下降 ${context}`)
+        const tips = [tipFloor, capped, tipCap, next.maxPriorityFeePerGas, next.maxFeePerGas - market.baseFee, (tipCap * 10n) / 11n]
+        assert.ok(tips.every((tip) => tip < tipFloor || !passes({ maxFeePerGas: next.maxFeePerGas, maxPriorityFeePerGas: tip })), `原来的市价下就有更低的合法价 ${context}`)
+      }
       // 签名机据此认定「还办得成」的价，驱动逐级退让时一定出得到，否则两边会一直僵持
       if (market.baseFee <= policy.feeCap) {
         const rungs = [0n, 'least'] as const

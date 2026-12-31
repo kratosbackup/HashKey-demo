@@ -5,13 +5,13 @@ import { type AddressInfo } from 'node:net'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { test, type TestContext } from 'node:test'
-import { encodeFunctionData, numberToHex, parseAbi, parseEther, parseGwei, type Hex } from 'viem'
+import { encodeFunctionData, erc20Abi, numberToHex, parseAbi, parseEther, parseGwei, type Hex } from 'viem'
 import { connect } from '../../src/shared/chain.ts'
 import { listenLocal, readJson } from '../../src/shared/http.ts'
 import { type Proposal } from '../../src/shared/protocol.ts'
 import { audit, missedAlerts } from '../../src/sim/audit.ts'
 import { SlaWatchdog, type SlaAlert } from '../../src/watchdog/watchdog.ts'
-import { CONFIRMATIONS, heightOf, setup, tokenAbi } from '../harness.ts'
+import { CONFIRMATIONS, heightOf, Mode, setup, tokenAbi } from '../harness.ts'
 import { compileSolidity, NOISY_SOL } from './hardening-helpers.ts'
 import { broadcast, createWorld, nativeSweep, PLAIN, relay, USD } from './support.ts'
 
@@ -771,3 +771,64 @@ async function proxied(t: TestContext, env: World['env'], answer: (body: { metho
   t.after(node.close)
   return node.url
 }
+
+// ---- R43：看到资金之前余额就读不出来 ----
+
+for (const when of ['充值之前', '充值之后、下一次轮询之前'] as const) for (const primed of [true, false]) {
+  test(`R43-02：代币在${when}就读不出余额（${primed ? '此前核对过' : '首次启动'}），9 小时仍要告警；恢复可读后按真实时长判断`, async (t) => {
+    const env = await setup(t)
+    const [funded, empty] = [env.user('u0'), env.user('u1')]
+    const watchdog = new SlaWatchdog(connect(env.rpcUrl), {
+      addresses: [funded, empty], assets: [{ asset: env.plain, symbol: 'PLAIN', threshold: PLAIN('100') }],
+    }, join(env.paths.dir, 'wd-r43.db'))
+    t.after(() => watchdog.close())
+    if (primed) assert.deepEqual(await watchdog.check(), [])
+    const mode = (m: number) => env.call(env.plain, 'setMode', [m])
+    if (when === '充值之前') await mode(Mode.BalanceReverts)
+    await env.call(env.plain, 'mint', [funded.address, PLAIN('200')])
+    if (when !== '充值之前') await mode(Mode.BalanceReverts)
+    const after = async (hours: number) => {
+      await env.chain.increaseTime({ seconds: Math.round(hours * 3600) })
+      await env.mine(1)
+      return levels(await watchdog.check())
+    }
+    assert.deepEqual(await after(0.1), [])
+    assert.deepEqual(await after(8.5), [], '不到告警线不提前报')
+    // 余额无从得知，空地址也一并从严告警；证实不了的不报违约，也不重复报
+    assert.deepEqual((await after(0.8)).sort(), [[0, 'at-risk'], [1, 'at-risk']])
+    assert.deepEqual(await after(4), [])
+    await mode(Mode.Normal)
+    const back = await after(0.1)
+    assert.ok(back.every(([index]) => index === 0), '恢复后查明从未有过资金，不再告警')
+    const breaches = [...back, ...await after(12.1)].filter(([, level]) => level === 'breach')
+    assert.deepEqual(breaches, [[0, 'breach']], '真实滞留超过 H，恰好报一次违约')
+  })
+}
+
+test('R43-02：余额读不出来时起算的时刻只是猜测，恢复可读后违约从真正的起点算，不把期间换过的两批资金连成一段', async (t) => {
+  const env = await setup(t)
+  const user = env.user('u0')
+  const watchdog = new SlaWatchdog(connect(env.rpcUrl), {
+    addresses: [user], assets: [{ asset: env.plain, symbol: 'PLAIN', threshold: PLAIN('100') }],
+  }, join(env.paths.dir, 'wd-r43.db'))
+  t.after(() => watchdog.close())
+  await env.send(user.address, parseEther('0.1'))
+  await env.chain.impersonateAccount({ address: user.address })
+  const later = (hours: number) => env.chain.increaseTime({ seconds: hours * 3600 })
+  await env.call(env.plain, 'mint', [user.address, PLAIN('200')])
+  await env.call(env.plain, 'setMode', [Mode.BalanceReverts])
+  assert.deepEqual(await watchdog.check(), [])
+  await later(4)
+  await env.wait(await env.chain.sendTransaction({
+    account: user.address, to: env.plain, data: encodeFunctionData({ abi: erc20Abi, functionName: 'transfer', args: [env.cold.address, PLAIN('200')] }), gas: 100_000n,
+  }))
+  await later(1)
+  await env.call(env.plain, 'mint', [user.address, PLAIN('200')])
+  const since = Number((await env.chain.getBlock()).timestamp)
+  await env.call(env.plain, 'setMode', [Mode.Normal])
+  // 出块很快的链：猜测的起点已在回溯窗口之外
+  await env.chain.mine({ blocks: 50_010, interval: 1 })
+  const alerts = await watchdog.check()
+  assert.deepEqual(levels(alerts), [[0, 'breach']])
+  assert.ok(alerts[0]!.at - alerts[0]!.hours * 3600 >= since - 1, `违约起点早了 ${(since - alerts[0]!.at) / 3600 + alerts[0]!.hours} 小时`)
+})

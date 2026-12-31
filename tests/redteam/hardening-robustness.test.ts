@@ -344,3 +344,20 @@ test('R38-L4-5d：请求上限按 UTF-8 字节计，不按字符计；恰好 64 
   assert.equal(await ask(wide, 1_000), '')
   assert.equal(JSON.parse(await ask(Buffer.from(`{"op":"status","x":"${'中'.repeat(20_000)}"}\n`), 1_000)).code, 'BAD_REQUEST', '未超上限的照常解析')
 })
+
+test('R43-03：RPC 节点的重定向一律拒绝，请求不会被带到启动时没有核对过的主机', async (t) => {
+  const env = await setup(t)
+  let reached = 0
+  const elsewhere = await listenLocal((_, res) => {
+    reached++
+    res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ jsonrpc: '2.0', id: 1, result: '0x1' }))
+  })
+  t.after(elsewhere.close)
+  for (const status of [301, 302, 303, 307, 308]) {
+    const node = await listenLocal((_, res) => { res.writeHead(status, { location: elsewhere.url }).end() })
+    t.after(node.close)
+    await assert.rejects(connect(node.url).getChainId(), `${status} 应当报错`)
+  }
+  assert.equal(reached, 0)
+  assert.equal(await connect(env.rpcUrl).getChainId(), 31337)
+})

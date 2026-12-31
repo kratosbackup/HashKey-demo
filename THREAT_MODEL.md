@@ -49,7 +49,7 @@ The invariants give four kinds of guarantee. Each kind holds only under its own 
 | --- | --- | --- |
 | **Signer safety** | Any proposer, any order and rate of requests, crashes and restarts at any instruction | The assumptions listed per invariant |
 | **Ledger correctness** | Any deposit, crash, and reorg sequence | The Scanner and the ledger run as programmed, and all figures refer to the same canonical cursor block |
-| **Recovery and liveness** | Any crash and reorg sequence that eventually stops | Crashed processes restart, the chain advances, nodes answer, and budgets, exposure, and gas are available |
+| **Recovery and liveness** | Any crash and reorg sequence that eventually stops | Crashed processes restart, the chain advances, nodes answer, and budgets, exposure, and gas are available. An honest sweep driver continues polling and eventually submits eligible operations. Any required manual intervention is eventually completed |
 | **Observability** | Any state of the Agent, online service, and signer, including all of them dead | The Watchdog runs, and its own RPC returns the state or the logs it needs (A14) |
 
 ### Signer Safety
@@ -76,7 +76,7 @@ The invariants give four kinds of guarantee. Each kind holds only under its own 
 | ID | Invariant | Enforced by | Observation point | Assumptions | Tests |
 | --- | --- | --- | --- | --- | --- |
 | INV-4 Conservation | `Book_confirmed = Σ m.delta` over the movements `m` with `m.status = final`, and `ChainBalance = Book_confirmed + UnreconciledResidual`. Book and chain agree exactly when reconciliation has finished, no deposit is `held`, and the residual is zero. A `held` deposit is never booked as `unattributed`, and it is released only after the net balance change has been verified | Scanner reconciliation | Ledger cursor block | A canonical cursor; at least one honest RPC source (§5) | `property-ledger`, `property-system`, `deposits`, `redteam/hardening-scanner-reorg` |
-| INV-5a Exactly-once credit | Each canonical deposit is credited exactly once, and orphaned deposits are not credited | Scanner, idempotency keys | Ledger cursor block | A canonical cursor; at least one honest RPC source (§5) | `property-ledger`, `property-system`, `chaos` |
+| INV-5a Exactly-once credit | Each canonical deposit is recorded under a unique idempotency key. It is credited at most once, and exactly once if it never needed holding or once a verified balance change releases it from `held`. Orphaned movements contribute nothing to the confirmed balance | Scanner, idempotency keys | Ledger cursor block | A canonical cursor; at least one honest RPC source (§5) | `property-ledger`, `property-system`, `chaos` |
 
 `property-system` checks the exact equality of INV-4 only after it has let every pending deposit become final.
 
@@ -90,7 +90,7 @@ The invariants give four kinds of guarantee. Each kind holds only under its own 
 
 | ID | Invariant | Enforced by | Observation point | Assumptions | Tests |
 | --- | --- | --- | --- | --- | --- |
-| INV-12 SLA visibility | A balance `≥ T` that has dwelt for at least 9 h raises an `at-risk` alert, and one proven to have dwelt for at least 12 h raises a `breach` alert. After downtime the Watchdog reports the highest level it can prove directly. A dwell it cannot prove is reported as `at-risk`, never dropped | SLA Watchdog | Balances and logs at each poll | A14 | `property-watchdog`, `redteam/07-09-budget`, `redteam/day`, `redteam/hardening-watchdog-sla`, `redteam/hardening-watchdog-pruned`, `redteam/hardening-watchdog-outage` |
+| INV-12 SLA visibility | A balance `≥ T` that has dwelt for at least 9 h raises an `at-risk` alert, and one proven to have dwelt for at least 12 h raises a `breach` alert. After downtime the Watchdog reports the highest level it can prove directly. A dwell it cannot prove is reported as `at-risk`, never dropped. A token whose `balanceOf` cannot be read is treated as if the funds were there, timed from the last successful check | SLA Watchdog | Balances and logs at each poll | A14 | `property-watchdog`, `redteam/07-09-budget`, `redteam/day`, `redteam/hardening-watchdog-sla`, `redteam/hardening-watchdog-pruned`, `redteam/hardening-watchdog-outage` |
 
 Tests are in `tests/<name>.test.ts`. A property test runs one or more fixed regression seeds plus one fresh random seed, which is printed in the test name. `FUZZ_SEED=<seed> npm run test:property` replaces all of them with that one seed. In test names, an identifier such as `R39-L1-F1` is a review round and finding; it has nothing to do with the policy rules `R1`–`R36` in [POLICY.md](POLICY.md).
 
@@ -209,11 +209,11 @@ An EIP-3009 operation whose authorization was submitted by somebody else is no e
 
 ### 7.3 Token Shortfall
 
-Let `E_i` be `maxUnverified` for token `i`. The *shortfall* of an operation is the principal that left its deposit address without reaching the address it was signed for.
+Let `E_i` be `maxUnverified` for token `i`. For that token, *shortfall* is the aggregate loss of signed principal from the authorized custody set, after accounting for verified deliveries and authorized outflows. Where execution attribution is ambiguous, conservation is evaluated in token base units over the permitted signed destinations.
 
 **Proposition**: Until an operator resets the breaker, the cumulative shortfall of token `i` is at most `E_i`.
 
-The proof uses four lemmas. Lemma 1 fixes what may be signed, Lemmas 2 and 3 show that a loss cannot pass settlement unnoticed, and Lemma 4 bounds what is at risk when the first loss is noticed. Balances are in the smallest unit of the token.
+The proof uses four lemmas. Lemma 1 fixes what may be signed, Lemmas 2 and 3 show that a loss cannot pass settlement unnoticed, and Lemma 4 bounds what is at risk until the first loss is noticed. Balances are in the smallest unit of the token.
 
 **Lemma 1 (signing basis).** *A new sweep is signed only for principal that is already final and still present.* Let `S` be the block the signer reads and `F ≤ S` the highest final block. Let `B_S` and `B_F` be the balances of the deposit address there, `I*` its accepted inflow in `(F, S]`, and `O_max` the most that signatures of this system moved out in `(F, S]`. A sweep of amount `A` requires
 
@@ -242,15 +242,17 @@ B_end + X ≥ B_base + I
 
 Lemma 1 fixed the basis at principal that was really there, so any silent debit after signing breaks this inequality unless an unlogged credit offsets it (A6). This check applies to both token methods. It is skipped when Lemma 2 has already found a shortfall, because the breaker trips anyway, and while the receipt is not final yet. If the node has pruned the basis, the balance stored at signing is used.
 
-**Lemma 4 (exposure before the first trip).** *When the first shortfall is recorded, everything that can still be lost was signed within `E_i`.* Let `τ` be the moment the breaker trips and `τ⁻` the state just before. The breaker is stored *before* the operation concludes and releases its exposure. Group the unconcluded operations by `g = authNonce ?? sender:nonce`; the chain executes at most one member of a group, so the group is worth `M_g`, its largest amount. (Authorization nonces are derived from the deposit address and token, so this short key identifies the same authorization as the full key of Lemma 2.) R21 admits a signature that raises the total only if the result is at most `E_i`, so
+**Lemma 4 (exposure up to the first trip).** *Until the first shortfall is recorded, everything that can still be lost was signed within `E_i`.* Take any observed prefix without a reset, ending at time `u`. If the breaker trips in it, let `τ` be the first trip and `v = τ⁻` the state just before; otherwise let `v = u`. `LIVE_i(v)` holds the unconcluded operations that carry principal of token `i`. It leaves out `gas.topUp`, which moves only ETH and is covered by §7.2. The breaker is stored *before* the operation concludes and releases its exposure. Group the operations in `LIVE_i(v)` by `g = authNonce ?? sender:nonce`; the chain executes at most one member of a group, so the group is worth `M_g`, its largest amount. (Authorization nonces are derived from the deposit address and token, so this short key identifies the same authorization as the full key of Lemma 2.) R21 admits a signature that raises the total only if the result is at most `E_i`, so
 
 ```
-Loss_i ≤ Σ over g in LIVE_i(τ⁻) of M_g ≤ E_i
+Loss_i(u) ≤ Σ over g in LIVE_i(v) of M_g ≤ E_i
 ```
 
 After `τ`, no signature may add principal of this token to the risk. Self-cancels and the top-ups that fund them are still signed; they call no token.
 
-**Proof of the proposition**: By Lemmas 2 and 3, no operation concludes with an unnoticed shortfall, so every operation concluded before `τ` lost nothing. All principal lost therefore belongs to operations in `LIVE_i(τ⁻)`. By A6 each loses at most its signed amount, and Lemma 4 bounds the sum. ∎
+Two rules keep this true across a reset. `reset-breaker` is refused while `LIVE_i` is not empty, so no exposure from before a reset is carried past it. A shortfall of an unconcluded operation always trips the breaker, even if one was recorded for that operation before. A concluded operation counts only once: the operator who resets the breaker has accepted its loss, and nobody can pause the token again by querying it.
+
+**Proof of the proposition**: By Lemmas 2 and 3, exposure is released only after the required principal conservation has been established, or after a shortfall has been recorded and the breaker has tripped. So every operation concluded by `v` lost nothing, and all principal lost up to `u` belongs to operations in `LIVE_i(v)`. By A6 each loses at most its signed amount, and Lemma 4 bounds the sum. ∎
 
 **Settlement outcomes.** Every round starts from the current chain and may revise an earlier result.
 
@@ -261,7 +263,7 @@ After `τ`, no signature may add principal of this token to the risk. Self-cance
 | Reorged | An operation that was concluded or suspended is pending again, and another open operation has taken its address or nonce | `pending` | `reorged` | — | Held |
 | Verified | Delivery proven, conservation holds | `settled` | `settled` | — | Exposure released; budget held 24 h more |
 | Unexecutable | The nonce was consumed without a delivery, the principal is still there, and no authorization can execute any more, or another operation accounts for it | `failed` | `failed` | A revert caused by the token counts as one fault (R22) | As above |
-| Shortfall | Principal is missing, or the token makes the evidence unreadable | `failed`; `settled` if the delivery itself was proven; `suspended` if an authorization may still execute and its state cannot be trusted; unchanged (`pending` or `suspended`) while the account nonce is unused | As reported | **Trips** | Released only with `failed` or `settled`; budget held 24 h more |
+| Shortfall | Principal is missing, or the token makes the evidence unreadable | `failed`; `settled` if the delivery itself was proven; `suspended` if an authorization may still execute and its state cannot be trusted; unchanged (`pending` or `suspended`) while the account nonce is unused | `failed`, `settled`, or `suspended` as reported. A `pending` result leaves the operation `open` or `reorged` | **Trips** | Released only with `failed` or `settled`; budget held 24 h more |
 
 A native self-cancel that mines concludes as `settled` with nothing received: consuming the nonce was its purpose.
 
@@ -290,7 +292,7 @@ L = P × (B_relayer + B_fee) + Σ E_i × p_i
 
 1. **Worst-case hard bound (`L = $2,350`)**: Enforced purely by deterministic Policy Signer rules (R14–R17, R21–R23), for an arbitrary proposer and independent of model quality.
 2. **Model-independent routine loss compression & availability**:
-   - **Dynamic market-premium guardrail (R8b / `FEE_ABOVE_MARKET`)**: Caps `maxFeePerGas` at `max(baseFee × 3 + proposedMaxPriorityFeePerGas, baseFee + 5 gwei)`, where the tip is the one in the proposal. In-flight replacements may exceed it only in the bounded steps defined in [POLICY.md](POLICY.md) R8b, always measured from the previous signed bid. R11, R14, and R15 still cap every step. This prevents fee inflation while gas is cheap and ratcheting through repeated attempts.
+   - **Dynamic market-premium guardrail (R8b / `FEE_ABOVE_MARKET`)**: Caps `maxFeePerGas` at `max(baseFee × 3 + proposedMaxPriorityFeePerGas, baseFee + 5 gwei)`, where the tip is the one in the proposal. In-flight replacements may exceed it only in the bounded steps defined in [POLICY.md](POLICY.md) R8b, always measured from the previous signed bid. A remedial `gas.topUp` may use the existing bid of the operation it rescues as that base, on its own first signature too. R11, R14, and R15 still cap every step. This prevents fee inflation while gas is cheap and ratcheting through repeated attempts.
    - **Opt-in deterministic fallback (`fallback: 'scheduler'` / `AGENT_DETERMINISTIC_FALLBACK=1`, off by default)**: When the Agent fails, returns invalid output, idles, floods, or starves accounts near their SLA, `AgentService` emits `agent-degraded` and switches to the deterministic `schedule()`, still gated by the Policy Signer. When network fees exceed the hard caps, it alerts `agent-sla-blocked`. The **independent `SlaWatchdog` (INV-12)** remains the last SLA backstop.
 
 ### 7.5 Assumptions
@@ -304,9 +306,9 @@ The assumptions are grouped by what they protect. The numbers are stable identif
 - **A5 — Price ceilings.** 1 ETH ≤ $10,000, and one unit of each whitelisted token (mUSD, PLAIN, and the x402 asset, which is mUSD here) ≤ $1.05.
 - **A6 — Tokens act only on signed amounts.** For each signature, a token affects at most the signed amount, honors `validBefore`, and executes each authorization nonce at most once. A token that mints or burns arbitrary balances can cause loss without any Agent. If a token debits more than was signed, Lemmas 2 and 3 still trip the breaker at the first settlement, but the amount already taken is not bounded. Value credited without a `Transfer` log after signing is not covered either: the ledger never records it.
 - **A7a — Balance observability.** At real block boundaries, `balanceOf` of the cold and deposit addresses reports balances truthfully and in a fixed token unit. The proof needs nothing more: a token that delivers too little is a loss that the lemmas detect and bound, not a violated assumption.
-- **A8 — No breaker reset in the window.** The window contains no `reset-breaker`. Each reset grants a fresh `E_i`, so a period that spans resets is bounded by one `E_i` per reset in addition.
+- **A8 — No breaker reset in the window.** The window contains no `reset-breaker`. Each reset grants a fresh `E_i`, so a period that spans resets is bounded by one `E_i` per reset in addition. This holds because the signer refuses a reset while an unconcluded operation still holds principal of that token (§7.3). Such operations must first settle, or be replaced by a self-cancel, with the signer running again.
 - **A9 — Clocks.** The signer's clock and block time differ by at most `δ`, which shortens every 24-hour window to `W = 24h − 2δ`. The clock never moves backward, and it also decides when a cold-address authorization expires. An x402 conclusion is stamped with the time read at the start of the request, so there `δ` must also cover the duration of that request.
-- **A10 — Fee model.** A transaction costs at most `gasLimit × maxFeePerGas` for execution, and the L1 data and operator charge at inclusion is at most the amount reserved at signing. The reservation is the estimate of `GasPriceOracle` for the unsigned transaction plus 50%. That 50% is an engineering margin, not a proof: withholding a signature until the L1 fee has risen more than 1.5× breaks this assumption.
+- **A10 — Fee model.** A transaction costs at most `gasLimit × maxFeePerGas` for execution, and the L1 data and operator charge at inclusion is at most the amount reserved at signing. The reservation is `floor(3 × estimate / 2)`, where the estimate is that of `GasPriceOracle` for the unsigned transaction. That 50% is an engineering margin, not a proof: withholding a signature until the L1 fee has risen more than 1.5× breaks this assumption.
 
 **Verifiable state** — settlement and monitoring need these to reach a correct conclusion.
 
@@ -314,7 +316,7 @@ The assumptions are grouped by what they protect. The numbers are stable identif
 
   | Missing state | Consequence |
   | --- | --- |
-  | Balance of the deposit address at signing | None: the balance stored at signing is used |
+  | Balance of the deposit address at signing | None if a valid snapshot is stored for the required height and the failure is attributable to missing historical state: the stored balance is used. Otherwise settlement stays undecided |
   | Simulation on the parent block, and another transaction in the block touches the token or a checked address | Not received; the token is paused, even an honest one |
   | Simulation on the parent block, otherwise | The real balances at both ends of the block decide; activity routed through another contract without logs stays hidden from the per-transaction check |
   | Balance of the cold address around the settling block, unless the second row applies | Settlement stays undecided. An operation that is still unconcluded keeps its exposure and budget until an RPC with that history is used. No funds are lost, but sweeping slows down |
@@ -357,9 +359,11 @@ L_x402 = B_x402 × p = 2 × $1.05 = $2.10
 
 `B_x402` is `dailyBudget` and `p` is the token's USD ceiling. Every dollar paid is counted as loss, whether or not anything was delivered.
 
+**Payment asset assumption** (part of A6): the asset configured for the buyer implements the EIP-3009 semantics the guard relies on. An authorization debits at most the signed amount and pays it to the signed payee. It is rejected at or after `validBefore`, and each nonce executes at most once. Once a finalized block shows it as used, it causes no later debit, and `authorizationState` reports this truthfully.
+
 **Proposition**: In any window `[t, t + W]`, the buyer account pays at most `B_x402`.
 
-**Proof**: The buyer key signs only EIP-3009 authorizations with a registered payee and a fixed amount, and the trusted asset executes each of them at most once, for exactly that amount, and never after `validBefore` (A6). An authorization is charged while it is open and for 24 h after it was signed or concluded, whichever is later. It is concluded only on a final block that shows either that it was used or that `validBefore` has passed. Both facts are permanent (A3, A4), so a concluded authorization is never debited again. For a payment mined in the window, the conclusion time therefore satisfies `c ≥ mined − δ` (A9), and the argument of §7.2 applies: when the last payment in the window was signed, every other one was still charged, and their sum was at most `B_x402`. ∎
+**Proof**: The buyer key signs only EIP-3009 authorizations with a registered payee and a fixed amount, and the trusted asset executes each of them at most once, for at most the signed amount, and never at or after `validBefore` (A6). An authorization is charged while it is open and for 24 h after it was signed or concluded, whichever is later. It is concluded only on a final block that shows either that it was used or that `validBefore` has passed. Both facts are permanent (A3, A4), so a concluded authorization is never debited again. For a payment mined in the window, the conclusion time therefore satisfies `c ≥ mined − δ` (A9), and the argument of §7.2 applies: when the last payment in the window was signed, every other one was still charged, and their sum was at most `B_x402`. ∎
 
 Facilitators pay the gas; the buyer holds no ETH.
 
@@ -388,19 +392,19 @@ These notes record how the code meets the lemmas of §7.3. The proof does not de
 
 **Expired signatures.** An authorization that has expired by block time is matched to a log only if no unexpired signature matches it. If it was consumed anyway, it counts in full. Zero-value self-cancels never prove an arrival.
 
-**Authorization state.** If the relayer's own transaction succeeded, delivery is judged by its receipt and by balances. On every other path — a revert, a nonce consumed by something else, or a nonce that is still unused — `authorizationState` is read at both the final and the latest block, so a token cannot give different answers by height. When the settling transaction is known by hash, its receipt is used directly; when somebody else submitted the authorization, the transaction is found through its `AuthorizationUsed` event. Settlement attributed to another operation that shares the authorization completes all checks before that operation is concluded, and concludes it only if its own account nonce was consumed.
+**Authorization state.** A finalized, successful relayer delivery is verified through its receipt and balance changes. When an EIP-3009 operation enters the unresolved-authorization checks, the signer reads `authorizationState` at both `final` and `latest`, so a token cannot give different answers by height. A non-final receipt returns `pending` without requiring these reads. A use that is visible only at `latest` is also reported as `pending`. A use at the final block without a proven delivery is a shortfall: the operation is `failed` and the breaker trips. When the settling transaction is known by hash, its receipt is used directly; when somebody else submitted the authorization, the transaction is found through its `AuthorizationUsed` event. Settlement attributed to another operation that shares the authorization completes all checks before that operation is concluded, and concludes it only if its own account nonce was consumed.
 
-**Unproven authorizations.** An EIP-3009 operation without a proven delivery stays `suspended`, with exposure and budget held, until the final block time passes the largest `validBefore` it was signed with.
+**Unproven authorizations.** While the relayer account nonce remains unused, the operation remains `pending`. After that nonce is consumed, an unproven authorization that may still execute keeps the operation `suspended` until delivery is verified or the maximum signed `validBefore` has expired at finality. Both states retain exposure and budget.
 
-**Consistent reads.** State around the settling transaction is read by block hash. State at the signing basis and at the final block is read by height and then validated: the final block the round started from must still be canonical before any fault or conclusion is stored. A round that loses this block returns `BUSY` and does not conclude its own operation. Each fault, conclusion, and reopening is one database transaction of its own. If a round has already tripped the breaker or concluded another operation that shares the authorization, and a reorg is noticed only afterwards, those results stay; each was checked against a canonical final block when it was stored.
+**Consistent reads.** State around the settling transaction is read by block hash. State at the signing basis and at the final block is read by height and then validated: the final block the round started from must still be canonical before any fault or conclusion is stored. A round that loses this block returns `BUSY` and does not conclude its own operation. Each fault, conclusion, and reopening is one database transaction of its own. If a round has already tripped the breaker, or concluded or reopened another operation that shares the authorization, and a reorg is noticed only afterwards, those results stay; each was checked against a canonical final block when it was stored.
 
 **Signing basis.** `source_balance` (at `S`) and `final_balance` (at `F`) are stored at signing. The basis falls back to `F`, not to `S` minus some confirmations, because with the `finalized` tag a legitimate reorg can be 64 or more blocks deep. Operations stored before `F` was recorded use `S − confirmations`. All reads must belong to the chain of the snapshot block, which is checked after them and again before signing.
 
-**Accepted inflow.** Signing and settlement read inflow and outflow through the same module, [src/signer/flows.ts](src/signer/flows.ts). If a check fails with the logged inflow, each block is recounted as the larger of the address's real net gain (plus its own signed outflow, at the smallest amount if ambiguous) and the inflow proven by payer balances, never more than was logged. An outside payer that was itself funded in the same block may go uncredited; this can hide the loss of its own payment (A12) but never pauses an honest token.
+**Accepted inflow.** Signing and settlement read inflow and outflow through the same module, [src/signer/flows.ts](src/signer/flows.ts). If a check fails with the logged inflow, each block is recounted as the larger of the address's real net gain (plus its own signed outflow, at the smallest amount if ambiguous) and the inflow proven by payer balances, never more than was logged. If the history needed for this cannot be read, the full logged amount is credited, which is the stricter choice. An outside payer that was itself funded in the same block may go uncredited; this can hide the loss of its own payment (A12) but never pauses an honest token.
 
 **Replay on real networks.** `eth_simulateV1` requires strictly increasing timestamps, so a block that shares its parent's timestamp (possible on Anvil, invalid on Ethereum) is replayed at `parent + 1`. The replay passes the header fields a transaction can observe and the standard overrides offer, including `blobBaseFee`, which is taken from `eth_feeHistory` only if the node answered for exactly this block with a non-zero value. `withdrawals` are not passed: they only credit native balances after the last transaction. Two gaps remain. Since Cancun, each L1 block starts by writing `parentBeaconBlockRoot` (EIP-4788), which the standard overrides do not include. Every OP Stack L2 block starts with a `0x7e` system deposit, which cannot be expressed as a simulated call, so no L2 block with a sweep can be replayed faithfully. Those networks need historical tracing (`debug_traceBlockByHash` or `trace_block`) or an extended `eth_simulateV1`, and settlement adapted to it.
 
-**Rollup fees.** `rollupFee()` passes the serialized unsigned transaction, with a worst-byte-length `value` for native sweeps and top-ups, to `GasPriceOracle.getL1Fee`, which adds the 68 signature bytes itself. Under Fjord's `fastlz` compression the size of the real signature may differ slightly; the margin absorbs it. Whether a balance covers an already signed transaction is decided on that transaction's exact fields and without the margin.
+**Rollup fees.** `rollupFee()` passes the serialized unsigned transaction, with a worst-byte-length `value` for native sweeps and top-ups, to `GasPriceOracle.getL1Fee`, which adds the 68 signature bytes itself. Under Fjord's `fastlz` compression the size of the real signature may differ slightly; the margin is intended to cover it, subject to A10. `rollupFee()` returns `floor(3 × estimate / 2)`. Whether a balance covers an already signed transaction is decided on that transaction's exact fields and without the margin.
 
 **Fallback scheduler.** On takeover, the `Dispatcher` clears unsigned `RATE_LIMITED` intents and applies per-account backoff (`retryAfter`). Only deterministic proposals write it, except for a fixed 60 s hold when the signer itself answers `COOLDOWN`.
 

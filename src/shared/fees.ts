@@ -88,10 +88,14 @@ function marketReplacement(policy: FeePolicy, market: Market, last: Fees): Fees 
   return { maxFeePerGas: max(emergency ? need : min(need, feeCap), tip), maxPriorityFeePerGas: tip }
 }
 
-/** 单价不可能再低的替换：只满足 +10% 与当前 base fee。小费用满余下的空间，但不进入必须付足市场小费的区间。 */
-function leastReplacement(policy: FeePolicy, { baseFee }: Market, last: Fees): Fees {
+/**
+ * 单价不可能再低的替换：只满足 +10% 与当前 base fee。小费用满余下的空间，余下的不够市场小费也照市场填：
+ * 实付不变，却够得上 R8b 的低小费救援。但不进入必须付足市场小费的区间。
+ */
+function leastReplacement(policy: FeePolicy, market: Market, last: Fees): Fees {
+  const { baseFee } = market
   const least = max(minBump(last.maxFeePerGas), baseFee)
-  const tip = max(minBump(last.maxPriorityFeePerGas), min(least - baseFee, initialCap(policy.tipCap)))
+  const tip = max(minBump(last.maxPriorityFeePerGas), min(max(least - baseFee, marketTips(market, policy).capped), min(initialCap(policy.tipCap), least)))
   return { maxFeePerGas: max(least, tip), maxPriorityFeePerGas: tip }
 }
 

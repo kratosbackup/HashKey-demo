@@ -55,6 +55,8 @@ interface Head { number: number; at: number }
  */
 interface Stay { since: number; pruned: boolean; notBefore?: number | undefined }
 type Row = Stay & { level: number }
+/** 起点只是最早的可能，不是确知已在滞留的时刻：余额一直读不出来时就是这样起算的。它再久也证实不了违约。 */
+const guessed = ({ since, pruned, notBefore }: Stay): boolean => pruned && notBefore === since
 /** 有资金转出的区块。certain 为 false 表示它或它之前有过转出，但那时的余额读不出来，不知道剩下的够不够 T。 */
 interface Exit { block: number; certain: boolean }
 
@@ -122,8 +124,8 @@ export class SlaWatchdog {
         alert(`watchdog-blind:${index}:${asset}`, 'Watchdog 与节点通信失败，该账户的 SLA 状态未知，下轮重查', { index, asset, symbol })
         return
       }
-      // 余额读不出来时沿用原计时：代币可能借此躲过告警
-      if (balance === null) return void this.#overdue(account, head, alerts)
+      // 余额读不出来时沿用原计时；从没计过时的，也当作资金可能在：代币可能借此躲过告警
+      if (balance === null) return void this.#overdue(account, head, alerts, true)
       try {
         const nonce = asset === 'native' ? await this.#nonceAt(address, head.number) : null
         const row = this.#row(account)
@@ -242,6 +244,8 @@ export class SlaWatchdog {
           const since = await this.#timeOf(start)
           if (before !== null && before >= account.threshold) stay = await this.#earlier(account, row, start)
           else if (before !== null) stay = { since, pruned: false }
+          // 原先只是猜测，现在证实那时确已在滞留，更早的仍不得而知
+          else if (guessed(row)) stay = { since, pruned: true }
           // 之前的读不到，充值又换了区块：只能证实从这里开始
           else if (since !== row.since) stay = { since, pruned: true, notBefore: row.since }
         }
@@ -303,6 +307,8 @@ export class SlaWatchdog {
   /** 已在计时的一段从 hi 往回找真正的起点；找到的只会更早，历史仍读不到时保持原样。 */
   async #earlier(account: Account, row: Row, hi: number): Promise<Stay> {
     const found = await this.#origin(account, hi)
+    // 猜测的起点作不得准，只能当作最早的可能
+    if (guessed(row)) return found.pruned ? { since: found.since, pruned: true, notBefore: Math.min(row.since, found.since) } : { since: found.since, pruned: false }
     return { ...(found.pruned ? row : {}), since: Math.min(row.since, found.since), pruned: found.pruned }
   }
 
@@ -315,7 +321,7 @@ export class SlaWatchdog {
 
   /**
    * 只按已记录的起点（无法证实的，at-risk 按最早的可能）判断是否超时，不核对历史。
-   * present 表示资金此刻确实在：连计时都没有的，从上次核对（从未核对过则从现在）起算一个最早的可能，历史一直读不到也终究会告警。
+   * present 表示资金此刻确实在，或无从排除：连计时都没有的，从上次核对（从未核对过则从现在）起算一个最早的可能，一直读不到也终究会告警。
    */
   #overdue(account: Account, head: Head, alerts: SlaAlert[], present = false): void {
     const stored = this.#row(account)
@@ -326,9 +332,7 @@ export class SlaWatchdog {
       row = { since, pruned: true, notBefore: since, level: 0 }
     }
     if (!row) return
-    // 起点只是最早的可能，不是确知已在滞留的时刻：超时也证实不了违约
-    const proven = !row.pruned || row.notBefore !== row.since
-    this.#store(account, stored, { ...row, level: this.#judge(account, row, head.at, row.level, alerts, proven) })
+    this.#store(account, stored, { ...row, level: this.#judge(account, row, head.at, row.level, alerts) })
   }
 
   /** 从 hi 往回找起点要找到哪个区块为止：至少 LOOKBACK 个区块，且至少早 H 小时，这样找不到更早的低点时，滞留也确已超过 H。 */
@@ -341,9 +345,10 @@ export class SlaWatchdog {
   }
 
   /** 判断一段滞留是否超时；高于已报过的级别才告警。certain 为 false 时 until 只是上界，超时也证实不了违约，只报 at-risk。返回最新级别。 */
-  #judge({ index, asset, symbol }: Account, { since, pruned, notBefore }: Stay, until: number, reported: number, alerts: SlaAlert[], certain = true): number {
+  #judge({ index, asset, symbol }: Account, stay: Stay, until: number, reported: number, alerts: SlaAlert[], certain = true): number {
+    const { since, pruned, notBefore } = stay
     const hours = (until - since) / 3600
-    let level = hours >= SLA_MAX_HOURS && certain ? 2 : hours >= SLA_WARN_HOURS ? 1 : 0
+    let level = hours >= SLA_MAX_HOURS && certain && !guessed(stay) ? 2 : hours >= SLA_WARN_HOURS ? 1 : 0
     const unproven = pruned && (notBefore === undefined || until - notBefore >= SLA_WARN_HOURS * 3600)
     if (unproven || (level > 0 && !certain)) {
       alert(

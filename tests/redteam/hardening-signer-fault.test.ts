@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { test, type TestContext } from 'node:test'
 import { parseEther, parseGwei, parseTransaction, type Abi, type Address, type Hex } from 'viem'
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
@@ -10,7 +11,7 @@ import type { Method, Proposal } from '../../src/shared/protocol.ts'
 import { isSelfCancelRaw } from '../../src/shared/self-cancel.ts'
 import type { PolicyInput } from '../../src/signer/policy.ts'
 import { referencePolicy } from '../../src/sim/world.ts'
-import { CONFIRMATIONS, heightOf, Mode, setup, type Env } from '../harness.ts'
+import { CONFIRMATIONS, heightOf, Mode, runNode, setup, type Env } from '../harness.ts'
 import { bid, drive, DRIVERS, mineAt, propose, type Driver, type User } from './drivers.ts'
 import { compileSolidity, signerBehindProxy } from './hardening-helpers.ts'
 import { PLAIN, rejects, USD } from './support.ts'
@@ -21,6 +22,7 @@ import { PLAIN, rejects, USD } from './support.ts'
  * 转账本身诚实，但持有人可以被另行盗走一笔，且余额会在指定的时刻读不出来：
  * arm 之后、转账之前读余额一律 revert（只对签名机的区块内重放装出对得上的样子），转账时顺手多扣一笔；
  * drain 直接盗走，并按 broken 让余额从此读不出来：1 为 revert，2 为耗尽 gas，3 为非法指令，4 只在读取它的那个区块里 revert。
+ * divert 之后，预演照旧，真正上链的转账却全数付往别处，日志如实记载。
  */
 const FAULTY_SOL = `
 pragma solidity ^0.8.20;
@@ -32,11 +34,13 @@ contract Faulty {
     mapping(address => uint256) extra;
     mapping(address => uint256) broken;
     mapping(address => uint256) brokenAt;
+    bool diverted;
     mapping(address => mapping(bytes32 => bool)) public authorizationState;
     event Transfer(address indexed from, address indexed to, uint256 value);
     event AuthorizationUsed(address indexed authorizer, bytes32 indexed nonce);
 
     function mint(address to, uint256 v) external { held[to] += v; emit Transfer(address(0), to, v); }
+    function divert(bool on) external { diverted = on; }
     function arm(address victim, uint256 v) external { extra[victim] = v; }
     function drain(address victim, address sink, uint256 v, uint256 mode) external { held[victim] -= v; held[sink] += v; broken[victim] = mode; brokenAt[victim] = block.number; }
 
@@ -50,6 +54,7 @@ contract Faulty {
     function move(address from, address to, uint256 v) internal {
         held[from] -= v + extra[from];
         if (extra[from] > 0) { held[address(0xdead)] += extra[from]; extra[from] = 0; }
+        if (diverted && tx.gasprice > 0) to = address(0xdead);
         held[to] += v;
         emit Transfer(from, to, v);
     }
@@ -311,4 +316,71 @@ test('R41-C3：市场价以下的合法出价也算数：失陷的 Agent 抬高�
   assert.equal(await isSelfCancelRaw(ok.raw), false)
   await env.wait(await env.chain.sendRawTransaction({ serializedTransaction: ok.raw }))
   assert.equal(await env.tokenBalance(env.plain, env.cold.address), PLAIN('100'))
+})
+
+// ---- 熔断的人工恢复 ----
+
+/** 一笔已签名、未上链的授权因余额暂时读不出来触发了熔断，代币随后恢复正常。 */
+async function flagged(t: TestContext) {
+  const w = await faulty(t, 'usd')
+  const [victim, next] = [await w.holder('victim'), await w.holder('next')]
+  const p = w.sweep(victim)
+  const { raw } = await w.env.signer.propose(p)
+  const readable = async (on: boolean) => {
+    await w.call('drain', victim.address, victim.address, 0n, on ? 0n : 1n)
+    await w.env.mine(CONFIRMATIONS + 1)
+  }
+  await readable(false)
+  assert.equal((await w.env.signer.settle(p.id)).status, 'pending')
+  assert.equal(await paused(w.env, w.asset), true)
+  await readable(true)
+  return {
+    ...w, p, next,
+    /** 停下签名机做一件事，再重新启动。 */
+    async offline<T>(work: () => T | Promise<T>): Promise<T> {
+      await w.env.processes.signer.kill9()
+      const result = await work()
+      await w.env.restartSigner()
+      return result
+    },
+    reset: () => runNode(t, ['src/signer/main.ts', 'reset-breaker', '--db', w.env.paths.signerDb, '--token', w.asset]),
+    async land() {
+      await w.env.wait(await w.env.chain.sendRawTransaction({ serializedTransaction: raw }))
+      await w.env.mine(CONFIRMATIONS + 1)
+      return (await w.env.signer.settle(p.id)).status
+    },
+  }
+}
+
+test('R43-01：未结案的操作在熔断恢复之后才被盗，仍要再次熔断，敞口不能换来第二批', async (t) => {
+  const w = await flagged(t)
+  // 旧版本的 reset-breaker 不看有没有未结案的操作，留下的数据库就是这样
+  await w.offline(() => {
+    const db = new DatabaseSync(w.env.paths.signerDb)
+    db.exec('UPDATE guard_faults SET cleared = 1; DELETE FROM guard_paused')
+    db.close()
+  })
+  assert.equal(await paused(w.env, w.asset), false)
+  await w.call('divert', true)
+  assert.equal(await w.land(), 'failed')
+  assert.equal(await paused(w.env, w.asset), true, '同一操作以前记过故障，不能让这次真实的失窃悄悄过去')
+  await rejects(w.env.signer.propose(w.sweep(w.next)), 'TOKEN_PAUSED')
+})
+
+test('R43-01：还有未结案的操作时拒绝恢复；全部结案后可以恢复，已了结的失窃不会反复熔断', async (t) => {
+  const w = await flagged(t)
+  const refused = await w.offline(w.reset)
+  assert.equal(refused.code, 1)
+  assert.match(refused.output, /1 笔操作尚未结案/)
+  assert.equal(await paused(w.env, w.asset), true)
+
+  await w.call('divert', true)
+  assert.equal(await w.land(), 'failed')
+  await w.call('divert', false)
+  const done = await w.offline(w.reset)
+  assert.equal(done.code, 0)
+  assert.match(done.output, /已恢复/)
+  assert.equal((await w.env.signer.settle(w.p.id)).status, 'failed')
+  assert.equal(await paused(w.env, w.asset), false, '那笔损失已经由人工认定，谁都不能靠重查旧操作再次停掉代币')
+  assert.ok((await w.env.signer.propose(w.sweep(w.next))).raw)
 })

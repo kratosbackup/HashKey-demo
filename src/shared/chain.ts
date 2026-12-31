@@ -70,7 +70,8 @@ export function connect(rpcUrl: string) {
     nativeCurrency: { name: 'Ether', symbol: 'ETH', decimals: 18 },
     rpcUrls: { default: { http: [rpcUrl] } },
   })
-  return createPublicClient({ chain, transport: http(rpcUrl, { retryCount: 2, timeout: 20_000 }), cacheTime: 0 })
+  // 只信任配置里的那个地址：跟随重定向，请求就会离开启动时核对过的本机节点
+  return createPublicClient({ chain, transport: http(rpcUrl, { retryCount: 2, timeout: 20_000, fetchOptions: { redirect: 'error' } }), cacheTime: 0 })
 }
 
 export type Client = ReturnType<typeof connect>
