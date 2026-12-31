@@ -2,7 +2,7 @@
 
 All tests in this directory run automatically as part of `npm run test:redteam` and `make test` (`node --test 'tests/**/*.test.ts'`). Integration scenarios use real local Anvil instances, SQLite databases, and application processes. The suite also contains pure-function and documentation consistency checks.
 
-**Naming**: identifiers in test titles start with `R{round}-`, followed by the numbering of that review round. The usual form is `R{round}-L{lane}-F{finding}`: `R39-L1-F1` is *review round 39, lane 1, finding 1*. Other rounds used shorter forms, such as `R35-F10`, `R40-L3-6`, `R41-X1`, or `R43-01`. They record which audit round a regression came from and are unrelated to the policy rules `R1`–`R36` (and `R8b`) in [POLICY.md](../../POLICY.md).
+**Naming**: identifiers in test titles start with `R{round}-`, followed by the numbering of that review round. The usual form is `R{round}-L{lane}-F{finding}`: `R39-L1-F1` is *review round 39, lane 1, finding 1*. Other rounds used shorter forms, such as `R35-F10`, `R40-L3-6`, `R41-X1`, or `R43-01`. Earlier legacy tests retain their original prefixes (such as `MED-3`, `R38 自我红队`). They record which audit round a regression came from and are unrelated to the policy rules `R1`–`R36` (and `R8b`) in [POLICY.md](../../POLICY.md).
 
 ## Mapping to the 8 Core Attack Categories & Extended Suites
 

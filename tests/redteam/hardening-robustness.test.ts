@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
 import { chmodSync, lstatSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { connect as connectSocket, type Server } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -14,8 +15,9 @@ import { Scanner } from '../../src/online/scanner.ts'
 import { OnlineService } from '../../src/online/service.ts'
 import { SourceDisagreement, Sources } from '../../src/online/sources.ts'
 import { LedgerStore } from '../../src/online/store.ts'
-import { connect, isCanonical, OP_GAS_PRICE_ORACLE, receiptRollupFee, rollupFee } from '../../src/shared/chain.ts'
+import { connect, erc20Abi, isCanonical, isContractFault, isTransportError, OP_GAS_PRICE_ORACLE, pinnedTo, receiptRollupFee, rollupFee } from '../../src/shared/chain.ts'
 import { listenLocal, readJson } from '../../src/shared/http.ts'
+import { Rejection, type Proposal } from '../../src/shared/protocol.ts'
 import { isSelfCancelRaw } from '../../src/shared/self-cancel.ts'
 import { acquireLock } from '../../src/shared/sqlite.ts'
 import { referencePolicy } from '../../src/sim/world.ts'
@@ -360,4 +362,100 @@ test('R43-03：RPC 节点的重定向一律拒绝，请求不会被带到启动�
   }
   assert.equal(reached, 0)
   assert.equal(await connect(env.rpcUrl).getChainId(), 31337)
+})
+
+const lookupRuntime = (url: string) => compileSolidity(`pragma solidity ^0.8.20;
+contract Lookup {
+    error OffchainLookup(address sender, string[] urls, bytes callData, bytes4 callbackFunction, bytes extraData);
+    function balanceOf(address) external view returns (uint256) {
+        string[] memory urls = new string[](2);
+        (urls[0], urls[1]) = ("${url}/{sender}/{data}", "x");
+        revert OffchainLookup(address(this), urls, "", this.balanceOf.selector, "");
+    }
+}`, 'Lookup').runtime
+
+test('R45-02：代币以 EIP-3668 OffchainLookup 回滚时，不访问它指定的任何地址，也不当成节点故障，看门狗照常告警', async (t) => {
+  const env = await setup(t)
+  let reached = 0
+  const trap = await listenLocal((_, res) => {
+    reached++
+    res.writeHead(200, { 'content-type': 'application/json' }).end('{"data":"0x"}')
+  })
+  t.after(trap.close)
+  const runtime = lookupRuntime(trap.url)
+  const [seen, unseen] = [env.user('u0'), env.user('u1')]
+  const client = connect(env.rpcUrl)
+  const open = (user: typeof seen, file: string) => {
+    const wd = new SlaWatchdog(client, { addresses: [user], assets: [{ asset: env.plain, symbol: 'PLAIN', threshold: 1n }] }, join(env.paths.dir, file))
+    t.after(() => wd.close())
+    return wd
+  }
+  await env.call(env.plain, 'mint', [seen.address, 100n])
+  const [timed, fresh] = [open(seen, 'timed.db'), open(unseen, 'fresh.db')]
+  assert.deepEqual(await timed.check(), [])
+  await env.chain.setCode({ address: env.plain, bytecode: runtime })
+  assert.deepEqual(await fresh.check(), [])
+
+  const head = await env.chain.getBlock()
+  for (const c of [client, pinnedTo(client, head.hash)]) {
+    const err = await c.readContract({ address: env.plain, abi: erc20Abi, functionName: 'balanceOf', args: [seen.address] }).then(() => null, (e: unknown) => e)
+    assert.ok(err)
+    assert.equal(isTransportError(err), false)
+    assert.equal(await isContractFault(c, env.plain, err), true)
+  }
+  await env.chain.increaseTime({ seconds: 9.5 * 3600 })
+  await env.mine(1)
+  for (const wd of [timed, fresh]) assert.deepEqual((await wd.check()).map((a) => a.level), ['at-risk'])
+  assert.equal(reached, 0)
+})
+
+test('R45-02（子进程）：真实 src/watchdog/main.ts 面对 OffchainLookup 合约仍如期报出 at-risk，且陷阱 HTTP 服务 0 次触达', async (t) => {
+  const env = await setup(t)
+  let reached = 0
+  const trap = await listenLocal((_, res) => {
+    reached++
+    res.writeHead(200, { 'content-type': 'application/json' }).end('{"data":"0x"}')
+  })
+  t.after(trap.close)
+  await env.chain.setCode({ address: env.plain, bytecode: lookupRuntime(trap.url) })
+  const wd = new Process(t, process.execPath, [
+    new URL('../../src/watchdog/main.ts', import.meta.url).pathname,
+    '--policy', env.paths.policy, '--xpub', env.config.xpub, '--users', '2',
+    '--state', join(env.paths.dir, 'wd-main-r45.db'), '--interval', '100',
+  ])
+  await wd.until('Watchdog 就绪')
+  await wd.until(`watchdog-balance:${env.plain}`)
+  await env.chain.increaseTime({ seconds: 9.5 * 3600 })
+  await env.mine(1)
+  await wd.until('sla:at-risk')
+  assert.ok(wd.output.includes('"level":"at-risk"') && wd.output.includes(env.plain), wd.output)
+  wd.child.kill('SIGTERM')
+  assert.deepEqual(await wd.exit(), { code: 0, signal: null }, wd.output)
+  assert.equal(reached, 0)
+})
+
+test('R45-02（签名机）：Signer 面对 OffchainLookup 合约视为代币不可读故障并计入 R22 熔断，不当成瞬态 RPC 故障，陷阱 HTTP 服务 0 次触达', async (t) => {
+  const env = await setup(t, {
+    policy: (base) => referencePolicy(base, { guards: { cooldownSeconds: 0, maxProposalsPerHour: 100, clock: 'chain', breakerFailures: 2 } }),
+  })
+  let reached = 0
+  const trap = await listenLocal((_, res) => {
+    reached++
+    res.writeHead(200, { 'content-type': 'application/json' }).end('{"data":"0x"}')
+  })
+  t.after(trap.close)
+  const users = [0, 1, 2].map((i) => env.user(`lookup-${i}`))
+  await env.chain.setCode({ address: env.plain, bytecode: lookupRuntime(trap.url) })
+  const proposal = (index: number): Proposal => ({
+    id: randomUUID(), attempt: 0, chainId: 31337, method: 'erc20.transfer', index, asset: env.plain,
+    amount: parseEther('200').toString(), destination: env.cold.address,
+    maxFeePerGas: parseGwei('5').toString(), maxPriorityFeePerGas: parseGwei('1').toString(),
+  })
+  const paused = async () => (await env.signer.status()).tokens.find((x) => x.address === env.plain)!.paused
+  await assert.rejects(env.signer.propose(proposal(users[0]!.index)), (e: unknown) => e instanceof Rejection && e.code === 'SIMULATION_FAILED')
+  assert.equal(await paused(), false)
+  await assert.rejects(env.signer.propose(proposal(users[1]!.index)), (e: unknown) => e instanceof Rejection && e.code === 'SIMULATION_FAILED')
+  assert.equal(await paused(), true, '第二个不同地址遇 OffchainLookup 故障必须触发 R22 熔断')
+  await assert.rejects(env.signer.propose(proposal(users[2]!.index)), (e: unknown) => e instanceof Rejection && e.code === 'TOKEN_PAUSED')
+  assert.equal(reached, 0)
 })

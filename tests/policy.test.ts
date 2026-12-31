@@ -9,7 +9,8 @@ import { parseEther, parseGwei, parseTransaction, parseUnits } from 'viem'
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
 import { Rejection, type Proposal, type RejectionCode } from '../src/shared/protocol.ts'
 import { fileURLToPath } from 'node:url'
-import { loadPolicy } from '../src/signer/policy.ts'
+import { readFileSync } from 'node:fs'
+import { loadPolicy, policySchema } from '../src/signer/policy.ts'
 import { CONFIRMATIONS, setup, type Env, type Options } from './harness.ts'
 
 const USD = (v: string) => parseUnits(v, 6)
@@ -246,7 +247,11 @@ test('只监听权限为 0600 的 Unix socket，没有任何 TCP 端口', async 
   assert.equal(listening, '')
 })
 
-test('示例策略文件能通过校验', () => {
-  const policy = loadPolicy(fileURLToPath(new URL('../policy.example.json', import.meta.url)))
+test('示例策略文件能通过校验；小费上限高于费率上限时拒绝加载', () => {
+  const path = fileURLToPath(new URL('../policy.example.json', import.meta.url))
+  const policy = loadPolicy(path)
   assert.deepEqual(policy.tokens.map((x) => x.mode), ['eip3009', 'erc20'])
+  const raw = JSON.parse(readFileSync(path, 'utf8'))
+  raw.limits.maxPriorityFeePerGasGwei = '60'
+  assert.throws(() => policySchema.parse(raw), /小费上限不能高于费率上限/)
 })

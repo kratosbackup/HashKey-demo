@@ -70,8 +70,8 @@ export function connect(rpcUrl: string) {
     nativeCurrency: { name: 'Ether', symbol: 'ETH', decimals: 18 },
     rpcUrls: { default: { http: [rpcUrl] } },
   })
-  // 只信任配置里的那个地址：跟随重定向，请求就会离开启动时核对过的本机节点
-  return createPublicClient({ chain, transport: http(rpcUrl, { retryCount: 2, timeout: 20_000, fetchOptions: { redirect: 'error' } }), cacheTime: 0 })
+  // 只信任配置里的那个地址：跟随重定向，或按 EIP-3668 去取合约指定的网址，请求就会离开启动时核对过的本机节点
+  return createPublicClient({ chain, transport: http(rpcUrl, { retryCount: 2, timeout: 20_000, fetchOptions: { redirect: 'error' } }), cacheTime: 0, ccipRead: false })
 }
 
 export type Client = ReturnType<typeof connect>
@@ -87,7 +87,7 @@ export function pinnedTo(client: Client, blockHash: Hash): Client {
   const request = (({ method, params }: { method: string; params?: unknown[] }, options?: object) => client.request(
     { method, params: STATE_READS.has(method) ? [params![0], { blockHash }, ...params!.slice(2)] : params } as never, options,
   )) as Client['request']
-  return createPublicClient({ chain: client.chain, cacheTime: 0, transport: () => ({ config: { ...client.transport, request }, request }) }) as Client
+  return createPublicClient({ chain: client.chain, cacheTime: 0, ccipRead: false, transport: () => ({ config: { ...client.transport, request }, request }) }) as Client
 }
 
 /** 该区块是否仍在主链上。 */
@@ -225,10 +225,11 @@ export async function plainTransferCost(client: Client, to: Address, nonce: numb
   return CANCEL_GAS * fees.maxFeePerGas + (await rollupFee(client, { nonce, to, value: worstByteValue(value), data: '0x', gas: CANCEL_GAS, ...fees }))
 }
 
-/** 节点或网络层面的失败（应重试），区别于合约执行失败。 */
+/** 节点或网络层面的失败（应重试），区别于合约执行失败。错误链里只要有合约自己的回滚，就不算：合约不能把回滚包装成网络故障来躲过核查。 */
 export function isTransportError(err: unknown): boolean {
   return (
     err instanceof BaseError &&
+    err.walk((e) => e instanceof ContractFunctionRevertedError || e instanceof ExecutionRevertedError || (e instanceof BaseError && e.name.startsWith('OffchainLookup'))) === null &&
     err.walk(
       (e) =>
         e instanceof HttpRequestError ||

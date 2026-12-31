@@ -89,7 +89,7 @@ export const policySchema = z.strictObject({
     maxTopUpPerAddressDaily: ether,
     /** relayer 24 小时总支出硬顶：补 gas 金额 + relayer 付出的全部手续费。 */
     relayerDailyBudget: ether,
-  }),
+  }).refine((l) => l.maxPriorityFeePerGasGwei <= l.maxFeePerGasGwei, '小费上限不能高于费率上限'),
   /** Part B：假设提案方（LLM Agent）完全失控时仍然成立的护栏。没有默认值，漏配即拒绝启动。规则说明见 POLICY.md。 */
   guards: z.strictObject({
     /** 滑动窗口的时间来源；chain 仅用于本地加速模拟。 */

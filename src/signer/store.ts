@@ -109,6 +109,7 @@ export interface Operation {
   startFinalBlock: number | null
   finalBalance: bigint | null
   status: 'open' | 'settled' | 'failed' | 'suspended' | 'reorged'
+  settledHash: Hash | null
   /** 转给充值地址的 gas（仅 gas.topUp）。 */
   topUp: bigint
   /** 计入 relayer 日预算的最坏支出。结算后也不下调：交易可能被重组后重新上链。 */
@@ -451,18 +452,6 @@ export class SignerStore extends Database {
       hash, id, hash, id,
     ) !== undefined
   }
-
-  /**
-   * 该 EIP-3009 授权（(asset, authNonce)）是否已被另一共用同一授权 nonce 的操作结算，
-   * 或该 txHash 本身是另一操作直接签出的交易。允许外部 Multicall 将多笔不同授权打包在同一笔交易内各自归属。
-   */
-  claimedAuthorizationByOther(id: string, asset: Asset, authNonce: Hex, hash: Hash): boolean {
-    return this.get(
-      `SELECT 1 FROM signatures WHERE hash = ? AND operation_id <> ?
-       UNION ALL SELECT 1 FROM operations WHERE asset = ? AND auth_nonce = ? AND settled_hash = ? AND id <> ?`,
-      hash, id, asset, authNonce, hash, id,
-    ) !== undefined
-  }
 }
 
 const SELECT = `SELECT o.*, g.fee, g.opened_at, g.source_balance, g.start_block_hash, g.start_final_block, g.final_balance
@@ -483,6 +472,7 @@ function toOperation(r: Row): Operation {
     startFinalBlock: r.start_final_block == null ? null : Number(r.start_final_block),
     finalBalance: r.final_balance == null ? null : BigInt(r.final_balance),
     status: r.status as Operation['status'],
+    settledHash: (r.settled_hash as Hash | null) ?? null,
     topUp: BigInt(r.top_up!),
     budget: BigInt(r.budget!),
     signedAt: Number(r.signed_at),

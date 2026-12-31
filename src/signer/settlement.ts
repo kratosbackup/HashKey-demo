@@ -67,6 +67,9 @@ interface Delivery {
   overdebited: boolean | null
 }
 
+/** 内部结算结果：delegated 表示授权已证实交付给共用同一授权的另一笔操作，是未过 validBefore 时唯一允许提前 failed 的例外。 */
+type Outcome = Settlement | (Extract<Settlement, { status: 'failed' }> & { delegated: true })
+
 /** 只有节点明确回答「该块没有代码」才算未部署；读取失败留给后续余额查询分类。 */
 async function undeployed(client: Client, token: Address, blockNumber: bigint): Promise<boolean> {
   try {
@@ -97,7 +100,7 @@ export class Settler {
   readonly #destination: SettlerDeps['destination']
   readonly #fault: SettlerDeps['fault']
   /** 本轮核验所依据的最终区块。它没变，它以下的全部读取就来自同一条链；签名机串行处理请求，所以一次只有一轮。 */
-  #anchor!: { number: bigint; hash: Hash }
+  #anchor!: { number: bigint; hash: Hash; timestamp: bigint }
 
   constructor(deps: SettlerDeps) {
     this.#client = deps.client
@@ -118,7 +121,7 @@ export class Settler {
   async settle(op: Operation): Promise<Settlement> {
     const result = await this.#evaluateOnOneChain(op)
     if (result.status === 'pending') {
-      if (op.status !== 'open') this.#store.reopen(op)
+      if (this.#store.operation(op.id)?.status !== 'open') this.#store.reopen(op)
     } else {
       this.#store.conclude(op.id, result.status, result.status === 'settled' ? result.hash : null, await this.#clock.now())
     }
@@ -131,9 +134,25 @@ export class Settler {
     if (final < 0) return { status: 'pending' }
     this.#anchor = await this.#client.getBlock({ blockNumber: BigInt(final) })
     try {
-      const result = await this.#evaluate(op, this.#store.signatures(op.id), final)
+      const signatures = this.#store.signatures(op.id)
+      // 深重组若已把原先结算所依据的交易从主链移除，先重开回 LIVE，后续发现的短缺才会重新触发熔断
+      if (op.status === 'settled' && op.settledHash) {
+        const receipt = await this.#receipt(op.settledHash)
+        if (!receipt || Number(receipt.blockNumber) > final || receipt.status !== 'success') {
+          await this.#requireAnchor()
+          this.#store.reopen(op)
+          op = this.#store.operation(op.id)!
+        }
+      }
+      const outcome = await this.#evaluate(op, signatures, final)
       await this.#requireAnchor()
-      return result
+      // 凡 EIP-3009 操作未核实到账（且未证实交付给共用同一授权的兄弟操作），在最大已签 validBefore 于终结块过期之前，一律维持 suspended 锁住敞口
+      if (outcome.status === 'failed' && !('delegated' in outcome) && !this.#authorizationExpired(op, signatures)) {
+        return { status: 'suspended' }
+      }
+      return outcome.status === 'failed'
+        ? { status: 'failed', reason: outcome.reason, blockNumber: outcome.blockNumber }
+        : outcome
     } catch (err) {
       if (await isCanonical(this.#client, this.#anchor)) throw err
       throw new Rejection('BUSY', '结算途中发生重组，本轮核验作废，请稍后重试')
@@ -144,7 +163,7 @@ export class Settler {
     if (!(await isCanonical(this.#client, this.#anchor))) throw new Error('结算所依据的最终区块已被重组')
   }
 
-  async #evaluate(op: Operation, signatures: Signature[], final: number): Promise<Settlement> {
+  async #evaluate(op: Operation, signatures: Signature[], final: number): Promise<Outcome> {
     for (const sig of signatures) {
       const receipt = await this.#receipt(sig.hash)
       if (!receipt) continue
@@ -200,12 +219,9 @@ export class Settler {
     final: number,
     reason: string,
     reverted?: { sig: Signature; receipt: TransactionReceipt },
-  ): Promise<Settlement> {
-    // 普通 ERC-20 的 nonce 已被消费就再也不能执行，读不到余额也不必继续占着敞口与预算；授权则仍可能被任何人提交
-    const onFault: Settlement = op.authNonce
-      ? { status: 'suspended' }
-      : { status: 'failed', reason: '充值地址余额不可读，已立即熔断代币', blockNumber: final }
-    return this.#guarded<Settlement>(op, onFault, async () => {
+  ): Promise<Outcome> {
+    const onFault: Outcome = { status: 'failed', reason: '充值地址余额不可读，已立即熔断代币', blockNumber: final }
+    return this.#guarded<Outcome>(op, onFault, async () => {
       const authorized = await this.#authorizationResult(op, signatures, final)
       if (authorized) return authorized
       // 不轻信代币自报的 authorizationState == false
@@ -691,11 +707,11 @@ export class Settler {
   }
 
   /** 授权若已被用掉，按那笔交易核实到账；没有用掉返回 null。 */
-  async #authorizationResult(op: Operation, signatures: Signature[], final: number): Promise<Settlement | null> {
+  async #authorizationResult(op: Operation, signatures: Signature[], final: number): Promise<Outcome | null> {
     const consumed = await this.#authorizationConsumed(op, final)
     if (!consumed || !op.authNonce || op.asset === 'native') return null
     const token = op.asset
-    const failed = (reason: string): Settlement => ({ status: 'failed', reason, blockNumber: final })
+    const failed = (reason: string): Outcome => ({ status: 'failed', reason, blockNumber: final })
     const [event] = await this.#client.getContractEvents({
       address: token, abi: eip3009Abi, eventName: 'AuthorizationUsed', args: { authorizer: this.#from(op), nonce: op.authNonce },
       fromBlock: eventsFrom(op.startBlock, BigInt(final)), toBlock: BigInt(final),
@@ -706,16 +722,19 @@ export class Settler {
       return failed('授权在最终块已消费但缺少 AuthorizationUsed 事件，无法核实到账')
     }
 
-    // 授权确已在链上执行，之后的合约故障不能再落入 suspended
-    return this.#guarded<Settlement>(op, failed('已消费授权的到账/余额核验遭遇代币合约故障，已立即熔断代币'), async () => {
-      const claimed = failed('授权已由其他操作结算')
-      // 重组后新旧操作可能共用一个授权 nonce，同一份授权只能归属其中一个
-      if (this.#store.claimedAuthorizationByOther(op.id, token, op.authNonce!, event.transactionHash)) {
+    return this.#guarded<Outcome>(op, failed('已消费授权的到账/余额核验遭遇代币合约故障，已立即熔断代币'), async () => {
+      const claimed: Outcome = { status: 'failed', reason: '授权已由其他操作结算', blockNumber: final, delegated: true }
+      // 另一笔共用同一授权的操作已在这笔主链交易上核实到账：只补查本操作的守恒，不再重复归属
+      const otherSettled = this.#store.operationsByAuthNonce(token, op.authNonce!)
+        .some((o) => o.id !== op.id && o.status === 'settled' && o.settledHash === event.transactionHash)
+      if (otherSettled) {
         await this.#verifySenderConservation(op, final)
         return claimed
       }
       const receipt = (await this.#receipt(event.transactionHash))!
-      const own = await this.#match(op, signatures, receipt)
+      // 另一操作直接签出的交易不能归给本操作，交由下面的兄弟循环先核实它自己的交付；外部 Multicall 打包的多笔不同授权则允许各自归属
+      const signedByOther = this.#store.operationByHash(event.transactionHash)?.operation.id
+      const own = signedByOther && signedByOther !== op.id ? null : await this.#match(op, signatures, receipt)
       if (own) {
         const settled = await this.#settled(op, own)
         await this.#verifySenderConservation(op, final, own)
@@ -744,16 +763,20 @@ export class Settler {
     })
   }
 
+  /** 该操作签出的全部 EIP-3009 授权在最终块是否都已过 validBefore。 */
+  #authorizationExpired(op: Operation, signatures: Signature[]): boolean {
+    if (!op.authNonce || op.asset === 'native') return true
+    const expiry = signatures.reduce((latest, s) => maxOf(latest, authorizationExpiry(s.raw) ?? 0n), 0n)
+    return this.#anchor.timestamp >= expiry
+  }
+
   /** 尚未证实交付的授权在 validBefore 之前谁都能提交，绝不释放敞口。 */
   async #authorizationStillValid(op: Operation, signatures: Signature[], final: number): Promise<boolean> {
     if (!op.authNonce || op.asset === 'native') return false
     if (await this.#used(op.asset, this.#from(op), op.authNonce, BigInt(final))) {
       await this.#shortfall(op, `auth-state-discrepancy:${op.id}`, '授权状态前后不一致且未证实到账，已立即熔断代币并保持敞口锁定', { authNonce: op.authNonce })
-      return true
     }
-    const expiry = signatures.reduce((latest, s) => maxOf(latest, authorizationExpiry(s.raw) ?? 0n), 0n)
-    const { timestamp } = await this.#client.getBlock({ blockNumber: BigInt(final) })
-    return timestamp < expiry
+    return !this.#authorizationExpired(op, signatures)
   }
 
   // ---- 其他 ----

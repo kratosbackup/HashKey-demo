@@ -241,7 +241,7 @@ contract EvilShortfallX402USD {
   const s = await env.signer.propose(p)
   await env.chain.sendRawTransaction({ serializedTransaction: s.raw })
   await env.mine(CONFIRMATIONS + 1)
-  assert.equal((await env.signer.settle(p.id)).status, 'failed')
+  assert.equal((await env.signer.settle(p.id)).status, 'suspended')
   assert.equal((await env.signer.status()).tokens.find((x) => x.address === evilUsd)!.paused, true)
 
   const quote = {
@@ -253,6 +253,9 @@ contract EvilShortfallX402USD {
     }],
   }
   await rejects(env.signer.x402Pay({ id: randomUUID(), method: 'GET', url: m.gas, required: quote }), 'TOKEN_PAUSED')
+  await env.chain.increaseTime({ seconds: 3700 })
+  await env.mine(CONFIRMATIONS + 1)
+  assert.equal((await env.signer.settle(p.id)).status, 'failed')
 })
 
 test('R5-MED-2：1-wei 粉尘账户（ageHours===null && !busy）被 ContextBuilder 过滤，不膨胀观测', async (t) => {
@@ -610,9 +613,9 @@ contract SilentUsedNoEventUSD {
   assert.equal((await env.chain.waitForTransactionReceipt({ hash: h1 })).status, 'reverted')
   await env.mine(CONFIRMATIONS + 2)
 
-  // 最终块上 authorizationState=true 且无 AuthorizationUsed 事件 -> 立刻 failed + TOKEN_PAUSED，同步阻断 x402.pay
+  // 最终块上 authorizationState=true 且无 AuthorizationUsed 事件 -> 立刻 TOKEN_PAUSED 并维持 suspended 锁住敞口，同步阻断 x402.pay；validBefore 终结过期后才转 failed
   const settlement = await env.signer.settle(op1Id)
-  assert.equal(settlement.status, 'failed')
+  assert.equal(settlement.status, 'suspended')
   assert.equal((await env.signer.status()).tokens.find((x) => x.address === evilAddr)!.paused, true)
   await rejects(
     env.signer.x402Pay({
@@ -628,6 +631,9 @@ contract SilentUsedNoEventUSD {
     'TOKEN_PAUSED',
     '熔断后 x402.pay 必须同步阻断',
   )
+  await env.chain.increaseTime({ seconds: 3700 })
+  await env.mine(CONFIRMATIONS + 1)
+  assert.equal((await env.signer.settle(op1Id)).status, 'failed')
 })
 
 test('L2-MED-3：fallback=scheduler 识别「1 合法 + 15 垃圾」混杂洪泛与直接 RATE_LIMITED，立刻降级告警并武装 takeover', async (t) => {

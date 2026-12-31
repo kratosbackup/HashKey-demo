@@ -832,3 +832,182 @@ test('R43-02：余额读不出来时起算的时刻只是猜测，恢复可读�
   assert.deepEqual(levels(alerts), [[0, 'breach']])
   assert.ok(alerts[0]!.at - alerts[0]!.hours * 3600 >= since - 1, `违约起点早了 ${(since - alerts[0]!.at) / 3600 + alerts[0]!.hours} 小时`)
 })
+
+test('R45-03：确知的起点恰与上次不足 T 的时刻同一秒，也不能当成猜测：恢复可读后滞留满 12 小时照样报违约', async (t) => {
+  const env = await setup(t)
+  const user = env.user('u0')
+  const watchdog = new SlaWatchdog(connect(env.rpcUrl), {
+    addresses: [user], assets: [{ asset: env.plain, symbol: 'PLAIN', threshold: PLAIN('100') }],
+  }, join(env.paths.dir, 'wd-r45.db'))
+  t.after(() => watchdog.close())
+  assert.deepEqual(await watchdog.check(), [])
+  const { timestamp } = await env.chain.getBlock()
+  const same = async (fn: string, args: unknown[]) => {
+    await env.chain.setNextBlockTimestamp({ timestamp })
+    await env.call(env.plain, fn, args)
+  }
+  await same('setMode', [Mode.BalanceReverts])
+  await same('mint', [user.address, PLAIN('200')])
+  assert.deepEqual(await watchdog.check(), [])
+  await same('setMode', [Mode.Normal])
+  assert.equal((await env.chain.getBlock()).timestamp, timestamp, '前提：全部在同一秒')
+  const after = async (hours: number) => {
+    await env.chain.increaseTime({ seconds: hours * 3600 })
+    await env.mine(1)
+    return levels(await watchdog.check())
+  }
+  assert.deepEqual(await after(1), [])
+  assert.deepEqual(await after(9), [[0, 'at-risk']])
+  assert.deepEqual(await after(3), [[0, 'breach']])
+})
+
+test('R45-03（反例 A）：原生 ETH + 非 archive 裁剪节点 + 首次轮询瞬态历史错，恢复后连续滞留过 12h 必报 breach，不卡在 level=1', async (t) => {
+  const env = await setup(t, { authorize: false })
+  const user = env.user('u0')
+  let oldest: bigint | null = null
+  let failHist = false
+  const proxyUrl = await proxied(t, env, async (body) => {
+    if (!['eth_getBalance', 'eth_getTransactionCount'].includes(body.method)) return
+    const at = await heightOf(env.chain, body.params?.[1])
+    if (at === null) return
+    const head = await env.chain.getBlockNumber()
+    if (failHist && at < head) return { error: { code: -32002, message: 'resource unavailable' } }
+    if (oldest !== null && at < oldest) return { error: { code: -32000, message: 'missing trie node (pruned)' } }
+  })
+  const watchdog = new SlaWatchdog(connect(proxyUrl), {
+    addresses: [user], assets: [{ asset: 'native', symbol: 'ETH', threshold: parseEther('0.03') }],
+  }, join(env.paths.dir, 'wd-r45-03a.db'))
+  t.after(() => watchdog.close())
+
+  await env.send(user.address, parseEther('0.5'))
+  await env.chain.mine({ blocks: 15, interval: 1 })
+  oldest = (await env.chain.getBlockNumber()) - 5n
+  failHist = true
+  // 首次轮询遇瞬态历史错 -> 写入 guessed=1 的初始猜测计时，anchor 仍为空
+  assert.deepEqual(await watchdog.check(), [])
+
+  // 瞬态错恢复，仍为非 archive 裁剪节点：下一轮证实滞留并清除 guessed
+  failHist = false
+  await env.chain.increaseTime({ seconds: 600 })
+  await env.mine(1)
+  assert.deepEqual(await watchdog.check(), [])
+
+  await env.chain.increaseTime({ seconds: 9.5 * 3600 })
+  await env.mine(1)
+  assert.deepEqual(levels(await watchdog.check()), [[0, 'at-risk']])
+
+  await env.chain.increaseTime({ seconds: 3 * 3600 })
+  await env.mine(1)
+  assert.deepEqual(levels(await watchdog.check()), [[0, 'breach']], '连续滞留超过 12h 必须升级 breach，绝不永久卡在 level=1')
+})
+
+test('R45-03（反例 C）：滚动裁剪节点裁剪线前移后，已证实的 since 绝不向后抹除，13.5h 如期报 breach', async (t) => {
+  const env = await setup(t, { authorize: false })
+  const user = env.user('u0')
+  let keep: bigint | null = null
+  let failHist = false
+  const proxyUrl = await proxied(t, env, async (body) => {
+    if (!['eth_getBalance', 'eth_getTransactionCount'].includes(body.method)) return
+    const at = await heightOf(env.chain, body.params?.[1])
+    if (at === null) return
+    const head = await env.chain.getBlockNumber()
+    if (failHist && at < head) return { error: { code: -32002, message: 'resource unavailable' } }
+    if (keep !== null && at < head - keep) return { error: { code: -32000, message: 'missing trie node (pruned)' } }
+  })
+  const dbPath = join(env.paths.dir, 'wd-r45-03c.db')
+  const watchdog = new SlaWatchdog(connect(proxyUrl), {
+    addresses: [user], assets: [{ asset: 'native', symbol: 'ETH', threshold: parseEther('0.03') }],
+  }, dbPath)
+  t.after(() => watchdog.close())
+  const db = new DatabaseSync(dbPath)
+  t.after(() => db.close())
+  const readSince = () => Number(db.prepare('SELECT since FROM watch WHERE idx = 0').get()!.since)
+
+  await env.send(user.address, parseEther('0.5'))
+  await env.chain.mine({ blocks: 10, interval: 1 })
+  keep = 5n
+  failHist = true
+  assert.deepEqual(await watchdog.check(), [])
+
+  // 恢复后在裁剪窗口内证实滞留起点，guessed 归零
+  failHist = false
+  await env.chain.increaseTime({ seconds: 60 })
+  await env.mine(1)
+  assert.deepEqual(await watchdog.check(), [])
+  const confirmedSince = readSince()
+  assert.equal(Number(db.prepare('SELECT guessed FROM watch WHERE idx = 0').get()!.guessed), 0)
+
+  // 滚动裁剪线连续前移越过上次 anchor：已证实的 since 绝不得被向后抹除
+  const raised: [number, string][] = []
+  for (const deltaHours of [4.5, 4.0, 5.0]) {
+    await env.chain.increaseTime({ seconds: Math.round(deltaHours * 3600) })
+    await env.chain.mine({ blocks: 10, interval: 1 })
+    raised.push(...(levels(await watchdog.check()) as [number, string][]))
+    assert.equal(readSince(), confirmedSince, '滚动裁剪后已证实的 since 不得向后漂移')
+  }
+  assert.ok(raised.some(([, level]) => level === 'breach'), `13.5h 后必须如期报出 breach，实际 ${JSON.stringify(raised)}`)
+})
+
+test('R45-04：限页 RPC（上限 20 笔日志）遇 20 个日志洪泛区块不永久卡死游标；停机滞留 13h 后转出必告警，第二批新资金滞留 25h 再次告警', async (t) => {
+  const env = await setup(t, { authorize: false })
+  const { abi, runtime } = compileSolidity(`pragma solidity ^0.8.20;
+contract FloodToken {
+    mapping(address => uint256) public balanceOf;
+    event Transfer(address indexed from, address indexed to, uint256 value);
+    function mint(address to, uint256 v) external { balanceOf[to] += v; emit Transfer(address(0), to, v); }
+    function transfer(address to, uint256 v) external returns (bool) {
+        balanceOf[msg.sender] -= v; balanceOf[to] += v; emit Transfer(msg.sender, to, v); return true;
+    }
+    function spam(address who, uint256 n) external { for (uint256 i; i < n; i++) emit Transfer(who, who, 0); }
+}`, 'FloodToken')
+  await env.chain.setCode({ address: env.usd, bytecode: runtime })
+  const user = env.user('u0')
+  await env.send(user.address, parseEther('0.1'))
+  await env.chain.impersonateAccount({ address: user.address })
+
+  let logCalls = 0
+  const proxyUrl = await proxied(t, env, async (body) => {
+    if (body.method !== 'eth_getLogs') return
+    logCalls++
+    const logs = await env.chain.request({ method: 'eth_getLogs', params: body.params } as never) as unknown[]
+    return logs.length > 20 ? { error: { code: -32005, message: 'query returned more than 20 results' } } : { result: logs }
+  })
+  const dbPath = join(env.paths.dir, 'wd-r45-04.db')
+  const watchdog = new SlaWatchdog(connect(proxyUrl), {
+    addresses: [user], assets: [{ asset: env.usd, symbol: 'mUSD', threshold: USD('100') }],
+  }, dbPath)
+  t.after(() => watchdog.close())
+
+  // 场景 1：第一批入账 -> 停机期间累积 20 个超限日志洪泛区块，滞留 13h 后转出
+  await env.call(env.usd, 'mint', [user.address, USD('200')], 0n, abi)
+  assert.deepEqual(await watchdog.check(), [])
+  for (let i = 0; i < 20; i++) {
+    await env.chain.increaseTime({ seconds: 1800 })
+    await env.call(env.usd, 'spam', [user.address, 25n], 0n, abi)
+  }
+  await env.chain.increaseTime({ seconds: 3 * 3600 })
+  await env.wait(await env.chain.sendTransaction({
+    account: user.address, to: env.usd, gas: 100_000n,
+    data: encodeFunctionData({ abi: erc20Abi, functionName: 'transfer', args: [env.cold.address, USD('200')] }),
+  }))
+  await env.mine(1)
+  const headAfterExit = Number(await env.chain.getBlockNumber())
+
+  logCalls = 0
+  const alerts1 = await watchdog.check()
+  assert.ok(alerts1.length >= 1, '场景 1：停机 13h 后转出叠加 20 块日志洪泛必须发出告警，绝不 0 告警')
+  assert.ok(logCalls < 120, `日志查询次数应当有界（O(1)），实际 ${logCalls}`)
+  const db = new DatabaseSync(dbPath)
+  t.after(() => db.close())
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM watch').get()!.n, 0, '资金已转出，推进游标后必须清除旧 watch 与 level')
+  assert.equal(Number(db.prepare('SELECT block FROM anchor WHERE idx = 0').get()!.block), headAfterExit, '游标必须推进到 head，不得永久卡死')
+
+  // 场景 2：转出后第二批新资金再滞留 9.5h 与 25h -> 必再次发出 at-risk 与 breach 告警（不卡在旧 level=1）
+  await env.call(env.usd, 'mint', [user.address, USD('200')], 0n, abi)
+  await env.chain.increaseTime({ seconds: 9.5 * 3600 })
+  await env.mine(1)
+  assert.deepEqual(levels(await watchdog.check()), [[0, 'at-risk']], '场景 2：旧 watch 与 level 已清除，第二批滞留 9.5h 必重新发出 at-risk')
+  await env.chain.increaseTime({ seconds: 15.5 * 3600 })
+  await env.mine(1)
+  assert.deepEqual(levels(await watchdog.check()), [[0, 'breach']], '场景 2：第二批新资金滞留 25h 必须升级发出 breach 告警')
+})

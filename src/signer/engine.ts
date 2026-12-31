@@ -465,7 +465,7 @@ export class SignerEngine {
       ? { ...existing, ...reserved, signedAt: now }
       : {
           ...plan.basis, id: p.id, method, index: p.index, asset: p.asset, amount, sender, nonce,
-          status: 'open', ...reserved, signedAt: now, openedAt: now,
+          status: 'open', settledHash: null, ...reserved, signedAt: now, openedAt: now,
         }
     crashpoint('signer:before-persist')
     this.#store.recordSignature(operation, {

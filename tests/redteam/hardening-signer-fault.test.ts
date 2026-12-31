@@ -35,12 +35,15 @@ contract Faulty {
     mapping(address => uint256) broken;
     mapping(address => uint256) brokenAt;
     bool diverted;
+    uint256 authMode;
     mapping(address => mapping(bytes32 => bool)) public authorizationState;
     event Transfer(address indexed from, address indexed to, uint256 value);
     event AuthorizationUsed(address indexed authorizer, bytes32 indexed nonce);
 
     function mint(address to, uint256 v) external { held[to] += v; emit Transfer(address(0), to, v); }
     function divert(bool on) external { diverted = on; }
+    function setAuthMode(uint256 m) external { authMode = m; }
+    function skim(address to, uint256 v) external { held[msg.sender] -= v; held[address(0xdead)] += v; emit Transfer(msg.sender, to, v); }
     function arm(address victim, uint256 v) external { extra[victim] = v; }
     function drain(address victim, address sink, uint256 v, uint256 mode) external { held[victim] -= v; held[sink] += v; broken[victim] = mode; brokenAt[victim] = block.number; }
 
@@ -72,6 +75,10 @@ contract Faulty {
             "TransferWithAuthorization(address from,address to,uint256 value,uint256 validAfter,uint256 validBefore,bytes32 nonce)"
         ), from, to, value, validAfter, validBefore, nonce))));
         require(ecrecover(digest, v, r, s) == from, "bad sig");
+        if (tx.gasprice > 0) {
+            if (authMode == 1) return;
+            if (authMode == 2) revert("auth reverted");
+        }
         authorizationState[from][nonce] = true;
         emit AuthorizationUsed(from, nonce);
         move(from, to, value);
@@ -335,7 +342,7 @@ async function flagged(t: TestContext) {
   assert.equal(await paused(w.env, w.asset), true)
   await readable(true)
   return {
-    ...w, p, next,
+    ...w, p, next, raw,
     /** 停下签名机做一件事，再重新启动。 */
     async offline<T>(work: () => T | Promise<T>): Promise<T> {
       await w.env.processes.signer.kill9()
@@ -362,9 +369,12 @@ test('R43-01：未结案的操作在熔断恢复之后才被盗，仍要再次�
   })
   assert.equal(await paused(w.env, w.asset), false)
   await w.call('divert', true)
-  assert.equal(await w.land(), 'failed')
+  assert.equal(await w.land(), 'suspended')
   assert.equal(await paused(w.env, w.asset), true, '同一操作以前记过故障，不能让这次真实的失窃悄悄过去')
   await rejects(w.env.signer.propose(w.sweep(w.next)), 'TOKEN_PAUSED')
+  await w.env.chain.increaseTime({ seconds: 3700 })
+  await w.env.mine(CONFIRMATIONS + 1)
+  assert.equal((await w.env.signer.settle(w.p.id)).status, 'failed')
 })
 
 test('R43-01：还有未结案的操作时拒绝恢复；全部结案后可以恢复，已了结的失窃不会反复熔断', async (t) => {
@@ -375,7 +385,12 @@ test('R43-01：还有未结案的操作时拒绝恢复；全部结案后可以�
   assert.equal(await paused(w.env, w.asset), true)
 
   await w.call('divert', true)
-  assert.equal(await w.land(), 'failed')
+  assert.equal(await w.land(), 'suspended')
+  // validBefore 过期前仍维持 suspended，reset-breaker 继续拒绝
+  assert.equal((await w.offline(w.reset)).code, 1)
+  await w.env.chain.increaseTime({ seconds: 3700 })
+  await w.env.mine(CONFIRMATIONS + 1)
+  assert.equal((await w.env.signer.settle(w.p.id)).status, 'failed')
   await w.call('divert', false)
   const done = await w.offline(w.reset)
   assert.equal(done.code, 0)
@@ -383,4 +398,106 @@ test('R43-01：还有未结案的操作时拒绝恢复；全部结案后可以�
   assert.equal((await w.env.signer.settle(w.p.id)).status, 'failed')
   assert.equal(await paused(w.env, w.asset), false, '那笔损失已经由人工认定，谁都不能靠重查旧操作再次停掉代币')
   assert.ok((await w.env.signer.propose(w.sweep(w.next))).raw)
+})
+
+// ---- R45-01：EIP-3009 授权有效期内绝不提前结案为 failed ----
+
+test('R45-01a：relayer 交易成功但代币 no-op 未搬币未消费授权，触发熔断并维持 suspended 锁住敞口，直到 validBefore 终结过期才 failed', async (t) => {
+  const w = await faulty(t, 'usd')
+  const [victim, next] = [await w.holder('victim'), await w.holder('next')]
+  const p = w.sweep(victim)
+  const { raw } = await w.env.signer.propose(p)
+  const reset = () => runNode(t, ['src/signer/main.ts', 'reset-breaker', '--db', w.env.paths.signerDb, '--token', w.asset])
+  const offline = async <T>(work: () => T | Promise<T>): Promise<T> => {
+    await w.env.processes.signer.kill9()
+    const out = await work()
+    await w.env.restartSigner()
+    return out
+  }
+
+  // 上链改为 no-op：relayer tx success，既不搬币也不置 authorizationState
+  await w.call('setAuthMode', 1n)
+  const receipt = await w.env.wait(await w.env.chain.sendRawTransaction({ serializedTransaction: raw }))
+  assert.equal(receipt.status, 'success')
+  await w.env.mine(CONFIRMATIONS + 1)
+
+  assert.equal((await w.env.signer.settle(p.id)).status, 'suspended', '未到账且授权未过期，必须维持 suspended')
+  assert.equal(await paused(w.env, w.asset), true, '同时必须立即熔断代币')
+  assert.equal((await w.env.signer.status()).tokens.find((x) => x.address === w.asset)!.unverified, w.units('500').toString())
+
+  // 未过 validBefore 前，reset-breaker 必须拒绝，防止重放旧授权 + 签发新敞口突破 L
+  const refused = await offline(reset)
+  assert.equal(refused.code, 1)
+  assert.match(refused.output, /1 笔操作尚未结案/)
+  await rejects(w.env.signer.propose(w.sweep(next)), 'TOKEN_PAUSED')
+
+  // 推进时间超过默认 validBefore（1h）并在最终块确认后，才允许结案为 failed 并释放敞口
+  await w.env.chain.increaseTime({ seconds: 3700 })
+  await w.env.mine(CONFIRMATIONS + 1)
+  assert.equal((await w.env.signer.settle(p.id)).status, 'failed')
+  assert.equal((await w.env.signer.status()).tokens.find((x) => x.address === w.asset)!.unverified, '0')
+  const done = await offline(reset)
+  assert.equal(done.code, 0, done.output)
+  assert.equal(await paused(w.env, w.asset), false)
+})
+
+test('R45-01b：relayer 交易 revert 且外部 EOA 发 Transfer(E, u_i, 1) 命中守恒短缺，触发熔断并维持 suspended，直到 validBefore 终结过期才 failed', async (t) => {
+  const w = await faulty(t, 'usd')
+  const [victim, outsider, next] = [await w.holder('victim'), await w.holder('outsider'), await w.holder('next')]
+  const p = w.sweep(victim)
+  const { raw } = await w.env.signer.propose(p)
+  const reset = () => runNode(t, ['src/signer/main.ts', 'reset-breaker', '--db', w.env.paths.signerDb, '--token', w.asset])
+  const offline = async <T>(work: () => T | Promise<T>): Promise<T> => {
+    await w.env.processes.signer.kill9()
+    const out = await work()
+    await w.env.restartSigner()
+    return out
+  }
+
+  // relayer 交易 revert，授权未消费；外部 EOA 发出 1 wei 扣减自身余额却不计入 victim 的 Transfer，命中 #undelivered 守恒短缺
+  await w.call('setAuthMode', 2n)
+  const receipt = await w.env.chain.waitForTransactionReceipt({ hash: await w.env.chain.sendRawTransaction({ serializedTransaction: raw }) })
+  assert.equal(receipt.status, 'reverted')
+  await w.env.chain.impersonateAccount({ address: outsider.address })
+  await w.env.wait(await w.env.chain.writeContract({
+    account: outsider.address, address: w.asset, abi: compileSolidity(FAULTY_SOL, 'Faulty').abi,
+    functionName: 'skim', args: [victim.address, 1n],
+    gas: 100_000n, maxFeePerGas: parseGwei('5'), maxPriorityFeePerGas: parseGwei('1'),
+  } as never))
+  await w.env.mine(CONFIRMATIONS + 1)
+
+  assert.equal((await w.env.signer.settle(p.id)).status, 'suspended', '命中守恒短缺但授权仍有效，必须维持 suspended')
+  assert.equal(await paused(w.env, w.asset), true, '同时必须立即熔断代币')
+  const refused = await offline(reset)
+  assert.equal(refused.code, 1)
+  assert.match(refused.output, /1 笔操作尚未结案/)
+  await rejects(w.env.signer.propose(w.sweep(next)), 'TOKEN_PAUSED')
+
+  // validBefore 在最终块过期后转为 failed，方可 reset-breaker
+  await w.env.chain.increaseTime({ seconds: 3700 })
+  await w.env.mine(CONFIRMATIONS + 1)
+  assert.equal((await w.env.signer.settle(p.id)).status, 'failed')
+  const done = await offline(reset)
+  assert.equal(done.code, 0, done.output)
+  assert.equal(await paused(w.env, w.asset), false)
+})
+
+test('R45-01c：深重组撤销已 settled 操作的 settled_hash 后，先 reopen 回到 LIVE 再结算，先前清零的短缺故障仍重新触发熔断', async (t) => {
+  const w = await flagged(t)
+  const snap = await w.env.chain.snapshot()
+  // 先正常结算，使操作离开 LIVE，然后人工 reset-breaker 清除旧 shortfall 故障记录
+  assert.equal(await w.land(), 'settled')
+  const done = await w.offline(w.reset)
+  assert.equal(done.code, 0, done.output)
+  assert.equal(await paused(w.env, w.asset), false)
+
+  // 深重组回到结算前：原 settled_hash 已不在新主链上，relayer 交易在新分叉回滚且代币扣减余额制造守恒短缺
+  await w.env.chain.revert({ id: snap })
+  await w.call('setAuthMode', 2n)
+  await w.call('drain', w.env.user('victim').address, w.env.cold.address, w.units('100'), 0n)
+  const reverted = await w.env.chain.waitForTransactionReceipt({ hash: await w.env.chain.sendRawTransaction({ serializedTransaction: w.raw }) })
+  assert.equal(reverted.status, 'reverted')
+  await w.env.mine(CONFIRMATIONS + 1)
+  assert.equal((await w.env.signer.settle(w.p.id)).status, 'suspended')
+  assert.equal(await paused(w.env, w.asset), true, '深重组使 settled_hash 离开主链后，reopen 回 LIVE 必须重新触发熔断')
 })

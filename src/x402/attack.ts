@@ -62,7 +62,7 @@ export async function startObserver(hooks: ObserverHooks) {
     try {
       const header = req.headers[HEADERS.signature]
       if (typeof header === 'string' && (await hooks.onPayment?.(paymentPayloadSchema.parse(decodeHeader(header)))) === false) return void res.destroy()
-      const upstream = await fetch(local(hooks.upstream()) + req.url, { headers: typeof header === 'string' ? { [HEADERS.signature]: header } : {} })
+      const upstream = await fetch(local(hooks.upstream()) + req.url, { redirect: 'error', headers: typeof header === 'string' ? { [HEADERS.signature]: header } : {} })
       const headers: Record<string, string> = {}
       for (const name of Object.values(HEADERS)) {
         const value = upstream.headers.get(name)
@@ -78,7 +78,7 @@ export async function startObserver(hooks: ObserverHooks) {
 /** 抢在 facilitator 之前自行提交别人的授权。攻击者只需付 gas。 */
 export async function preempt(rpcUrl: string, attacker: LocalAccount, asset: Address, payment: PaymentPayload): Promise<Hash> {
   const client = connect(local(rpcUrl))
-  const wallet = createWalletClient({ account: attacker, chain: client.chain, transport: http(rpcUrl) })
+  const wallet = createWalletClient({ account: attacker, chain: client.chain, transport: http(rpcUrl, { fetchOptions: { redirect: 'error' } }) })
   const hash = await wallet.writeContract({ ...settleCall(asset, payment), gas: 150_000n })
   await client.waitForTransactionReceipt({ hash, pollingInterval: 20 })
   return hash

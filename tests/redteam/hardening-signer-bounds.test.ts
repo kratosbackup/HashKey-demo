@@ -70,7 +70,7 @@ test('CRIT-1：EIP-3009 relayer 交易回滚后僵尸授权在 validBefore 前�
   await env.mine(CONFIRMATIONS + 1)
 
   const settled = await env.signer.settle(p0.id)
-  assert.equal(settled.status, 'failed')
+  assert.equal(settled.status, 'suspended')
   assert.equal((await env.signer.status()).tokens.find((x) => x.address === evilUsd)!.paused, true, '短缺必须立即熔断代币')
   await rejects(
     env.signer.propose({ ...p0, id: randomUUID(), index: u1.index, amount: parseUnits('100', 6).toString() }),
@@ -78,6 +78,9 @@ test('CRIT-1：EIP-3009 relayer 交易回滚后僵尸授权在 validBefore 前�
     '熔断后不得再签任何新授权，总短缺严控在 maxUnverified 内',
   )
   assert.equal(await env.tokenBalance(evilUsd, attacker.address), parseUnits('500', 6))
+  await env.chain.increaseTime({ seconds: 3700 })
+  await env.mine(CONFIRMATIONS + 1)
+  assert.equal((await env.signer.settle(p0.id)).status, 'failed')
 })
 
 test('CRIT-1b：EIP-3009 relayer 回滚且无人执行时，越过 validBefore 后安全结案为 failed 并释放敞口', async (t) => {
@@ -189,8 +192,11 @@ test('CRIT-2 + HIGH-1：Multicall 批次打包多笔 EIP-3009 时健康代币不
   await envB.chain.sendRawTransaction({ serializedTransaction: s1.raw }).catch(() => {})
   await envB.mine(CONFIRMATIONS + 2)
 
-  assert.equal((await envB.signer.settle(p0.id)).status, 'failed', '同交易短缺必须在首次结算时即被发现')
+  assert.equal((await envB.signer.settle(p0.id)).status, 'suspended', '同交易短缺在有效期内须触发熔断并维持 suspended 锁住敞口')
   assert.equal((await envB.signer.status()).tokens.find((x) => x.address === evilUsd)!.paused, true, '必须立刻熔断')
+  await envB.chain.increaseTime({ seconds: 3700 })
+  await envB.mine(CONFIRMATIONS + 1)
+  assert.equal((await envB.signer.settle(p0.id)).status, 'failed')
 })
 
 test('R2-CRIT-1：恶意 EIP-3009 代币静默盗币（不置 authorizationState 且不发事件），无论是延迟过期还是单地址重复都立刻熔断', async (t) => {
@@ -1323,12 +1329,15 @@ contract TrapColdBlockEip3009R17 {
     await world.mine(CONFIRMATIONS + 1)
 
     const res0 = await env.signer.settle(p0.id)
-    assert.equal(res0.status, 'failed')
+    assert.equal(res0.status, 'suspended')
     assert.equal((await env.signer.status()).tokens.find((x) => x.address === env.usd)!.paused, true, '首笔即须熔断，绝不抛 INTERNAL')
     await assert.rejects(
       env.signer.propose({ ...p0, id: randomUUID(), index: 1 }),
       (e: unknown) => e instanceof Rejection && e.code === 'TOKEN_PAUSED',
     )
+    await env.chain.increaseTime({ seconds: 3700 })
+    await world.mine(CONFIRMATIONS + 1)
+    assert.equal((await env.signer.settle(p0.id)).status, 'failed')
   })
 })
 
@@ -1632,6 +1641,9 @@ contract PendingAuthUsedDrainR19 {
     const cancel = await env.signer.propose({ ...p0, attempt: 1, maxFeePerGas: parseGwei('6').toString(), maxPriorityFeePerGas: parseGwei('2').toString() })
     await broadcast(world, cancel.raw)
     await world.mine(CONFIRMATIONS + 2)
+    assert.equal((await env.signer.settle(p0.id)).status, 'suspended')
+    await env.chain.increaseTime({ seconds: 3700 })
+    await world.mine(CONFIRMATIONS + 1)
     assert.equal((await env.signer.settle(p0.id)).status, 'failed')
   })
 
@@ -1844,12 +1856,15 @@ contract StealthSplitUSD {
     await env.mine(CONFIRMATIONS + 2)
     await env.chain.setAutomine(true)
 
-    // RT27-02：mined <= op.nonce 时立即触发 shortfall 永久熔断，同时保持 pending 锁住 relayer nonce；消费 relayer nonce 后结案 failed
+    // RT27-02 + R45-01：mined <= op.nonce 时立即触发 shortfall 永久熔断，同时保持 pending 锁住 relayer nonce；消费 relayer nonce 后在有效期内维持 suspended，validBefore 过期后结案 failed
     assert.equal((await env.signer.settle(liveA.id)).status, 'pending')
     assert.equal((await env.signer.status()).tokens[0]!.paused, true, '首轮即须永久熔断恶意代币')
     await env.chain.sendRawTransaction({ serializedTransaction: slA.raw }).catch(() => {})
     await env.mine(CONFIRMATIONS + 2)
-    assert.equal((await env.signer.settle(liveA.id)).status, 'failed', '消费 relayer nonce 后须检出到账短缺 350 < 500 结案 failed')
+    assert.equal((await env.signer.settle(liveA.id)).status, 'suspended', '消费 relayer nonce 后有效期内维持 suspended 锁住敞口')
+    await env.chain.increaseTime({ seconds: 3700 })
+    await env.mine(CONFIRMATIONS + 1)
+    assert.equal((await env.signer.settle(liveA.id)).status, 'failed', 'validBefore 终结过期后结案 failed')
   })
 
   await t.test('(b) PoC 1B：100% 诚实 MockUSD 共享 authNonce（过期 300 + 活跃 100 + 同块他址 100），精准结算且绝不误熔断', async (t) => {
@@ -2309,9 +2324,12 @@ contract R27SplitViewUSD {
   await env.mine(CONFIRMATIONS)
 
   const settled = await env.signer.settle(opId)
-  assert.equal(settled.status, 'failed')
+  assert.equal(settled.status, 'suspended')
   const st = await env.signer.status()
   assert.equal(st.tokens.find((tk) => tk.address === evil)?.paused, true, 'final 与 latest 视差首轮即须 shortfall 永久熔断代币')
+  await env.chain.increaseTime({ seconds: 3700 })
+  await env.mine(CONFIRMATIONS + 1)
+  assert.equal((await env.signer.settle(opId)).status, 'failed')
 })
 
 test('R27-BYPASS-1（HIGH）：#arrived() 核查同代币 LIVE EIP-3009 状态跳变与余额扣减，封死外部 EOA 无日志兄弟单绕过', async (t) => {
@@ -2408,9 +2426,12 @@ contract R27Stealth3009 {
   await env.chain.setAutomine(true)
   await env.mine(CONFIRMATIONS + 1)
 
-  assert.equal((await env.signer.settle(p0.id)).status, 'failed')
+  assert.equal((await env.signer.settle(p0.id)).status, 'suspended')
   const st = await env.signer.status()
   assert.equal(st.tokens.find((tk) => tk.address === evil)?.paused, true, '外部 EOA 无日志兄弟 EIP-3009 首轮即须触发 TOKEN_PAUSED')
+  await env.chain.increaseTime({ seconds: 3700 })
+  await env.mine(CONFIRMATIONS + 1)
+  assert.equal((await env.signer.settle(p0.id)).status, 'failed')
 })
 
 test('R27-RT03（HIGH）：冷钱包出金归零（SSTORE 0 -> nonzero）不触发诚实 ERC-20 / EIP-3009 OOG 误熔断', async (t) => {
@@ -2618,7 +2639,7 @@ contract EvilConsolidationUSD {
   await env.mine(CONFIRMATIONS + 1)
 
   const res0 = await env.signer.settle(id0)
-  assert.equal(res0.status, 'failed', '伪造 Transfer 日志不得抬高 outflow 掩盖盗币')
+  assert.equal(res0.status, 'suspended', '伪造 Transfer 日志不得抬高 outflow 掩盖盗币；有效期内维持 suspended')
   assert.equal((await env.signer.status()).tokens.find((tk) => tk.address === env.usd)?.paused, true, '首轮即须永久熔断 TOKEN_PAUSED')
   await assert.rejects(
     env.signer.propose({
@@ -2627,6 +2648,9 @@ contract EvilConsolidationUSD {
     }),
     (e: unknown) => e instanceof Rejection && e.code === 'TOKEN_PAUSED',
   )
+  await env.chain.increaseTime({ seconds: 3700 })
+  await env.mine(CONFIRMATIONS + 1)
+  assert.equal((await env.signer.settle(id0)).status, 'failed')
 })
 
 test('R28-F2（HIGH）：#arrived() uncountedLive 完整单块守恒——诚实代币重组不误熔断，同块新充值掩护无日志兄弟授权立即熔断', async (t) => {
@@ -2747,8 +2771,11 @@ contract EvilMaskUSD {
     })
     await env.mine(CONFIRMATIONS + 1)
 
-    assert.equal((await env.signer.settle(vid)).status, 'failed', '同块新充值不得掩护无日志兄弟授权扣减')
+    assert.equal((await env.signer.settle(vid)).status, 'suspended', '同块新充值不得掩护无日志兄弟授权扣减；有效期内维持 suspended')
     assert.equal((await env.signer.status()).tokens.find((tk) => tk.address === env.usd)?.paused, true)
+    await env.chain.increaseTime({ seconds: 3700 })
+    await env.mine(CONFIRMATIONS + 1)
+    assert.equal((await env.signer.settle(vid)).status, 'failed')
   })
 })
 
@@ -2879,8 +2906,11 @@ contract EvilZeroTransferUSD {
   await env.mine(CONFIRMATIONS)
 
   const res = await env.signer.settle(id)
-  assert.equal(res.status, 'failed', 'selfCancel (relayer, 0n) 绝不可在 #matchArrival 中被匹配为 settled(received=0)')
+  assert.equal(res.status, 'suspended', 'selfCancel (relayer, 0n) 绝不可在 #matchArrival 中被匹配为 settled(received=0)；有效期内维持 suspended')
   assert.equal((await env.signer.status()).tokens.find((tk) => tk.address === env.usd)?.paused, true)
+  await env.chain.increaseTime({ seconds: 3700 })
+  await env.mine(CONFIRMATIONS + 1)
+  assert.equal((await env.signer.settle(id)).status, 'failed')
 })
 
 // ---- R29：逐笔状态核对 ----
@@ -2964,10 +2994,13 @@ test('R29-F1：冷地址同块转出只扣 1 wei 却伪造 500 日志，首笔�
   const robbed = await lab.sweep(victim.index, amount)
   await lab.sameBlock(await lab.callFrom(env.cold, lab.transfer(treasury, amount)), robbed.raw)
   assert.equal(await env.tokenBalance(env.usd, lab.sink), amount - 1n, '攻击确实发生')
-  assert.equal((await env.signer.settle(robbed.id)).status, 'failed')
+  assert.equal((await env.signer.settle(robbed.id)).status, 'suspended')
   assert.equal(await lab.paused(), true)
   const next = await lab.funded('next', amount)
   await rejects(lab.sweep(next.index, amount), 'TOKEN_PAUSED')
+  await env.chain.increaseTime({ seconds: 3700 })
+  await env.mine(CONFIRMATIONS + 1)
+  assert.equal((await env.signer.settle(robbed.id)).status, 'failed')
 })
 
 test('R29-F2：无日志充值配合无日志的兄弟授权掩盖盗窃，首笔即刻熔断', async (t) => {
@@ -2991,8 +3024,11 @@ test('R29-F2：无日志充值配合无日志的兄弟授权掩盖盗窃，首�
   )
   assert.equal(await env.tokenBalance(env.usd, lab.sink), amount, '攻击确实发生')
   assert.equal(await env.tokenBalance(env.usd, mask.address), amount, '掩护地址余额看不出变化')
-  assert.equal((await env.signer.settle(robbed.id)).status, 'failed')
+  assert.equal((await env.signer.settle(robbed.id)).status, 'suspended')
   assert.equal(await lab.paused(), true)
+  await env.chain.increaseTime({ seconds: 3700 })
+  await env.mine(CONFIRMATIONS + 1)
+  assert.equal((await env.signer.settle(robbed.id)).status, 'failed')
 })
 
 test('R29-F2（诚实侧）：同一地址两笔归集遇 5 块重组后只有一笔重新上链，诚实 MockUSD 正常结算且不熔断', async (t) => {
@@ -3037,8 +3073,11 @@ test('R29-F5 / RT29-02：兄弟操作的自取消签名不能解释同块到账�
   await env.mine(CONFIRMATIONS)
 
   assert.equal(await env.tokenBalance(env.usd, lab.sink), amount, '攻击确实发生')
-  assert.equal((await env.signer.settle(robbed.id)).status, 'failed')
+  assert.equal((await env.signer.settle(robbed.id)).status, 'suspended')
   assert.equal(await lab.paused(), true)
+  await env.chain.increaseTime({ seconds: 3700 })
+  await env.mine(CONFIRMATIONS + 1)
+  assert.equal((await env.signer.settle(robbed.id)).status, 'failed')
 })
 
 test('R29-F4：终结高度上余额不可读时拒绝签发；签发后重组退回那一块，结算不抛 INTERNAL 而是立即熔断', async (t) => {
@@ -3132,14 +3171,20 @@ test('R29：节点无法重放历史区块时，无争议的区块照常结算�
     replayable = false
     const result = await env.signer.settle(op.id)
     replayable = true
-    return result.status
+    return { id: op.id, status: result.status }
   }
-  assert.equal(await settleWith('alone'), 'settled')
-  assert.equal(await settleWith('unrelated', () => lab.callFrom(lab.outsider, '0x', lab.outsider.address)), 'settled')
+  assert.equal((await settleWith('alone')).status, 'settled')
+  assert.equal((await settleWith('unrelated', () => lab.callFrom(lab.outsider, '0x', lab.outsider.address))).status, 'settled')
   assert.equal(await lab.paused(), false)
   await lab.act('mint', env.cold.address, amount)
-  assert.equal(await settleWith('contested', () => lab.callFrom(env.cold, lab.transfer(lab.outsider.address, amount))), 'failed')
+  const contested = await settleWith('contested', () => lab.callFrom(env.cold, lab.transfer(lab.outsider.address, amount)))
+  assert.equal(contested.status, 'suspended')
   assert.equal(await lab.paused(), true)
+  await env.chain.increaseTime({ seconds: 3700 })
+  await env.mine(CONFIRMATIONS + 1)
+  replayable = false
+  assert.equal((await env.signer.settle(contested.id)).status, 'failed')
+  replayable = true
 })
 
 // ---- R30 ----
@@ -3172,8 +3217,11 @@ test('R30-F1A：同一笔付往旧冷地址的到账不能抵给两份兄弟授�
   assert.equal(batch!.status, 'success')
   await lab.sameBlock(...ops.map((o) => o.raw))
   assert.equal(await env.tokenBalance(env.usd, lab.sink), amount, '攻击确实发生')
-  assert.equal((await env.signer.settle(robbed.id)).status, 'failed')
+  assert.equal((await env.signer.settle(robbed.id)).status, 'suspended')
   assert.equal(await lab.paused(), true)
+  await env.chain.increaseTime({ seconds: 3700 })
+  await env.mine(CONFIRMATIONS + 1)
+  assert.equal((await env.signer.settle(robbed.id)).status, 'failed')
 })
 
 test('R30-F1B：已过期并结案的兄弟授权只要在同一笔交易里被执行就计入应收，不能掩护盗窃', async (t) => {
@@ -3195,8 +3243,11 @@ test('R30-F1B：已过期并结案的兄弟授权只要在同一笔交易里被�
   assert.equal(batch!.status, 'success')
   await lab.sameBlock(robbed.raw)
   assert.equal(await env.tokenBalance(env.usd, lab.sink), amount, '攻击确实发生')
-  assert.equal((await env.signer.settle(robbed.id)).status, 'failed')
+  assert.equal((await env.signer.settle(robbed.id)).status, 'suspended')
   assert.equal(await lab.paused(), true)
+  await env.chain.increaseTime({ seconds: 3700 })
+  await env.mine(CONFIRMATIONS + 1)
+  assert.equal((await env.signer.settle(robbed.id)).status, 'failed')
 })
 
 for (const { label, contested, gasLimit, burn } of [
@@ -3247,8 +3298,11 @@ test('R30：代币在余额查询里烧光 gas，也不能让重放失效、退�
   )
   assert.equal(await env.tokenBalance(env.usd, lab.sink), amount, '攻击确实发生')
   assert.equal(await env.tokenBalance(env.usd, env.cold.address), amount, '冷地址只收到掩护的那一笔')
-  assert.equal((await env.signer.settle(robbed.id)).status, 'failed')
+  assert.equal((await env.signer.settle(robbed.id)).status, 'suspended')
   assert.equal(await lab.paused(), true)
+  await env.chain.increaseTime({ seconds: 3700 })
+  await env.mine(CONFIRMATIONS + 1)
+  assert.equal((await env.signer.settle(robbed.id)).status, 'failed')
 })
 
 test('R30-F3（敞口）：深重组让在途总量超限后，同额替换与同 nonce 覆写仍可签出，新增敞口照旧拒绝', async (t) => {
