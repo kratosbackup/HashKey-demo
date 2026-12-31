@@ -352,7 +352,8 @@ test('R41-W1：日志一直查不了、连计时都没建起来，资金仍在�
   await w.idle(8)
   assert.deepEqual(brief(await wd.check(), w.env.usd), [])
   await w.idle(9.5)
-  assert.deepEqual(brief(await wd.check(), w.env.usd), [['at-risk', 10]])
+  // 8 小时那一轮亲眼读到了资金，确知的起点就是那一刻：at-risk 按最早的可能（上次核对）告警，滞留时长按确知的起点报
+  assert.deepEqual(brief(await wd.check(), w.env.usd), [['at-risk', 2]])
   await w.idle(12.5)
   assert.deepEqual(brief(await wd.check(), w.env.usd), [], '证实不了的不谎称违约，也不重复告警')
   down = false

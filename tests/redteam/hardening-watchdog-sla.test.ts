@@ -1011,3 +1011,206 @@ contract FloodToken {
   await env.mine(1)
   assert.deepEqual(levels(await watchdog.check()), [[0, 'breach']], '场景 2：第二批新资金滞留 25h 必须升级发出 breach 告警')
 })
+
+// ---- R47：日志洪泛、无日志离场与读不出余额 ----
+
+/** 谁都能替任何地址发起零额 transferFrom：一块 25 条付给它自己的日志，转入与转出两头的查询都超过限页节点 20 条的上限。 */
+const SPAMMER_SOL = `pragma solidity ^0.8.20;
+interface Token { function transferFrom(address from, address to, uint256 value) external returns (bool); }
+contract Spammer {
+    function flood(address token, address victim) external { for (uint256 i; i < 25; i++) Token(token).transferFrom(victim, victim, 0); }
+}`
+
+/** 负向 rebase 不留日志，其余是标准 ERC-20。 */
+const REBASE_SOL = `pragma solidity ^0.8.20;
+contract Rebase {
+    uint256 multiplier = 1e18;
+    mapping(address => uint256) shares;
+    mapping(address => mapping(address => uint256)) public allowance;
+    event Transfer(address indexed from, address indexed to, uint256 value);
+    function balanceOf(address a) public view returns (uint256) { return shares[a] * multiplier / 1e18; }
+    function mint(address to, uint256 v) external { shares[to] += v * 1e18 / multiplier; emit Transfer(address(0), to, v); }
+    function rebase(uint256 n, uint256 d) external { multiplier = multiplier * n / d; }
+    function transfer(address to, uint256 v) external returns (bool) { return move(msg.sender, to, v); }
+    function transferFrom(address from, address to, uint256 v) external returns (bool) { allowance[from][msg.sender] -= v; return move(from, to, v); }
+    function move(address from, address to, uint256 v) internal returns (bool) {
+        uint256 s = v * 1e18 / multiplier;
+        shares[from] -= s;
+        shares[to] += s;
+        emit Transfer(from, to, v);
+        return true;
+    }
+}`
+
+/**
+ * 一个账户、一种资产的 R47 场景：限页节点一次日志查询超过 20 条就拒绝（Alchemy 的报法，viem 不重试），
+ * pruned 之前的状态已被裁剪。at(h) 让下一个区块落在 t0 之后 h 小时。
+ */
+async function r47(t: TestContext, { asset, threshold }: { asset?: 'rebase'; threshold: bigint }) {
+  const env = await setup(t, { authorize: false })
+  const deploy = async (source: string, name: string) => {
+    const { abi, bytecode } = compileSolidity(source, name)
+    return { abi, address: (await env.wait(await env.chain.deployContract({ abi, bytecode } as never))).contractAddress! }
+  }
+  const spammer = await deploy(SPAMMER_SOL, 'Spammer')
+  const token = asset === 'rebase' ? await deploy(REBASE_SOL, 'Rebase') : { abi: tokenAbi, address: env.usd }
+  const user = env.user('u0')
+  await env.send(user.address, parseEther('0.2'))
+  await env.chain.impersonateAccount({ address: user.address })
+  const s = { pruned: null as (() => Promise<bigint | null>) | null }
+  const url = await proxied(t, env, async (body) => {
+    if (body.method === 'eth_getLogs') {
+      const logs = await env.chain.request({ method: 'eth_getLogs', params: body.params } as never) as unknown[]
+      return logs.length > 20 ? { error: { code: -32602, message: 'Log response size exceeded' } } : { result: logs }
+    }
+    const oldest = await s.pruned?.()
+    if (oldest != null && ['eth_call', 'eth_getCode'].includes(body.method)) {
+      const height = await heightOf(env.chain, body.params?.[1])
+      if (height !== null && height < oldest) return { error: { code: -32000, message: 'missing trie node (pruned)' } }
+    }
+  })
+  const watchdog = new SlaWatchdog(connect(url), {
+    addresses: [user], assets: [{ asset: token.address, symbol: 'TKN', threshold }],
+  }, join(env.paths.dir, 'wd-r47.db'))
+  t.after(() => watchdog.close())
+  const t0 = Number((await env.chain.getBlock()).timestamp) + 60
+  const at = (hours: number) => env.chain.setNextBlockTimestamp({ timestamp: BigInt(t0 + Math.round(hours * 3600)) })
+  const call = (fn: string, ...args: unknown[]) => env.call(token.address, fn, args, 0n, token.abi)
+  return {
+    env, s, watchdog, at, call,
+    /** h 小时起每 10 秒一块，共 n 块零额转出日志。 */
+    async flood(hours: number, n = 17) {
+      for (let i = 0; i < n; i++) {
+        await env.chain.setNextBlockTimestamp({ timestamp: BigInt(t0 + Math.round(hours * 3600) + i * 10) })
+        await env.call(spammer.address, 'flood', [token.address, user.address], 0n, spammer.abi)
+      }
+    },
+    async mint(hours: number, amount: bigint) {
+      await at(hours)
+      await call('mint', user.address, amount)
+    },
+    async send(hours: number, amount: bigint) {
+      await at(hours)
+      await env.wait(await env.chain.sendTransaction({
+        account: user.address, to: token.address, gas: 100_000n,
+        data: encodeFunctionData({ abi: erc20Abi, functionName: 'transfer', args: [env.cold.address, amount] }),
+      }))
+    },
+    async poll(hours: number) {
+      await at(hours)
+      await env.mine(1)
+      return levels(await watchdog.check())
+    },
+  }
+}
+
+for (const leaves of [14.5, 15.1]) {
+  test(`R47-02（R46-L3-CE1${leaves < 15 ? 'a' : 'b'}）：已报过警的一段被浅重组改写，一轮里又先后有两段读不到，第二批资金滞留 13 小时${leaves < 15 ? '后离开' : '仍未离开'}，照样告警`, async (t) => {
+    const w = await r47(t, { threshold: USD('100') })
+    let oldest: bigint | null = null
+    w.s.pruned = async () => oldest
+    const fork = await w.env.chain.snapshot()
+    await w.mint(0, USD('200'))
+    await w.flood(0, 1)
+    oldest = await w.env.chain.getBlockNumber()
+    assert.deepEqual(levels(await w.watchdog.check()), [[0, 'at-risk']], '前提：起点读不到，建档即按无法证实告警，计时恰在上次核对的时刻')
+
+    await w.env.chain.revert({ id: fork })
+    await w.mint(0, USD('200'))
+    await w.flood(1 / 3600, 1)
+    await w.send(1, USD('200'))
+    await w.mint(1.5, USD('200'))
+    if (leaves < 15) await w.send(leaves, USD('200'))
+    await w.at(14.6)
+    await w.env.mine(1)
+    oldest = await w.env.chain.getBlockNumber()
+    await w.flood(14.7)
+    const raised = await w.poll(15)
+    if (leaves > 15) {
+      await w.send(leaves, USD('200'))
+      raised.push(...await w.poll(15.2))
+    }
+    assert.ok(raised.length > 0, '第二批资金滞留 13 小时，前一次读不到时另算的结论不能被后一次改回去')
+  })
+}
+
+for (const after of ['离开', '一直不走，每 10 小时再灌一次'] as const) {
+  test(`R47-03（R46-L3-CE2${after === '离开' ? 'a' : ''}）：archive 节点上前 12.6 小时已逐块核清，尾部 17 块零额日志洪泛造出的盲区抹不掉已证实的违约；资金随后${after}`, async (t) => {
+    const w = await r47(t, { threshold: USD('100') })
+    await w.mint(0, USD('200'))
+    assert.deepEqual(levels(await w.watchdog.check()), [])
+    assert.deepEqual(await w.poll(9.5), [[0, 'at-risk']])
+    await w.flood(12.6)
+    const raised = await w.poll(13)
+    assert.deepEqual(raised.filter(([, level]) => level === 'breach'), [[0, 'breach']], '盲区之前已证实滞留 12.6 小时')
+    if (after === '离开') {
+      await w.send(13.1, USD('200'))
+      raised.push(...await w.poll(13.2))
+    } else {
+      for (const hours of [23, 33, 36]) {
+        await w.flood(hours - 0.4)
+        raised.push(...await w.poll(hours))
+      }
+    }
+    assert.equal(raised.filter(([, level]) => level === 'breach').length, 1, '违约恰好报一次')
+  })
+}
+
+for (const cause of ['日志洪泛', '节点裁剪'] as const) {
+  test(`R47-04（R46-L3-CE3${cause === '日志洪泛' ? 'a' : 'b'}）：${cause}让起点只剩最早的可能，13 小时后负向 rebase 不留日志就离开，照样告警`, async (t) => {
+    const w = await r47(t, { asset: 'rebase', threshold: parseEther('100') })
+    await w.mint(0, parseEther('200'))
+    assert.deepEqual(levels(await w.watchdog.check()), [])
+    if (cause === '日志洪泛') await w.flood(8)
+    else {
+      // 静默的小幅 rebase 让日志推算与上次读到的余额对不上，那一笔转出所在的状态又已被裁剪
+      await w.at(7.5)
+      await w.call('rebase', 99n, 100n)
+      await w.send(7.6, 1n)
+      await w.env.mine(10)
+      w.s.pruned = async () => (await w.env.chain.getBlockNumber()) - 2n
+    }
+    assert.deepEqual(await w.poll(8.1), [], '前提：不到告警线')
+    await w.at(13)
+    await w.call('rebase', 1n, 4n)
+    assert.notDeepEqual(await w.poll(13.1), [], '资金滞留了 13 小时，只是起点证实不了')
+  })
+}
+
+test('R47-05（R46-L3-CE4）：首次核对时亲眼读到资金、只是日志一时查不了，此后余额永远读不出来，仍从看到的那一刻起算，12 小时升级违约（INV-12）', async (t) => {
+  const env = await setup(t, { authorize: false })
+  const user = env.user('u0')
+  await env.call(env.plain, 'mint', [user.address, PLAIN('200')])
+  let down = true
+  const url = await proxied(t, env, async (body) => (down && body.method === 'eth_getLogs' ? { error: { code: -32002, message: 'resource unavailable' } } : undefined))
+  const watchdog = new SlaWatchdog(connect(url), {
+    addresses: [user], assets: [{ asset: env.plain, symbol: 'PLAIN', threshold: PLAIN('100') }],
+  }, join(env.paths.dir, 'wd-r47-05.db'))
+  t.after(() => watchdog.close())
+  assert.deepEqual(await watchdog.check(), [])
+  down = false
+  await env.chain.increaseTime({ seconds: 1800 })
+  await env.call(env.plain, 'setMode', [Mode.BalanceReverts])
+  const after = async (hours: number) => {
+    await env.chain.increaseTime({ seconds: hours * 3600 })
+    await env.mine(1)
+    return levels(await watchdog.check())
+  }
+  assert.deepEqual(await after(9), [[0, 'at-risk']])
+  assert.deepEqual(await after(3.5), [[0, 'breach']])
+})
+
+test('R47-05：旧版状态库补上 guessed 列时，起点恰与 notBefore 相同的计时只可能是猜测，按猜测迁移，不会对空地址误报违约', async (t) => {
+  const env = await setup(t, { authorize: false })
+  const path = join(env.paths.dir, 'wd-r44.db')
+  const old = new DatabaseSync(path)
+  old.exec(`CREATE TABLE watch (
+    idx INTEGER NOT NULL, asset TEXT NOT NULL, since INTEGER NOT NULL, level INTEGER NOT NULL DEFAULT 0, pruned INTEGER NOT NULL DEFAULT 0, not_before INTEGER, PRIMARY KEY (idx, asset)
+  ) STRICT`)
+  old.prepare('INSERT INTO watch VALUES (0, ?, 100, 1, 1, 100), (1, ?, 200, 1, 1, 150), (2, ?, 300, 1, 0, 300)').run(env.plain, env.plain, env.plain)
+  old.close()
+  new SlaWatchdog(connect(env.rpcUrl), { addresses: [], assets: [] }, path).close()
+  const migrated = new DatabaseSync(path, { readOnly: true })
+  t.after(() => migrated.close())
+  assert.deepEqual(migrated.prepare('SELECT idx, guessed FROM watch ORDER BY idx').all().map((r) => [r.idx, r.guessed]), [[0, 1], [1, 0], [2, 0]])
+})

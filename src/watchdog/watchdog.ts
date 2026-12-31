@@ -58,8 +58,11 @@ interface Head { number: number; at: number }
  */
 interface Stay { since: number; pruned: boolean; notBefore?: number | undefined; guessed?: boolean | undefined }
 type Row = Stay & { level: number }
-/** 有资金转出的区块。certain 为 false 表示它或它之前有过转出，但那时的余额读不出来，不知道剩下的够不够 T。 */
-interface Exit { block: number; certain: boolean }
+/**
+ * 有资金转出的区块。certain 为 false 表示它或它之前有过转出，但那时的余额读不出来，不知道剩下的够不够 T：
+ * 说不清的只是 [blindFrom, block]，此前的已逐块核清。
+ */
+interface Exit { block: number; certain: boolean; blindFrom?: number }
 
 /** 节点没有应答，而不是答说这样查不行：-32005 既可能是限流，也可能是跨度或结果数超限，按后者减半重查。 */
 const unanswered = (err: unknown): boolean =>
@@ -98,7 +101,11 @@ export class SlaWatchdog {
       this.#db.run('ALTER TABLE watch ADD COLUMN pruned INTEGER NOT NULL DEFAULT 0')
     }
     if (!cols.includes('not_before')) this.#db.run('ALTER TABLE watch ADD COLUMN not_before INTEGER')
-    if (!cols.includes('guessed')) this.#db.run('ALTER TABLE watch ADD COLUMN guessed INTEGER NOT NULL DEFAULT 0')
+    if (!cols.includes('guessed')) {
+      // 旧版本只有猜测的计时才会让起点恰与 notBefore 相同
+      this.#db.run('ALTER TABLE watch ADD COLUMN guessed INTEGER NOT NULL DEFAULT 0')
+      this.#db.run('UPDATE watch SET guessed = 1 WHERE pruned = 1 AND not_before = since')
+    }
     const anchorCols = this.#db.all('PRAGMA table_info(anchor)').map((r) => String(r.name))
     if (!anchorCols.includes('nonce')) this.#db.run('ALTER TABLE anchor ADD COLUMN nonce INTEGER')
     if (!anchorCols.includes('balance')) this.#db.run('ALTER TABLE anchor ADD COLUMN balance TEXT')
@@ -127,7 +134,7 @@ export class SlaWatchdog {
         return
       }
       // 余额读不出来时沿用原计时；从没计过时的，也当作资金可能在：代币可能借此躲过告警
-      if (balance === null) return void this.#overdue(account, head, alerts, true)
+      if (balance === null) return void this.#overdue(account, head, alerts, 'guessed')
       try {
         const nonce = asset === 'native' ? await this.#nonceAt(address, head.number) : null
         const row = this.#row(account)
@@ -149,7 +156,7 @@ export class SlaWatchdog {
           { index, asset, symbol, head: head.number },
         )
         // 资金此刻仍在，就按原计时照常告警：宁可误报，不能因为历史一直读不到而漏报
-        if (balance >= account.threshold) this.#overdue(account, head, alerts, true)
+        if (balance >= account.threshold) this.#overdue(account, head, alerts, 'observed')
       }
     })
     if (unexpected.length > 0) throw unexpected[0]
@@ -184,7 +191,7 @@ export class SlaWatchdog {
     let stay: Stay | null = null
     let earliest: number | null = null
     let clear: number | null = null
-    const ended: { stay: Stay; until: number; certain?: boolean }[] = []
+    const ended: { stay: Stay; until: number; certain?: boolean; reported?: number }[] = []
     /** 已报过警的那一段到上次核对为止，此后的另算；上次核对恰在它的起点上时，两段的起点数值相同，不能靠比对起点来区分。 */
     let renewed = false
     /**
@@ -193,10 +200,12 @@ export class SlaWatchdog {
      * past 为 null 表示连最早可能从何时算起都不知道，按无法证实告警。返回那个区块。
      */
     const resume = async (from: number, was: Stay | null): Promise<number> => {
-      renewed = was !== null && anchorRow !== undefined && row !== null && row.level > 0 && was.since === row.since
+      // 一轮里可能先后有几段读不到：只要有一次跨过已报过警的那一段，就一直另算，后一次不能把它改回去
+      const split = was !== null && anchorRow !== undefined && row !== null && row.level > 0 && was.since === row.since
+      if (split) renewed = true
       const seen = await this.#firstReadable(from, head.number, async (n) => (await this.#balanceAt(account, n)) !== null)
       const known = await this.#timeOf(seen)
-      const past = renewed ? { since: Number(anchorRow!.at), pruned: false } : was ?? { since: known, pruned: true, notBefore: undefined }
+      const past = split ? { since: Number(anchorRow!.at), pruned: false } : was ?? { since: known, pruned: true, notBefore: undefined }
       const rest = await this.#balanceAt(account, seen)
       if (rest === null) throw new Unreadable()
       const left = rest < account.threshold
@@ -274,8 +283,13 @@ export class SlaWatchdog {
       const found = earliest === null ? await this.#origin(account, hi) : await this.#start(account, earliest, hi)
       return found.pruned && clear !== null ? { ...found, notBefore: clear } : found
     }
-    for (const { block: exit, certain } of await this.#exits(account, floor, head.number, { before: anchor?.nonce ?? null, after: nonce })) {
+    for (const { block: exit, certain, blindFrom = floor } of await this.#exits(account, floor, head.number, { before: anchor?.nonce ?? null, after: nonce })) {
       if (!certain) {
+        // 盲区之前已逐块核清的一段照常结算：谁都能用日志洪泛造出盲区，但抹不掉此前已证实的滞留
+        if (blindFrom > floor && ((await this.#balanceAt(account, blindFrom - 1)) ?? 0n) >= account.threshold) {
+          stay ??= await begin(blindFrom - 1)
+          ended.push({ stay, until: await this.#timeOf(blindFrom - 1), reported: row?.since === stay.since ? row.level : 0 })
+        }
         await resume(exit, stay ?? (clear === null ? null : { since: clear, pruned: false }))
         continue
       }
@@ -293,12 +307,17 @@ export class SlaWatchdog {
     else {
       // 余额已不足 T，却没有对应的转出：代币没有留下日志（如负向 rebase），或历史读不到
       const silent = stay ?? (ended.length === 0 && clear === null ? timed : null)
-      if (silent && head.at - silent.since >= SLA_WARN_HOURS * 3600) ended.push(await this.#silentExit(account, silent, anchor?.number ?? null, head))
+      const due = (at: number | undefined) => at === undefined || head.at - at >= SLA_WARN_HOURS * 3600
+      if (silent && (due(silent.since) || (silent.pruned && due(silent.notBefore)))) ended.push(await this.#silentExit(account, silent, anchor?.number ?? null, head))
       stay = null
     }
 
     const known = renewed ? null : row
-    for (const { stay: past, until, certain } of ended) this.#judge(account, past, until, known?.since === past.since ? known.level : 0, alerts, certain)
+    // 同一段可能分几次结算（盲区之前已证实的部分，与盲区本身），已报过的级别不再重复
+    const levels = new Map(known ? [[known.since, known.level]] : [])
+    for (const { stay: past, until, certain, reported } of ended) {
+      levels.set(past.since, this.#judge(account, past, until, reported ?? levels.get(past.since) ?? 0, alerts, certain))
+    }
     if (!stay) return null
     // 起点改按能证实的时刻重算的，at-risk 不再重复，违约仍要另报：资金可能离开后又滞留了这么久
     const reported = known?.since === stay.since ? known.level : known && known.since === stay.notBefore ? Math.min(known.level, 1) : 0
@@ -323,15 +342,17 @@ export class SlaWatchdog {
 
   /**
    * 只按已记录的起点（无法证实的，at-risk 按最早的可能）判断是否超时，不核对历史。
-   * present 表示资金此刻确实在，或无从排除：连计时都没有的，从上次核对（从未核对过则从现在）起算一个最早的可能，一直读不到也终究会告警。
+   * 连计时都没有时，seen 说明资金此刻在不在，起点都不早于上次核对（从未核对过则为现在）：
+   * observed 是刚亲眼读到不低于 T，从现在起确知已在滞留，此后余额再读不出来也照常升级违约（INV-12）；
+   * guessed 是余额读不出来、无从排除，只能从上次核对起算一个最早的可能，一直读不到也终究会告警，但证实不了违约。
    */
-  #overdue(account: Account, head: Head, alerts: SlaAlert[], present = false): void {
+  #overdue(account: Account, head: Head, alerts: SlaAlert[], seen?: 'observed' | 'guessed'): void {
     const stored = this.#row(account)
     let row = stored
-    if (!row && present) {
+    if (!row && seen) {
       const anchor = this.#db.get('SELECT at FROM anchor WHERE idx = ? AND asset = ?', account.index, account.asset)
       const since = Number(anchor?.at ?? head.at)
-      row = { since, pruned: true, notBefore: since, guessed: true, level: 0 }
+      row = seen === 'observed' ? { since: head.at, pruned: true, notBefore: since, level: 0 } : { since, pruned: true, notBefore: since, guessed: true, level: 0 }
     }
     if (!row) return
     this.#store(account, stored, { ...row, level: this.#judge(account, row, head.at, row.level, alerts) })
@@ -394,7 +415,7 @@ export class SlaWatchdog {
     const blindFrom = unreadable !== undefined ? lo : unseen?.from
     const blindTo = unreadable !== undefined ? Math.max(unreadable, unseen?.to ?? unreadable) : unseen?.to
     if (blindFrom === undefined || blindTo === undefined) return exits
-    return [...exits.filter((e) => e.block < blindFrom), { block: blindTo, certain: false }, ...exits.filter((e) => e.block > blindTo)]
+    return [...exits.filter((e) => e.block < blindFrom), { block: blindTo, blindFrom, certain: false }, ...exits.filter((e) => e.block > blindTo)]
   }
 
   /**

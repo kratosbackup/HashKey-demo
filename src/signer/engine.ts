@@ -4,6 +4,7 @@ import {
   keccak256,
   parseSignature,
   stringToHex,
+  TransactionReceiptNotFoundError,
   type Address,
   type Hash,
   type Hex,
@@ -49,7 +50,7 @@ import { Flows } from './flows.ts'
 import type { Keystore } from './keystore.ts'
 import { tokenValue, type Policy, type TokenPolicy } from './policy.ts'
 import { Settler } from './settlement.ts'
-import type { FaultKind, Operation, Signature, SignerStore } from './store.ts'
+import { isLive, type FaultKind, type Operation, type Signature, type SignerStore } from './store.ts'
 import { authorizationUsed, sameAddress, TokenFault } from './token.ts'
 import { X402Guard } from './x402-guard.ts'
 
@@ -465,7 +466,7 @@ export class SignerEngine {
       ? { ...existing, ...reserved, signedAt: now }
       : {
           ...plan.basis, id: p.id, method, index: p.index, asset: p.asset, amount, sender, nonce,
-          status: 'open', settledHash: null, ...reserved, signedAt: now, openedAt: now,
+          status: 'open', settledHash: null, settledBlockHash: null, ...reserved, signedAt: now, openedAt: now, concludedAt: null,
         }
     crashpoint('signer:before-persist')
     this.#store.recordSignature(operation, {
@@ -739,13 +740,35 @@ export class SignerEngine {
   }
 
   /**
-   * 上一次的授权只要在当前主链上还没用掉，就复用同一个授权 nonce，不管它当时是失败还是已结算：
-   * 旧授权可能仍在有效期内且已被他人看到（失败重试，或结算后被重组回滚），复用才能保证新旧两份在链上互斥。
+   * 同一地址同一代币任一时刻至多一个未证实的授权 nonce。只信本地账本与链上的真实变化，不信代币自报的 authorizationState：
+   * - 还有未结案的操作（含 suspended），就复用它的 nonce，新旧两份在链上互斥；代币说它已用掉，也要核实到它确实把钱交到了冷地址，才另签一个。
+   * - 已结算、结算交易仍在原区块上的，nonce 就已用掉，代币改口说没用过也不复用；结算交易已被重组移走的，等同未结案。
+   * - 只有已失败的（授权早已过期），才在链上确认没用掉时复用：旧授权可能已被他人看到。
    */
   async #authorizationNonce(chain: Client, token: TokenPolicy, from: Address, p: Proposal): Promise<Hex> {
-    const previous = this.#store.lastRelay(p.index, p.asset)
-    if (previous && !(await this.#authorizationTaken(chain, previous, token, from))) return previous.authNonce!
+    const last = this.#store.lastRelay(p.index, p.asset)
+    const live = this.#store.liveOperations().filter((o) => o.index === p.index && o.asset === p.asset && o.authNonce !== null)
+    for (const nonce of new Set([...live.map((o) => o.authNonce!), ...(last ? [last.authNonce!] : [])])) {
+      const shared = this.#store.operationsByAuthNonce(p.asset, nonce)
+      const settled = shared.filter((o) => o.status === 'settled')
+      if ((await Promise.all(settled.map((o) => this.#landed(o)))).includes(true)) continue
+      if (settled.length > 0) return nonce
+      const pending = shared.filter(isLive)
+      const taken = await this.#authorizationTaken(chain, pending[0] ?? last!, token, from)
+      if (!taken) return nonce
+      if (pending.length > 0 && !(await Promise.all(pending.map((o) => this.#settler.delivered(o)))).includes(true)) return nonce
+    }
     return keccak256(stringToHex(`${this.#deployment}:${token.address}:${from}:${p.id}`))
+  }
+
+  /** 已结算操作的交易是否仍在原来的区块上成功执行。 */
+  async #landed({ settledHash, settledBlockHash }: Operation): Promise<boolean> {
+    if (!settledHash) return true
+    const receipt = await this.#client.getTransactionReceipt({ hash: settledHash }).catch((err: unknown) => {
+      if (err instanceof TransactionReceiptNotFoundError) return null
+      throw err
+    })
+    return receipt?.status === 'success' && (settledBlockHash === null || receipt.blockHash === settledBlockHash)
   }
 
   /** 预演并估算 gas；预演失败就不签名。收款冷地址余额非零时额外预留 25,000，覆盖它上链前归零后的 SSTORE 0 -> nonzero。 */

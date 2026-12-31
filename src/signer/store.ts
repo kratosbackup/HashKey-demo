@@ -22,7 +22,8 @@ CREATE TABLE IF NOT EXISTS operations (
   top_up TEXT NOT NULL,
   budget TEXT NOT NULL,
   settled_hash TEXT,
-  signed_at INTEGER NOT NULL
+  signed_at INTEGER NOT NULL,
+  settled_block_hash TEXT
 ) STRICT;
 DROP INDEX IF EXISTS operations_open_index;
 CREATE UNIQUE INDEX IF NOT EXISTS operations_open_slot ON operations (idx, (method = 'gas.topUp')) WHERE status = 'open';
@@ -88,6 +89,7 @@ CREATE TABLE IF NOT EXISTS x402_suspended (resource TEXT PRIMARY KEY, at INTEGER
 
 /** 仍可能上链的状态：无论多久以前签名，都一直占用预算与敞口。 */
 const LIVE = `('open', 'reorged', 'suspended')`
+export const isLive = ({ status }: Pick<Operation, 'status'>): boolean => status === 'open' || status === 'reorged' || status === 'suspended'
 
 export type FaultKind = 'simulation' | 'revert' | 'shortfall'
 
@@ -110,6 +112,8 @@ export interface Operation {
   finalBalance: bigint | null
   status: 'open' | 'settled' | 'failed' | 'suspended' | 'reorged'
   settledHash: Hash | null
+  /** 结算交易所在的区块：同一笔交易被重组到另一个区块时，那里的代币状态未必相同，必须重新核对；旧库为 null。 */
+  settledBlockHash: Hash | null
   /** 转给充值地址的 gas（仅 gas.topUp）。 */
   topUp: bigint
   /** 计入 relayer 日预算的最坏支出。结算后也不下调：交易可能被重组后重新上链。 */
@@ -118,6 +122,8 @@ export interface Operation {
   signedAt: number
   /** 首次签名的时间，冷却期按它计算。 */
   openedAt: number
+  /** 最近一次从未决变为有结论的时间，与 openedAt 同一个时钟；从未有过结论为 null。 */
+  concludedAt: number | null
   /** 充值地址自付手续费的最坏值，取全部 attempt 的最大值；relayer 付费的操作为 0。 */
   fee: bigint
   /** 签名时充值地址的链上资产基准余额（用于核查 EIP-3009 未置 authorizationState 的静默盗币）。 */
@@ -161,6 +167,7 @@ export class SignerStore extends Database {
     for (const [name, type] of [['start_block_hash', 'TEXT'], ['start_final_block', 'INTEGER'], ['final_balance', 'TEXT']] as const) {
       if (!cols.includes(name)) this.run(`ALTER TABLE guard_operations ADD COLUMN ${name} ${type}`)
     }
+    if (!this.all('PRAGMA table_info(operations)').some((r) => r.name === 'settled_block_hash')) this.run('ALTER TABLE operations ADD COLUMN settled_block_hash TEXT')
   }
 
   authorizations(): Authorization[] {
@@ -409,8 +416,8 @@ export class SignerStore extends Database {
     })
   }
 
-  /** at 只在从未决变为有结论时记录：反复查询不会延长预算占用。 */
-  conclude(id: string, status: Exclude<Operation['status'], 'open' | 'reorged'>, settledHash: Hash | null, at: number): void {
+  /** at 只在从未决变为有结论时记录：反复查询不会延长预算占用。settled 是结算所依据的交易及其区块。 */
+  conclude(id: string, status: Exclude<Operation['status'], 'open' | 'reorged'>, settled: { hash: Hash; blockHash: Hash } | null, at: number): void {
     this.transaction(() => {
       if (status !== 'suspended') {
         this.run(
@@ -419,7 +426,7 @@ export class SignerStore extends Database {
           at, id, id,
         )
       }
-      this.run('UPDATE operations SET status = ?, settled_hash = ? WHERE id = ?', status, settledHash, id)
+      this.run('UPDATE operations SET status = ?, settled_hash = ?, settled_block_hash = ? WHERE id = ?', status, settled?.hash ?? null, settled?.blockHash ?? null, id)
     })
   }
 
@@ -436,10 +443,10 @@ export class SignerStore extends Database {
       const indexConflict = this.all(`SELECT method FROM operations WHERE status = 'open' AND id <> ? AND idx = ?`, op.id, op.index)
         .some((other) => conflicts(op.method, other.method as Method))
       if (!nonceConflict && !indexConflict) {
-        this.run(`UPDATE operations SET status = 'open', settled_hash = NULL WHERE id = ?`, op.id)
+        this.run(`UPDATE operations SET status = 'open', settled_hash = NULL, settled_block_hash = NULL WHERE id = ?`, op.id)
         return true
       }
-      this.run(`UPDATE operations SET status = 'reorged', settled_hash = NULL WHERE id = ?`, op.id)
+      this.run(`UPDATE operations SET status = 'reorged', settled_hash = NULL, settled_block_hash = NULL WHERE id = ?`, op.id)
       return false
     })
   }
@@ -454,7 +461,7 @@ export class SignerStore extends Database {
   }
 }
 
-const SELECT = `SELECT o.*, g.fee, g.opened_at, g.source_balance, g.start_block_hash, g.start_final_block, g.final_balance
+const SELECT = `SELECT o.*, g.fee, g.opened_at, g.concluded_at, g.source_balance, g.start_block_hash, g.start_final_block, g.final_balance
   FROM operations o LEFT JOIN guard_operations g ON g.operation_id = o.id`
 
 function toOperation(r: Row): Operation {
@@ -473,10 +480,12 @@ function toOperation(r: Row): Operation {
     finalBalance: r.final_balance == null ? null : BigInt(r.final_balance),
     status: r.status as Operation['status'],
     settledHash: (r.settled_hash as Hash | null) ?? null,
+    settledBlockHash: (r.settled_block_hash as Hash | null | undefined) ?? null,
     topUp: BigInt(r.top_up!),
     budget: BigInt(r.budget!),
     signedAt: Number(r.signed_at),
     openedAt: Number(r.opened_at ?? r.signed_at),
+    concludedAt: r.concluded_at == null ? null : Number(r.concluded_at),
     fee: BigInt(r.fee ?? 0),
     sourceBalance: BigInt(r.source_balance ?? 0),
   }

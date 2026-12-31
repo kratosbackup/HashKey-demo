@@ -2,11 +2,12 @@ import assert from 'node:assert/strict'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { test, type TestContext } from 'node:test'
-import { parseEther, parseGwei, parseTransaction, type Abi, type Address, type Hex } from 'viem'
+import { decodeFunctionData, parseEther, parseGwei, parseTransaction, type Abi, type Address, type Hex } from 'viem'
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
 import { Journal } from '../../src/agent/journal.ts'
 import { offline } from '../../src/agent/process.ts'
 import { AgentService } from '../../src/agent/service.ts'
+import { eip3009Abi } from '../../src/shared/chain.ts'
 import type { Method, Proposal } from '../../src/shared/protocol.ts'
 import { isSelfCancelRaw } from '../../src/shared/self-cancel.ts'
 import type { PolicyInput } from '../../src/signer/policy.ts'
@@ -88,10 +89,10 @@ contract Faulty {
 type Token = 'usd' | 'plain'
 const paused = async (env: Env, token: Address) => (await env.signer.status()).tokens.find((x) => x.address === token)!.paused
 
-async function faulty(t: TestContext, token: Token) {
+async function faulty(t: TestContext, token: Token, [source, name] = [FAULTY_SOL, 'Faulty']) {
   const env = await setup(t, { policy: (base) => referencePolicy(base, { guards: { cooldownSeconds: 0, maxProposalsPerHour: 100, clock: 'chain' } }) })
   await env.send(env.relayer, parseEther('5'))
-  const { abi, runtime } = compileSolidity(FAULTY_SOL, 'Faulty')
+  const { abi, runtime } = compileSolidity(source, name)
   const asset = env[token]
   const units = token === 'usd' ? USD : PLAIN
   await env.chain.setCode({ address: asset, bytecode: runtime })
@@ -500,4 +501,160 @@ test('R45-01c：深重组撤销已 settled 操作的 settled_hash 后，先 reop
   await w.env.mine(CONFIRMATIONS + 1)
   assert.equal((await w.env.signer.settle(w.p.id)).status, 'suspended')
   assert.equal(await paused(w.env, w.asset), true, '深重组使 settled_hash 离开主链后，reopen 回 LIVE 必须重新触发熔断')
+})
+
+// ---- R47-01：授权 nonce 只信本地账本，不信代币自报的 authorizationState ----
+
+/**
+ * 签名、有效期与单次使用都如实校验（A6），authorizationState 却由测试随意指定，与是否真的用过无关。
+ * mode 1 让链上执行一律回滚；steal 让任何人提交一份仍有效的授权，把钱转给自己，不发 AuthorizationUsed。
+ */
+const LIAR_SOL = `
+pragma solidity ^0.8.20;
+contract Liar {
+    string public constant name = "Mock USD";
+    string public constant version = "1";
+    mapping(address => uint256) public balanceOf;
+    mapping(address => mapping(bytes32 => bool)) used;
+    mapping(address => mapping(bytes32 => bool)) public authorizationState;
+    uint256 mode;
+    event Transfer(address indexed from, address indexed to, uint256 value);
+    event AuthorizationUsed(address indexed authorizer, bytes32 indexed nonce);
+
+    function mint(address to, uint256 v) external { balanceOf[to] += v; emit Transfer(address(0), to, v); }
+    function setMode(uint256 m) external { mode = m; }
+    function report(address a, bytes32 n, bool u) external { authorizationState[a][n] = u; }
+
+    function DOMAIN_SEPARATOR() public view returns (bytes32) {
+        return keccak256(abi.encode(keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"),
+            keccak256(bytes(name)), keccak256(bytes(version)), block.chainid, address(this)));
+    }
+    function check(address from, address to, uint256 value, uint256 validAfter, uint256 validBefore, bytes32 nonce, uint8 v, bytes32 r, bytes32 s) internal {
+        require(block.timestamp > validAfter && block.timestamp < validBefore && !used[from][nonce], "invalid");
+        bytes32 digest = keccak256(abi.encodePacked("\\x19\\x01", DOMAIN_SEPARATOR(), keccak256(abi.encode(keccak256(
+            "TransferWithAuthorization(address from,address to,uint256 value,uint256 validAfter,uint256 validBefore,bytes32 nonce)"
+        ), from, to, value, validAfter, validBefore, nonce))));
+        require(ecrecover(digest, v, r, s) == from, "bad sig");
+        used[from][nonce] = true;
+        authorizationState[from][nonce] = true;
+    }
+    function move(address from, address to, uint256 v) internal { balanceOf[from] -= v; balanceOf[to] += v; emit Transfer(from, to, v); }
+    function transferWithAuthorization(
+        address from, address to, uint256 value, uint256 validAfter, uint256 validBefore, bytes32 nonce, uint8 v, bytes32 r, bytes32 s
+    ) external {
+        require(tx.gasprice == 0 || mode != 1, "reverted");
+        check(from, to, value, validAfter, validBefore, nonce, v, r, s);
+        emit AuthorizationUsed(from, nonce);
+        move(from, to, value);
+    }
+    function steal(
+        address from, address to, uint256 value, uint256 validAfter, uint256 validBefore, bytes32 nonce, uint8 v, bytes32 r, bytes32 s
+    ) external {
+        check(from, to, value, validAfter, validBefore, nonce, v, r, s);
+        move(from, msg.sender, value);
+    }
+}`
+
+/** 交易里那份授权的全部参数，原样交给 steal。 */
+const authOf = (raw: Hex) => decodeFunctionData({ abi: eip3009Abi, data: parseTransaction(raw).data! }).args
+const relayed = (env: Env, user: User, amount: string, over: Partial<Proposal> = {}) =>
+  propose(env, user, 'erc3009.transferWithAuthorization', { amount: USD(amount).toString(), ...over })
+const unverified = async (env: Env) => (await env.signer.status()).tokens.find((x) => x.address === env.usd)!.unverified
+const reverted = async (env: Env, raw: Hex) => {
+  const receipt = await env.chain.waitForTransactionReceipt({ hash: await env.chain.sendRawTransaction({ serializedTransaction: raw }) })
+  assert.equal(receipt.status, 'reverted')
+  await env.mine(CONFIRMATIONS + 1)
+}
+
+test('R47-01（R46-L2-CRIT-2）：未结案的授权还挂着，代币谎称它已用掉，也只复用同一个 nonce：同一地址至多一份能执行', async (t) => {
+  const w = await faulty(t, 'usd', [LIAR_SOL, 'Liar'])
+  const user = await w.holder('victim')
+  const first = relayed(w.env, user, '250')
+  const a = await w.env.signer.propose(first)
+  await w.call('setMode', 1n)
+  await reverted(w.env, a.raw)
+  assert.equal((await w.env.signer.settle(first.id)).status, 'suspended')
+  await w.call('report', user.address, authOf(a.raw)[5], true)
+
+  const b = await w.env.signer.propose(relayed(w.env, user, '250'))
+  assert.equal(authOf(b.raw)[5], authOf(a.raw)[5], '没有核实到交付，代币自报已用掉不算数，不另签第二份')
+  assert.equal(await unverified(w.env), USD('250').toString(), '共用一个 nonce，链上至多执行一份，敞口只算一份')
+  await w.call('steal', ...authOf(a.raw))
+  await assert.rejects(w.call('steal', ...authOf(b.raw)), '同一个 nonce 只能执行一次')
+  assert.equal(await w.env.tokenBalance(w.asset, user.address), USD('750'), '单币损失不超过敞口')
+})
+
+test('R47-01（R46-L2-CRIT-1）：已结算的授权 nonce 永远当作已用掉，代币改口说没用过也不复用；新授权回滚后锁住敞口直到过期，被盗即熔断', async (t) => {
+  const w = await faulty(t, 'usd', [LIAR_SOL, 'Liar'])
+  const [user, next] = [await w.holder('victim'), await w.holder('next')]
+  const first = relayed(w.env, user, '100')
+  const b = await w.env.signer.propose(first)
+  await w.env.wait(await w.env.chain.sendRawTransaction({ serializedTransaction: b.raw }))
+  await w.env.mine(CONFIRMATIONS + 1)
+  assert.equal((await w.env.signer.settle(first.id)).status, 'settled')
+  await w.call('report', user.address, authOf(b.raw)[5], false)
+
+  const second = relayed(w.env, user, '500')
+  const c = await w.env.signer.propose(second)
+  assert.notEqual(authOf(c.raw)[5], authOf(b.raw)[5], '结算交易仍在主链上，nonce 已经用掉')
+  await w.call('setMode', 1n)
+  await w.call('report', user.address, authOf(b.raw)[5], true)
+  await reverted(w.env, c.raw)
+  assert.equal((await w.env.signer.settle(second.id)).status, 'suspended', '授权仍有效，不能拿旧的结算当作已交付而提前结案')
+  assert.equal(await unverified(w.env), USD('500').toString())
+
+  await w.call('steal', ...authOf(c.raw))
+  await w.env.mine(CONFIRMATIONS + 1)
+  await w.env.signer.settle(second.id)
+  assert.equal(await paused(w.env, w.asset), true)
+  await rejects(w.env.signer.propose(relayed(w.env, next, '500')), 'TOKEN_PAUSED')
+  const lost = USD('1000') - (await w.env.tokenBalance(w.asset, user.address)) - (await w.env.tokenBalance(w.asset, w.env.cold.address))
+  assert.equal(lost, USD('500'), '单币损失恰为敞口上限')
+})
+
+test('R47-01：授权在本操作签发之前就已由一笔已结案的旧操作用掉（签发所依据的分叉被重组），不能当作兄弟操作已交付而提前结案，锁住敞口直到过期', async (t) => {
+  const env = await setup(t, { policy: (base) => referencePolicy(base, { guards: { cooldownSeconds: 0, maxProposalsPerHour: 100, clock: 'chain' } }) })
+  await env.send(env.relayer, parseEther('5'))
+  const user = env.user('u0')
+  await env.call(env.usd, 'mint', [user.address, USD('500')])
+  await env.mine(CONFIRMATIONS + 1)
+  const fork = await env.chain.snapshot()
+  const first = relayed(env, user, '250', bid('3'))
+  const b = await env.signer.propose(first)
+  await env.wait(await env.chain.sendRawTransaction({ serializedTransaction: b.raw }))
+  await env.mine(CONFIRMATIONS + 1)
+  assert.equal((await env.signer.settle(first.id)).status, 'settled')
+
+  // 签名机还不知道：那笔结算连同之后的区块都被重组掉，新分叉更长
+  await env.chain.revert({ id: fork })
+  const again = await env.chain.snapshot()
+  await env.mine(CONFIRMATIONS + 5)
+  const second = relayed(env, user, '250', bid('4'))
+  const c = await env.signer.propose(second)
+  assert.equal(authOf(c.raw)[5], authOf(b.raw)[5], '结算交易已不在主链上，等同未结案：复用它的 nonce')
+  // 又一次重组：旧交易在比 second 签发时更低的高度重新上链
+  await env.chain.revert({ id: again })
+  await env.wait(await env.chain.sendRawTransaction({ serializedTransaction: b.raw }))
+  await env.mine(CONFIRMATIONS + 1)
+  assert.equal((await env.signer.settle(second.id)).status, 'suspended')
+  assert.equal(await unverified(env), USD('250').toString())
+  await env.chain.increaseTime({ seconds: 3700 })
+  await env.mine(CONFIRMATIONS + 1)
+  assert.equal((await env.signer.settle(second.id)).status, 'failed')
+})
+
+test('R47-01：深重组把同一笔结算交易打包进另一个区块、代币在那里改付他处，先重开再核对，已清零的短缺照样复活熔断', async (t) => {
+  const w = await flagged(t)
+  const snap = await w.env.chain.snapshot()
+  assert.equal(await w.land(), 'settled')
+  assert.equal((await w.offline(w.reset)).code, 0)
+  assert.equal(await paused(w.env, w.asset), false)
+
+  await w.env.chain.revert({ id: snap })
+  await w.call('divert', true)
+  const receipt = await w.env.wait(await w.env.chain.sendRawTransaction({ serializedTransaction: w.raw }))
+  assert.equal(receipt.status, 'success', '前提：同一笔交易在新分叉上照样执行成功')
+  await w.env.mine(CONFIRMATIONS + 1)
+  assert.equal((await w.env.signer.settle(w.p.id)).status, 'suspended')
+  assert.equal(await paused(w.env, w.asset), true, '结算交易换了区块，必须重新核对，不能沿用旧结论')
 })

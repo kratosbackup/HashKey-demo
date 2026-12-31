@@ -56,7 +56,7 @@ The `src/shared` modules live there because the online process must never import
 
 EIP-3009 considerations:
 - **Front-running**: Anyone can submit a seen authorization, but `to` is signed so funds only reach the cold wallet. Settlement checks `AuthorizationUsed` and actual cold-wallet inflow immediately for circuit-breaking, but never concludes the operation or releases the relayer nonce / 24h budget until `mined > op.nonce` at finality (either the original relayer tx mines/reverts or a 21,000-gas relayer self-cancel fills the nonce). `receiveWithAuthorization` is not used because it requires `msg.sender == to`, which would require the cold wallet to send online transactions.
-- **Retries & reorgs**: While the previous authorization remains unused on-chain, the signer reuses the same `authNonce` so old and new authorizations are mutually exclusive.
+- **Retries & reorgs**: One address and token have at most one unproven `authNonce` at a time, decided from the signer's own database and verified deliveries, never from the token's self-reported `authorizationState`: a new operation reuses the nonce of an unconcluded one unless that one's delivery is verified on chain, and never reuses the nonce of a settled one whose transaction still sits in its recorded block. An expired failed one's nonce is reused only while unused on-chain.
 - **Why not EIP-2612 `permit`**: `permit` grants a reusable allowance rather than a single directed transfer, enlarging key/signature leak blast radius.
 
 Gas station bounds: top-up amounts are sized to 1.5× the simulated transfer cost (the extra half is clamped to the per-top-up cap) and constrained by per-tx, per-address daily, global daily, gas-limit, and economic caps. Budgets commit atomically with the signature and survive restarts.
@@ -151,7 +151,7 @@ Downstream systems must reverse credits on `orphaned`; production deployments sh
 
 ## 9. Known Limitations
 
-- **Unaudited prototype** locked to local Anvil (`chainId = 31337`, loopback RPC, HTTP redirects refused).
+- **Unaudited prototype** locked to local Anvil (`chainId = 31337`, loopback RPC, HTTP redirects refused, CCIP-Read (EIP-3668) disabled).
 - **Single OS user in demo**: production requires separate OS UIDs or hosts plus KMS/HSM.
 - **Plaintext `0600` key files** and non-zeroizable JS heap memory.
 - **Single signer RPC**: connect the signer to a self-hosted trusted node supporting `eth_simulateV1` and historical state reads.
