@@ -6,7 +6,7 @@
     "jsonl_files": 81,
     "sidecar_text_files": 2,
     "jsonl_records": 24072,
-    "bytes_total": 109522385,
+    "bytes_total": 109202853,
     "core_write_files": 12,
     "verification_files": 69
   },
@@ -67,8 +67,8 @@
       "file": "04-antigravity-part1-fixes-4f97588c.jsonl",
       "format": "antigravity-jsonl",
       "records": 870,
-      "bytes": 3326803,
-      "sha256": "a0c2da646afc815d4afc9fb58555104c2612c8a68f75c3679a40fbcc6bdf0722",
+      "bytes": 3316006,
+      "sha256": "46e1986c2a77c9febd2fcde2c542c9127940e4baa17e0e22e4599c3c45c24cb7",
       "models": [
         "gemini-4-neon-high",
         "gemini-4-neon-medium",
@@ -118,8 +118,8 @@
       "file": "06-antigravity-redteam-d55fbc15.jsonl",
       "format": "antigravity-jsonl",
       "records": 412,
-      "bytes": 1793638,
-      "sha256": "a072781aba543291609fa446d89fbf54ccb09dff7d3a71ab1ebc6da14bc26add",
+      "bytes": 1785578,
+      "sha256": "89e9072ddf02ba4cbb28fff9f273f911ff56920faafe8934be3c7ebb88d4f22b",
       "models": [
         "gemini-4-neon-high",
         "gemini-4-neon-xhigh"
@@ -138,8 +138,8 @@
       "file": "04b-antigravity-r5-r28-fixes-4f97588c-cont.jsonl",
       "format": "antigravity-jsonl",
       "records": 2035,
-      "bytes": 7857416,
-      "sha256": "2d7895398d000906e7b08e9d4cd00ca8120b259203699ba32c3d713a9f9b3465",
+      "bytes": 7829562,
+      "sha256": "53e962408baab397aaf05aa4f3e25a6f81a1730f646d5552c891d17b503fe9bf",
       "models": [
         "gemini-4-neon-high",
         "gemini-4-neon-medium",
@@ -186,8 +186,8 @@
       "file": "06b-antigravity-redteam-r5-r23-d55fbc15-cont.jsonl",
       "format": "antigravity-jsonl",
       "records": 830,
-      "bytes": 4028050,
-      "sha256": "79747ee7f1eccb298c263bada9bf5b3a162887c78306a18a7a733fa9bb00475c",
+      "bytes": 4018600,
+      "sha256": "a195c089e012496a2e3734fd271987cf807e5786a1d7cc7d3f1f5ec01c4c5d99",
       "models": [
         "gemini-4-neon-high",
         "gemini-4-neon-xhigh"
@@ -253,8 +253,8 @@
       "file": "07-claude-r29-r45-ecc468d2-cont.part2.jsonl",
       "format": "claude-code-jsonl",
       "records": 2005,
-      "bytes": 8338218,
-      "sha256": "df9b9617d59980378f18196b5b9dc8c8d56d57cfa79a6cd3695b43b0a5895a68",
+      "bytes": 8338210,
+      "sha256": "2d3d07a06106b40f8de6dad8043b7a01a9073cecbc25ee62ac2e27826eb3fbe2",
       "models": [
         "claude-opus-5-6"
       ],
@@ -276,8 +276,8 @@
       "file": "08-antigravity-r45-0fa59562.jsonl",
       "format": "antigravity-jsonl",
       "records": 263,
-      "bytes": 1255450,
-      "sha256": "47ee84c2b3a6b31d23da56925042095610c16bf741cc5e41a9272d9e7bb8430b",
+      "bytes": 1247790,
+      "sha256": "b3decfce6410c439553acbca2082f8e8fd53892bc20235b60ef12bfaa505f725",
       "models": [
         "gemini-4-neon-xhigh"
       ],
@@ -294,8 +294,8 @@
       "file": "09-antigravity-r47-c874cf63.jsonl",
       "format": "antigravity-jsonl",
       "records": 233,
-      "bytes": 839598,
-      "sha256": "165a159c3d0e1845f58c436d7b811d22496ce68e7b30aed6f369b5d120795c42",
+      "bytes": 834927,
+      "sha256": "01c21c58cf4a0bc149aca67f449cbb62d57bca5777aecb03c3afe05260463601",
       "models": [
         "claude-opus-5-5-high"
       ],
@@ -312,8 +312,8 @@
       "file": "10-codex-math-and-planD/codex-math-proof-audit-01a2c38b.jsonl",
       "format": "codex-rollout-jsonl",
       "records": 1150,
-      "bytes": 4383689,
-      "sha256": "65b1b401f1e00f08b1dcbde1535352b93309b114beadb6d65557f9d9a557f144",
+      "bytes": 4381072,
+      "sha256": "1a699b60acd635062fcfd4affc05f90d13e531981edade89d62fc34231a3e719",
       "models": [
         "gpt-6.3-astra"
       ],
@@ -333,8 +333,8 @@
       "file": "10-codex-math-and-planD/codex-planD-r43-reviewer1-01a2c970-a11e.jsonl",
       "format": "codex-rollout-jsonl",
       "records": 392,
-      "bytes": 1027376,
-      "sha256": "c3a84f1972236481b180f4f40467cc614bb2f4ac16f6ef69def8cdc9b5d7fa45",
+      "bytes": 1026639,
+      "sha256": "364da2226e8ee71928c5d5dc269f3de3dbba5be30cd13fc0f7f3480b9e1b2e48",
       "models": [
         "gpt-6.3-astra"
       ],
@@ -352,8 +352,8 @@
       "file": "10-codex-math-and-planD/codex-planD-r43-reviewer2-01a2c970-a39a.jsonl",
       "format": "codex-rollout-jsonl",
       "records": 131,
-      "bytes": 847161,
-      "sha256": "50b26e5dcaab363023b848f51eecd22084d1a6a8a3ea15c7121988dadbf81acb",
+      "bytes": 846424,
+      "sha256": "e6aa05e0535da1b6ebf68486ff4f562b7bdb3aca8b35c67caa44946155ca2e9c",
       "models": [
         "gpt-6.3-astra"
       ],
@@ -371,8 +371,8 @@
       "file": "10-codex-math-and-planD/codex-planD-r43-reviewer3-01a2c970-a62d.jsonl",
       "format": "codex-rollout-jsonl",
       "records": 104,
-      "bytes": 557185,
-      "sha256": "b4f78c57ff99bc6d021b3a0e676a736b77a2f1ce0c5fe4c96ee5a8fbbdb2dbec",
+      "bytes": 556448,
+      "sha256": "13648f6fb8d66d505f56fc36f930db629182bbddf21a4499eb3e76cf2410ea1f",
       "models": [
         "gpt-6.3-astra"
       ],
@@ -390,8 +390,8 @@
       "file": "10-codex-math-and-planD/codex-planD-r43-retry1-01a2c974-043b.jsonl",
       "format": "codex-rollout-jsonl",
       "records": 167,
-      "bytes": 1031867,
-      "sha256": "5068e6e0fee591104bf4cf7d0bc032104ec8660964db9aa685380fb8353dde14",
+      "bytes": 1031142,
+      "sha256": "085d4ec48e83befa73e2ac547c393f7682d28b3367f82904db36c437e1b72598",
       "models": [
         "gpt-6.1-sol"
       ],
@@ -409,8 +409,8 @@
       "file": "10-codex-math-and-planD/codex-planD-r43-retry2-01a2c974-06da.jsonl",
       "format": "codex-rollout-jsonl",
       "records": 154,
-      "bytes": 838895,
-      "sha256": "9c4a43334a1beb813eb1f90251dd99f0e8424e03c5f910de5505351adfec7d4e",
+      "bytes": 838162,
+      "sha256": "ab1e9142179da1b2015741c2bd2bd8964a785f96b185a215b44cbd22aeb87667",
       "models": [
         "gpt-6.1-sol"
       ],
@@ -468,8 +468,8 @@
       "file": "audits/03-antigravity-redteam-line2-f6935916.jsonl",
       "format": "antigravity-jsonl",
       "records": 146,
-      "bytes": 911267,
-      "sha256": "3f12ae7ef1d1f97a135e0a0ad1624b44160dddcd129fbb2c8ea04b4d2d73d986",
+      "bytes": 910733,
+      "sha256": "e2c8fda7a4636caea22c57201827070c765edd8ed0a631ab31c924a0455e4802",
       "models": [
         "gemini-4-neon-high",
         "gemini-4-neon-xhigh"
@@ -508,8 +508,8 @@
       "file": "audits/05-antigravity-coldstart-review-r23-930465ff.jsonl",
       "format": "antigravity-jsonl",
       "records": 121,
-      "bytes": 933475,
-      "sha256": "190ee47dd6e00c136cf4004ec72a6903bfffb984a93117d840f65f7ff5190826",
+      "bytes": 933057,
+      "sha256": "12c2683088e515ff9e5919a91dd4367b06e05c7913e745af0705669bf1852901",
       "models": [
         "gemini-4-neon-high",
         "gemini-4-neon-xhigh"
@@ -529,8 +529,8 @@
       "file": "audits/06-antigravity-coldstart-review-r24-2eff6355.jsonl",
       "format": "antigravity-jsonl",
       "records": 135,
-      "bytes": 991870,
-      "sha256": "ea067fe42e15c35f4ace99f193492aeb9afe957b5d39de0886a27c01684fc833",
+      "bytes": 991458,
+      "sha256": "24947f8036210890b8ad135718b0eee72cbc4cb203b320284fffb4f37e19b09e",
       "models": [
         "gemini-4-neon-high",
         "gemini-4-neon-xhigh"
@@ -550,8 +550,8 @@
       "file": "audits/07-antigravity-coldstart-review-r25-2e1585fb.jsonl",
       "format": "antigravity-jsonl",
       "records": 175,
-      "bytes": 1112034,
-      "sha256": "a9202829b2a1f2812ea90483dba53d5ffab2a9d89d1f3ab96c7aa118fed6894b",
+      "bytes": 1110271,
+      "sha256": "a0637fa560be47611db6a3bc02473a1ed7e220dceeb47fab4153e0229ccb6ae3",
       "models": [
         "gemini-4-neon-high",
         "gemini-4-neon-xhigh"
@@ -571,8 +571,8 @@
       "file": "audits/08-antigravity-coldstart-review-r26-53560f72.jsonl",
       "format": "antigravity-jsonl",
       "records": 131,
-      "bytes": 1050796,
-      "sha256": "1ece3b2afb94163d85813b4c0eb185938b830f8688f3c605bc4591359545bd92",
+      "bytes": 1050186,
+      "sha256": "38068dbf7fc3b2ba9c667ddb1b4da24582b70e92608def100177636c5a9d7306",
       "models": [
         "gemini-4-neon-high",
         "gemini-4-neon-xhigh"
@@ -592,8 +592,8 @@
       "file": "audits/09-antigravity-coldstart-review-r27-5be29557.jsonl",
       "format": "antigravity-jsonl",
       "records": 189,
-      "bytes": 1180517,
-      "sha256": "0c08478a8d20fda0ee782485dbf1eca40a4faa86000f01da843f4c8545152334",
+      "bytes": 1178547,
+      "sha256": "b706b329dce6fa92bd8723a2e020007cc6da39949a94e4692b8b0590064a7285",
       "models": [
         "gemini-4-neon-high",
         "gemini-4-neon-xhigh"
@@ -613,8 +613,8 @@
       "file": "audits/10-antigravity-coldstart-review-r28-2fe92f9e.jsonl",
       "format": "antigravity-jsonl",
       "records": 151,
-      "bytes": 1027823,
-      "sha256": "89b16eeea8f2c536aac97783d209b0b35c83b0ecd17d3f8b6bf72d1dbe51144b",
+      "bytes": 1027302,
+      "sha256": "1e72f87cc191162e5eff3185b27711db6e11fbfdc127d123b96a976fa49f3c4c",
       "models": [
         "gemini-4-neon-high",
         "gemini-4-neon-xhigh"
@@ -634,8 +634,8 @@
       "file": "audits/11-antigravity-coldstart-review-r29-db01cb81.jsonl",
       "format": "antigravity-jsonl",
       "records": 225,
-      "bytes": 1730903,
-      "sha256": "25cd7062cb2e8a83db6e86c52b9cc22f861db40522a129a722b5bdcbfc3953d9",
+      "bytes": 1730596,
+      "sha256": "089d59cd92502808276ad68fe4043f75b666ebdae96923e70cc12510a7fb763d",
       "models": [
         "gemini-4-neon-high",
         "gemini-4-neon-xhigh"
@@ -655,8 +655,8 @@
       "file": "audits/12-antigravity-coldstart-review-r30-c76d8756.jsonl",
       "format": "antigravity-jsonl",
       "records": 154,
-      "bytes": 1029754,
-      "sha256": "4a3145ffede2d3d09648f948febc71a8ddc5318579e17b0becb01ede05eb7404",
+      "bytes": 1029221,
+      "sha256": "cc03b80cd4563ee2ca0726431cd187dd17f099075eb17671cf5bb0443e37669a",
       "models": [
         "gemini-4-neon-high",
         "gemini-4-neon-xhigh"
@@ -676,8 +676,8 @@
       "file": "audits/13-antigravity-coldstart-review-r31-7483859e.jsonl",
       "format": "antigravity-jsonl",
       "records": 178,
-      "bytes": 1292129,
-      "sha256": "f6bd3d855b0507362ba57b1145e448fc6b486a7a62a873ff86672b246bc455bc",
+      "bytes": 1291600,
+      "sha256": "9b2b8163b2db5f4446d6c230fb4a81a18f1cd67c287550598b17bdb270e9b074",
       "models": [
         "gemini-4-neon-high",
         "gemini-4-neon-xhigh"
@@ -697,8 +697,8 @@
       "file": "audits/14-antigravity-coldstart-review-r32-1f4a4d8c.jsonl",
       "format": "antigravity-jsonl",
       "records": 183,
-      "bytes": 1316914,
-      "sha256": "b042ec42deeb39e6483f65d3a2c1f911b209e4df4eb65438f38c3882054f19dd",
+      "bytes": 1316386,
+      "sha256": "ac965a5060dc0ce890a3ba10c3f7627d26b8c292bb3cfe8551e0998fc187763e",
       "models": [
         "gemini-4-neon-high",
         "gemini-4-neon-xhigh"
@@ -718,8 +718,8 @@
       "file": "audits/15-antigravity-coldstart-review-r33-61796814.jsonl",
       "format": "antigravity-jsonl",
       "records": 235,
-      "bytes": 1661251,
-      "sha256": "c2af9f23d536ab7228c83c6551df399f6d2d76ff36f539d9a838a2aa1cb75452",
+      "bytes": 1659920,
+      "sha256": "0b255be440803d482c9b9ea601f39b704d97ce0b30db0557bcf7256710cfabba",
       "models": [
         "gemini-4-neon-high",
         "gemini-4-neon-xhigh"
@@ -739,8 +739,8 @@
       "file": "audits/16-antigravity-coldstart-review-r34-6d02e2c3.jsonl",
       "format": "antigravity-jsonl",
       "records": 266,
-      "bytes": 1938182,
-      "sha256": "4068cb43bc56489d6b5332b6e3123c233fb6afa142e5bc6faa54e86b0093231f",
+      "bytes": 1936639,
+      "sha256": "279f6ccb885eff60948d6cca67a599ea30606505090ea22b2bf299a56dc5c52b",
       "models": [
         "gemini-4-neon-high",
         "gemini-4-neon-xhigh"
@@ -760,8 +760,8 @@
       "file": "audits/17-antigravity-coldstart-review-r35-signer-51bcc868.jsonl",
       "format": "antigravity-jsonl",
       "records": 173,
-      "bytes": 1188374,
-      "sha256": "4a35eb1801392c1967020ec2e0793771cbedff9693a9edce0032f8a3154033ae",
+      "bytes": 1186301,
+      "sha256": "f62c81a925eb51674dc3dcd65be1532023750c1b9062a3db3aee446c3ff594c9",
       "models": [
         "gemini-4-neon-high",
         "gemini-4-neon-xhigh"
@@ -781,8 +781,8 @@
       "file": "audits/18-antigravity-coldstart-review-r35-online-a578abfc.jsonl",
       "format": "antigravity-jsonl",
       "records": 178,
-      "bytes": 1292187,
-      "sha256": "41c56ae2707df623945734d20bc2e91c531540f3fe1bebfb6768bab0fb932d08",
+      "bytes": 1290941,
+      "sha256": "86c61e5ee0ba3cdda8c7a89d9076c7592058f3081a8c3a003e7ec6361298d093",
       "models": [
         "gemini-4-neon-xhigh"
       ],
@@ -800,8 +800,8 @@
       "file": "audits/19-antigravity-coldstart-review-r35-supply-b49ddbac.jsonl",
       "format": "antigravity-jsonl",
       "records": 127,
-      "bytes": 588860,
-      "sha256": "a049b705f01a8b73055f4fb5d97bd14e957e089bfaadf355325a4f6b9e5174e9",
+      "bytes": 587001,
+      "sha256": "c2635ff99d2f8ef7e0b2d6c9ae525741a26581f4372d229d7259871349ca7bb9",
       "models": [
         "gemini-4-neon-high"
       ],
@@ -819,8 +819,8 @@
       "file": "audits/20-antigravity-coldstart-review-r36-signer-02b46d51.jsonl",
       "format": "antigravity-jsonl",
       "records": 95,
-      "bytes": 637123,
-      "sha256": "e7d7f1893c797eca9c4d4fbd9875709f2f223e932363c67907e0a22adf95cc6a",
+      "bytes": 636699,
+      "sha256": "644a5782515cebf20dd0562fce5e3845960f31a815f74f5b1981341d4e6c0f8a",
       "models": [
         "gemini-4-neon-xhigh"
       ],
@@ -838,8 +838,8 @@
       "file": "audits/21-antigravity-coldstart-review-r36-online-45b183c1.jsonl",
       "format": "antigravity-jsonl",
       "records": 100,
-      "bytes": 942435,
-      "sha256": "dfbbfa43db6cbfc6bf139186163ce40caf6dba5cebb40b65f5d9ec4267c53eda",
+      "bytes": 942329,
+      "sha256": "034a5cd8960c42109f0bcaff4115b2bbe2b11a4ed8d58252e06b214b4d240170",
       "models": [
         "gemini-4-neon-xhigh"
       ],
@@ -857,8 +857,8 @@
       "file": "audits/22-antigravity-coldstart-review-r37-diff-6a1b54ec.jsonl",
       "format": "antigravity-jsonl",
       "records": 76,
-      "bytes": 697478,
-      "sha256": "050f1e402e6ba9e4b8675f54e901df20fbd8f111fff77c4c7ff97b4a965a679a",
+      "bytes": 696965,
+      "sha256": "ba41cab3153706b2f99d585d614f5b94ab60432250a3f4ffd774d539545cfb8c",
       "models": [
         "gemini-4-neon-xhigh"
       ],
@@ -876,8 +876,8 @@
       "file": "audits/23-antigravity-coldstart-review-r37-signer-fa5e1d0a.jsonl",
       "format": "antigravity-jsonl",
       "records": 178,
-      "bytes": 888342,
-      "sha256": "a5928b84a5f2d8a45557da97d12b8fd9ec99d3d7b44c1f7a3b1dc483971301be",
+      "bytes": 886790,
+      "sha256": "181133e44546780705bace0952496692b7af0afb88ae279b48ab5098098764f0",
       "models": [
         "gemini-4-neon-xhigh"
       ],
@@ -895,8 +895,8 @@
       "file": "audits/24-antigravity-coldstart-review-r37-online-24b2899e.jsonl",
       "format": "antigravity-jsonl",
       "records": 106,
-      "bytes": 918606,
-      "sha256": "b6302d45b5d812f31d0ef9a4944b13829203517c2858c47a55c18182bfcf657c",
+      "bytes": 917875,
+      "sha256": "e04bfb98dcb9b53dcc20d144d1e42291ff7c5bda918b80777bccb0ea412545c8",
       "models": [
         "gemini-4-neon-xhigh"
       ],
@@ -914,8 +914,8 @@
       "file": "audits/25-antigravity-coldstart-review-r37-supply-543e509a.jsonl",
       "format": "antigravity-jsonl",
       "records": 155,
-      "bytes": 1051073,
-      "sha256": "32525021ca2fdfbeea0cc0fb87c473fc91b595f29762b6bafcbf2e1a5223bca7",
+      "bytes": 1049110,
+      "sha256": "4d68a4f79efb8d5ba0c13a9b73c56974a818c5182cbaa4a99a7dec63b26eb405",
       "models": [
         "gemini-4-neon-xhigh"
       ],
@@ -933,8 +933,8 @@
       "file": "audits/26-antigravity-coldstart-review-r38-diff-8796da51.jsonl",
       "format": "antigravity-jsonl",
       "records": 102,
-      "bytes": 918505,
-      "sha256": "af2e535729e2856e78776958a8a07c6e279b4e902af6a4a8b1f09f809824fb79",
+      "bytes": 917142,
+      "sha256": "5af1c5338adc9e402907d89534a0dd4b447fdc737c12c784ad382b7c2b4f5287",
       "models": [
         "gemini-4-neon-xhigh"
       ],
@@ -952,8 +952,8 @@
       "file": "audits/27-antigravity-coldstart-review-r38-signer-da14f582.jsonl",
       "format": "antigravity-jsonl",
       "records": 142,
-      "bytes": 906446,
-      "sha256": "4e62143b46b0542237da93bf75b79a9922a72680943aa57da7f85efb23ff32dc",
+      "bytes": 903891,
+      "sha256": "55210a402a9b87e73a1082fd6fb3813888034c3326216c1831cb56248b7e80fe",
       "models": [
         "gemini-4-neon-xhigh"
       ],
@@ -971,8 +971,8 @@
       "file": "audits/28-antigravity-coldstart-review-r38-online-8550a4d7.jsonl",
       "format": "antigravity-jsonl",
       "records": 148,
-      "bytes": 1131777,
-      "sha256": "3bb420441e5cae57f30cbc8292735271467edbc56d9b0d2fb7e7637b40b91b6c",
+      "bytes": 1130439,
+      "sha256": "eab3516621c218c3ec332448110a28c5023dd4b304b7da3672b8c4b3177f8d54",
       "models": [
         "gemini-4-neon-xhigh"
       ],
@@ -990,8 +990,8 @@
       "file": "audits/29-antigravity-coldstart-review-r38-supply-968ff3d2.jsonl",
       "format": "antigravity-jsonl",
       "records": 154,
-      "bytes": 1043188,
-      "sha256": "bab95c44c8683bab0940d99ed9c7db88152e475cec1e955917e3c41b1568c0d9",
+      "bytes": 1041739,
+      "sha256": "4eb5af7ec534f60601187fe50da4cb1d1d66f9b287e7e6d517922864e73bc61b",
       "models": [
         "gemini-4-neon-xhigh"
       ],
@@ -1009,8 +1009,8 @@
       "file": "audits/30-antigravity-coldstart-review-r39-diff-bd2b21bb.jsonl",
       "format": "antigravity-jsonl",
       "records": 92,
-      "bytes": 810260,
-      "sha256": "97ac00650de6b0182e61e26d76bc357f9e43e7ba52268fad5487c0bab5b886c7",
+      "bytes": 809738,
+      "sha256": "f7af10b2c49d07cd7b9daebca349b6b84e2f2201876f9d4852b5d21a03652da2",
       "models": [
         "gemini-4-neon-xhigh"
       ],
@@ -1028,8 +1028,8 @@
       "file": "audits/31-antigravity-coldstart-review-r39-signer-1388abf5.jsonl",
       "format": "antigravity-jsonl",
       "records": 132,
-      "bytes": 936781,
-      "sha256": "de21f1ef6cff8a602a1c8f2d63bee73353937b1bb5465997fd79a252a7e015d4",
+      "bytes": 935855,
+      "sha256": "bc3281f2998c5e830c18366a148504da801cd6ce32cff6b0c98d8a4a892cb593",
       "models": [
         "gemini-4-neon-xhigh"
       ],
@@ -1047,8 +1047,8 @@
       "file": "audits/32-antigravity-coldstart-review-r39-online-0f1d2a36.jsonl",
       "format": "antigravity-jsonl",
       "records": 97,
-      "bytes": 827553,
-      "sha256": "0bd6c5e0e7c2b811c8745a42685332e39313675f6b359be9bcc4d8ca7452295a",
+      "bytes": 827241,
+      "sha256": "66804ce864a2c660c769451339d5f0eb5a0e7ccefa55f73ae3209cf8a64ccffa",
       "models": [
         "gemini-4-neon-xhigh"
       ],
@@ -1066,8 +1066,8 @@
       "file": "audits/33-antigravity-coldstart-review-r39-supply-58239d56.jsonl",
       "format": "antigravity-jsonl",
       "records": 136,
-      "bytes": 824229,
-      "sha256": "f90504ef5a1dd921115acb468f5ef50ae3b07cbdfcd064a9b0a197b1addacf87",
+      "bytes": 822632,
+      "sha256": "04d6b85e94f37b782e3dc219622f4875f3b27c7458e78ff3ff2d2a9b3231d941",
       "models": [
         "gemini-4-neon-xhigh"
       ],
@@ -1085,8 +1085,8 @@
       "file": "audits/34-antigravity-coldstart-review-r40-diff-b1a260c3.jsonl",
       "format": "antigravity-jsonl",
       "records": 71,
-      "bytes": 699892,
-      "sha256": "123032fec0c84b98f1bb6dd81390b5fa668e2f407417108af6086caab95a2463",
+      "bytes": 699062,
+      "sha256": "2c5ab6fcd8605e4d9e5c9c824e52ca7e99f572845c96b5292fc1da0034f14553",
       "models": [
         "gemini-4-neon-xhigh"
       ],
@@ -1104,8 +1104,8 @@
       "file": "audits/35-antigravity-coldstart-review-r40-signer-157b7c29.jsonl",
       "format": "antigravity-jsonl",
       "records": 97,
-      "bytes": 755248,
-      "sha256": "1ed4a9c3169d3442ecb9a22115f72ea53de1955beb3b3ce53df5ab9235e2cd11",
+      "bytes": 754930,
+      "sha256": "5a5f65a5ee8b598b5037a1f49520979a0c72788c240f7a062d1f7bbbd0362e55",
       "models": [
         "gemini-4-neon-xhigh"
       ],
@@ -1123,8 +1123,8 @@
       "file": "audits/36-antigravity-coldstart-review-r40-online-7a58499a.jsonl",
       "format": "antigravity-jsonl",
       "records": 130,
-      "bytes": 1048983,
-      "sha256": "85ba5cc80ef8d09724d01cc4eba6de4c0447f02c29ee2854783c5e479979c91f",
+      "bytes": 1047640,
+      "sha256": "08d9480ebde7bfb47ec3f6ebab7571ecbc38a4fde3a34e84844f323d21773b7b",
       "models": [
         "gemini-4-neon-xhigh"
       ],
@@ -1142,8 +1142,8 @@
       "file": "audits/37-antigravity-coldstart-review-r40-supply-98cd9525.jsonl",
       "format": "antigravity-jsonl",
       "records": 151,
-      "bytes": 830358,
-      "sha256": "25dbdc11336e44057e90b4e41edc2c4aea12b014c3097395dca661ced848d7d6",
+      "bytes": 827901,
+      "sha256": "b4796c9cbc246904b6613a089383db860fbbbaa3ef88e30856e804c2d25111c1",
       "models": [
         "gemini-4-neon-xhigh"
       ],
@@ -1161,8 +1161,8 @@
       "file": "audits/38-antigravity-coldstart-review-r41-diff-5cf76780.jsonl",
       "format": "antigravity-jsonl",
       "records": 111,
-      "bytes": 899998,
-      "sha256": "981defe3e87da56d799dc9be97012dc18c5e69820137b380324a8ea527fcb9da",
+      "bytes": 898564,
+      "sha256": "5b7cd3eedaeaefdcecc3159409c7d9888e6daed89d0faca759b4d8f5afa7f3dd",
       "models": [
         "gemini-4-neon-xhigh"
       ],
@@ -1180,8 +1180,8 @@
       "file": "audits/39-antigravity-coldstart-review-r41-signer-5e86c0ca.jsonl",
       "format": "antigravity-jsonl",
       "records": 102,
-      "bytes": 893537,
-      "sha256": "566319ed7f3e13ce001413e931b9c03c80e038688de87cd85525af8cfd5305f6",
+      "bytes": 893025,
+      "sha256": "0b7db82f878c29bb59ad1e79a0e0774ebe5a473fcc1dc5485e4a63c23632def9",
       "models": [
         "gemini-4-neon-xhigh"
       ],
@@ -1199,8 +1199,8 @@
       "file": "audits/40-antigravity-coldstart-review-r41-online-1ef49cc2.jsonl",
       "format": "antigravity-jsonl",
       "records": 195,
-      "bytes": 1091496,
-      "sha256": "244f27b5a91e575c452bfcc7b80dca12f2dd3f260693381d65c20ad13b1c7db8",
+      "bytes": 1088282,
+      "sha256": "edf341b55caa1e35e75d6f066be9249ef1fdab7abca586a45997df2cafc225d4",
       "models": [
         "gemini-4-neon-xhigh"
       ],
@@ -1218,8 +1218,8 @@
       "file": "audits/41-antigravity-coldstart-review-r41-supply-ca62bc2a.jsonl",
       "format": "antigravity-jsonl",
       "records": 112,
-      "bytes": 759294,
-      "sha256": "e44fbb5c31164ae95bfafac28b5c3df4fa7147242b79debffcb5fddc09d10afe",
+      "bytes": 758387,
+      "sha256": "fd7ef703b33d6da9750277ebc3c72ce47aa45c08d7ca648e63940a26413258a5",
       "models": [
         "gemini-4-neon-xhigh"
       ],
@@ -1237,8 +1237,8 @@
       "file": "audits/42-antigravity-pland-review-r42-l1-whitelist-keys-01e89529.jsonl",
       "format": "antigravity-jsonl",
       "records": 137,
-      "bytes": 876099,
-      "sha256": "d4835612071d30d3b79a88c60ae8bb7fbab0586dd38d01824abc38cc745ff606",
+      "bytes": 875470,
+      "sha256": "084553ff78b46ea52f7fca7d3c279d24ad3e3ae4a43baed486e732d79fa9560a",
       "models": [
         "gemini-4-neon-xhigh"
       ],
@@ -1256,8 +1256,8 @@
       "file": "audits/43-antigravity-pland-review-r42-l2-loss-bound-l-d640bf57.jsonl",
       "format": "antigravity-jsonl",
       "records": 111,
-      "bytes": 837029,
-      "sha256": "58da60a039f6bcb08446c57043b56d1cc07d80927c3c0278d748157197c4d014",
+      "bytes": 835885,
+      "sha256": "2e917c5eb2c1d379fe6d224947438e268697029ac942fdcda273b5d73518a89e",
       "models": [
         "gemini-4-neon-xhigh"
       ],
@@ -1275,8 +1275,8 @@
       "file": "audits/44-antigravity-pland-review-r42-l3-sla-alerts-aecd3fd8.jsonl",
       "format": "antigravity-jsonl",
       "records": 116,
-      "bytes": 858343,
-      "sha256": "ee777298f7384f3c941c68139bbfffedffa7cf9be0f5275efcb80e8008a59beb",
+      "bytes": 857137,
+      "sha256": "4ef1b0ac31e1876788002c6ebb7a6956794420808b5327453c09b54f4380abed",
       "models": [
         "gemini-4-neon-xhigh"
       ],
@@ -1294,8 +1294,8 @@
       "file": "audits/45-antigravity-pland-r43-dispatch-3claude-3codex-c2471573.jsonl",
       "format": "antigravity-jsonl",
       "records": 56,
-      "bytes": 119977,
-      "sha256": "b6aa98b92cf5c2c4c8269798fd006e22ad061daf6e4c2d3d4fbdc8c2e9b1fdd3",
+      "bytes": 118025,
+      "sha256": "5ff81181f066ce9a75a7285c61047ea2be776b76f95973ea0fc5c7a1ddbe3dbc",
       "models": [
         "gemini-4-neon-high"
       ],
@@ -1370,8 +1370,8 @@
       "file": "audits/49-antigravity-pland-r44-claude-4way-dispatch-8d48e7be.jsonl",
       "format": "claude-code-jsonl",
       "records": 30,
-      "bytes": 106676,
-      "sha256": "35181411d5cb4739e36fb85e21c78494d672ec8cce0d5d664b3b523cce3e23b3",
+      "bytes": 105747,
+      "sha256": "3e23c5be955c83a80bd721835d79e6a115915c07e91b6f2cc7e8cce5a47e40e9",
       "models": [
         "gemini-4-neon-high"
       ],
@@ -1390,7 +1390,7 @@
       "format": "claude-code-jsonl",
       "records": 89,
       "bytes": 688218,
-      "sha256": "1469c6017f802a3a97764886c594113e504b685c4907d25755cd3e9c46ec1070",
+      "sha256": "909cab16c5de8ef4239020c7e3dfbe85e32c556b6a5584f23d02e4c4e9fa5cf8",
       "models": [
         "claude-opus-5-6"
       ],
@@ -1483,8 +1483,8 @@
       "file": "audits/54-antigravity-pland-r44-neon-recheck-r43-fixes-b3fc397d.jsonl",
       "format": "antigravity-jsonl",
       "records": 110,
-      "bytes": 796381,
-      "sha256": "37a72a23bedf89e871a825c002e79d9fba97aa5b87024063914b315d90833588",
+      "bytes": 794532,
+      "sha256": "e64484cbc328847a8b938b36c68773653fe0290337ada38cfc92fa15ad1dd814",
       "models": [
         "gemini-4-neon-xhigh"
       ],
@@ -1502,8 +1502,8 @@
       "file": "audits/55-antigravity-pland-r46-neon-l1-whitelist-keys-09c1ba91.jsonl",
       "format": "antigravity-jsonl",
       "records": 137,
-      "bytes": 1003249,
-      "sha256": "fcfb8c8b65baa2c0a628c426b3c71c86385ece00c8c500987190a6661bf55156",
+      "bytes": 1001690,
+      "sha256": "1c37e9e565af5d81417e770ba0b99709bb185cfe071ad0e29bf2355cc1f18551",
       "models": [
         "gemini-4-neon-xhigh"
       ],
@@ -1521,8 +1521,8 @@
       "file": "audits/56-antigravity-pland-r46-neon-l2-loss-bound-l-4ef18589.jsonl",
       "format": "antigravity-jsonl",
       "records": 86,
-      "bytes": 681894,
-      "sha256": "04d276e5e37d640e713d312d092160c7032e0b830ccf74c84cd24c98c2ff0a9f",
+      "bytes": 680246,
+      "sha256": "f7f724fff565521c44a818adef89dfd3c9d13e46ad48d1b18d26269cd9a18d1f",
       "models": [
         "gemini-4-neon-xhigh"
       ],
@@ -1540,8 +1540,8 @@
       "file": "audits/57-antigravity-pland-r46-neon-l3-sla-alerts-5925ed95.jsonl",
       "format": "antigravity-jsonl",
       "records": 116,
-      "bytes": 602437,
-      "sha256": "d7a066a8da85b4717a63b74377d25bb98ad4d5d5ce535910e8f806a347c9b393",
+      "bytes": 598868,
+      "sha256": "7b29f6c6524ff8f70d063ca36bffb4c4f8db4bb0046f9fe20226cff96ae9e402",
       "models": [
         "gemini-4-neon-xhigh"
       ],
@@ -1559,8 +1559,8 @@
       "file": "audits/58-antigravity-pland-r46-neon-doc-doc-proof-check-fa0eec53.jsonl",
       "format": "antigravity-jsonl",
       "records": 87,
-      "bytes": 757663,
-      "sha256": "aa1586f0401aaf811a34b47ad82b4f1a60ef18019ed9f40294c5b2e9685193e5",
+      "bytes": 755979,
+      "sha256": "13ac1806c5d2f3caa05c0c341467dd174a054d3747f92a23cc27d8c2268f115c",
       "models": [
         "gemini-4-neon-xhigh"
       ],
@@ -1578,8 +1578,8 @@
       "file": "audits/59-antigravity-pland-r48-neon-l2-recheck-r47-01-and-l-bc869abe.jsonl",
       "format": "antigravity-jsonl",
       "records": 77,
-      "bytes": 695529,
-      "sha256": "0a0bf6ab6d913eee8c8f4830e0045fb2c92d81cdebe880e3232c18a08b15571d",
+      "bytes": 693579,
+      "sha256": "11656d40bebc8b55ebba6ebde7516f2b70204971186b9a6268a325b1ecff758b",
       "models": [
         "gemini-4-neon-xhigh"
       ],
@@ -1597,8 +1597,8 @@
       "file": "audits/60-antigravity-pland-r48-neon-l3-recheck-r47-02-05-and-sla-b5e6e726.jsonl",
       "format": "antigravity-jsonl",
       "records": 80,
-      "bytes": 500046,
-      "sha256": "e12b991e4a812433668ec8e2724f8150e8fe6b0a32d995ddee23deff5e0152f5",
+      "bytes": 497671,
+      "sha256": "d292bf1dcba59a593283560b31ed0702ba69229668cdfad11fd69a52a1c12d10",
       "models": [
         "gemini-4-neon-xhigh"
       ],
@@ -1616,8 +1616,8 @@
       "file": "audits/61-antigravity-pland-r48-opus-interviewer-full-review-033dd66d.jsonl",
       "format": "antigravity-jsonl",
       "records": 158,
-      "bytes": 562760,
-      "sha256": "370609530f83d7a3ed5a02a6e3f2bf85ae61df61933afa8c4305b6c5b32b2827",
+      "bytes": 560328,
+      "sha256": "bf64147400bb7808656ffb81d2053c818543b8498a1cd00fe591be24c290dd6f",
       "models": [
         "claude-opus-5-5-high"
       ],
@@ -1635,8 +1635,8 @@
       "file": "audits/62-orchestrator-takehome-3d32fc47.part1.jsonl",
       "format": "antigravity-jsonl",
       "records": 5001,
-      "bytes": 8180343,
-      "sha256": "39788d98995a8c213083244c5733840c37f8a8b4b9d6f605ef120a52dd8f3f82",
+      "bytes": 8007573,
+      "sha256": "cbc899cb5af86c0f58e73e19ce326fd2fc8be69431e273235ac334ca4f154361",
       "models": [
         "gemini-4-neon-xhigh"
       ],
@@ -1655,8 +1655,8 @@
       "file": "audits/62-orchestrator-takehome-3d32fc47.part2.jsonl",
       "format": "antigravity-jsonl",
       "records": 481,
-      "bytes": 588283,
-      "sha256": "e7d21448fdd772163b5f60f56869cfb9a76c87d776683c7614a16de51214178e",
+      "bytes": 581776,
+      "sha256": "6e82ed015faf0669d70b521c42db91d67b09073d275fa788c381e66a6119c8b6",
       "models": [
         "gemini-4-neon-xhigh"
       ],
