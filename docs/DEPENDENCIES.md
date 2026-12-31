@@ -11,6 +11,7 @@ Principles: never hand-roll cryptographic primitives; prefer Node.js built-ins o
 | `@noble/curves` 1.9.1 (via viem) | secp256k1 signing and public-key recovery | Signer, offline tool, verification |
 | `@noble/hashes` 1.8.x / 2.5.0 (transitive) | Keccak-256, HMAC-SHA512, PBKDF2 | Both |
 | `viem` 2.58.15 (direct) | Transaction serialization, EIP-712, ABI encoding, RPC | Both |
+| `ox` 0.16.9, `@noble/ciphers` 1.3.0, `@noble/post-quantum` 0.4.1, `@scure/base` 1.2.6, nested `@scure/bip39` 1.6.0 (transitive) | Pulled in transitively via `viem`/`ox`; not called directly by this project; same paulmillr/wevm family | Lockfile only |
 | `node:crypto` (built-in OpenSSL) | Public-key decompression; independent reference checks in tests | Both & tests |
 
 ### `@scure/bip39` & `@scure/bip32`
@@ -33,7 +34,7 @@ Principles: never hand-roll cryptographic primitives; prefer Node.js built-ins o
 
 ### `viem`
 
-- **Audit status**: No public independent security audit found. All underlying cryptographic primitives come from the noble/scure packages above.
+- **Audit status**: `viem` / `ox` have no public independent security audit. All underlying cryptographic primitives come from the noble/scure packages above.
 - **Risk & mitigation**: Residual risk lies in transaction and EIP-712 encoding. Tests decode every signed transaction to verify recipient, value, and selector, and validate signatures against a real EVM (Anvil) and Solidity contracts.
 - **Rationale**: Compared to `ethers`, `viem` reuses noble/scure directly, offers stricter TypeScript types, and cleanly separates signing from broadcasting—matching our non-broadcasting signer design.
 

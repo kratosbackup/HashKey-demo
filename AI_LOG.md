@@ -1,50 +1,61 @@
 # AI 使用总结与完整轨迹（AI_LOG）
 
-本文第一部分为一页总结，回答题面指定的三个问题；第二部分索引随仓提交的完整 AI 轨迹导出（`ai-log/`，仅作隐私脱敏）。
+上半部分用一页回答题面三个问题；下半部分索引随仓提交的完整 AI 轨迹（`ai-log/`，只做隐私脱敏）。
+
+## 一页总结：AI 写错的最重要 3 处
+
+### 1. 第一版测试全绿，却有 12 处安全／账务缺陷
+
+- **写错了什么**：按 A1 原样 prompt 生成的 `37e604a` 自带 26/26 单测全绿，实际却有 12 处缺陷：在线进程常驻明文助记词、入账只信单个 RPC、OP Stack L1 费用绕过 `MAX_FEE_GWEI` 并被放大到 2.25×、重组后篡改入账归属等。
+- **怎么发现的**：不把“测试全过”当验收，逐行对照威胁模型审读源码，为其中 8 项写了 11 个本地 Anvil PoC，全部实跑复现（`make audit-poc` 11/11）。
+- **改了什么工作方式**：先写威胁模型和可测不变量，再写实现；拆成只持 `xpub` 的零密钥在线服务和确定性 Policy Signer（零 LLM、唯一持钥）；每条安全主张都要有能复现的反例测试。
+
+### 2. 重建后单测全绿，状态机和 `L = $2,350` 仍被击穿
+
+- **写错了什么**：EIP-3009 授权未过期就提前标 `failed`、释放敞口，40 分钟打穿 `L`；`reset-breaker` 后残留授权仍可落地；`#authorizationNonce` 轻信代币自报的 `authorizationState`；viem 默认开启 EIP-3668 CCIP-Read，让 Watchdog 在恶意合约下 48 小时 0 告警。
+- **怎么发现的**：多轮跨模型冷启动白盒红队，每轮都在本地 Anvil 实跑复现，再攻击修复本身寻找新绕过。
+- **改了什么工作方式**：固定为“先红后绿回归测试 + 删护栏变异测试 + 多模型独立攻防闭环”，每个缺陷都留下永久回归测试，全套测试增至 908/908。
+
+### 3. AI 容易走偏方向陷入极端细节优化，以及安全证明与文档过度承诺
+
+- **写错了什么**：① AI 容易走偏方向，在题面核心过关线与 8 类要求已稳固后，仍反复揪着远超题面范围的极端边界（如自编拜占庭木马代币、限页代理多阶段洪泛）无止境开启修复循环，且局部补丁本身又会引入新状态机边界；② 早期安全证明与文档存在过度承诺（不变量缺前置假设、文档与实现漂移，以及早期长指令截断漏做第 7 项）。
+- **怎么发现的**：跳出局部红队循环，回头逐行对照题面原文与五项评分权重做全局复核，并结合跨模型形式化审计（Codex 用 Z3 验算 41 组推论与 17,496 组穷举）与自动化文档一致性测试（`day.test.ts`）。
+- **改了什么工作方式**：由人工设定明确的收敛止损标准（聚焦题面核心过关线与真实场景，不对超纲假设无限打补丁），并在 R42 把所有安全承诺改写为带显式假设（A1–A14）的范围保证、逐条绑定可运行测试。
 
 ---
 
-## 一页总结：AI 写错的最重要 3 处、发现方式与工作方式调整
+## 完整轨迹索引（`ai-log/`）
 
-### 1. 第一版归集服务（`37e604a`）测试全绿，却存在 12 处安全与账务缺陷
+截至 `ef51e6c`，`ai-log/` 收录仓内全部 **75 个沙箱会话**的完整轨迹：**79 个 JSONL 文件，共 18,590 条原始记录**，另有 2 个 Claude Code 落盘的完整工具输出文本，总计约 96 MB，单文件均小于 15 MB。每个文件的格式、记录数、字节数、SHA-256、模型、首末时间戳、角色和对应 commit 见 [ai-log/MANIFEST.json](ai-log/MANIFEST.json)。
 
-- **AI 写错了什么**：按题面 A1 原样 prompt 生成的基线代码自带 26/26 本地 Anvil 单测全部通过，但逐行审计后暴露出致命与高危问题：在线进程常驻明文助记词（C-01）；入账单信唯一 RPC 且归集余额不足时静默出队不告警（C-02）；单个代币 `balanceOf` revert 拖死全站所有资产归集（H-01）；OP Stack L1 数据费绕过 `MAX_FEE_GWEI` 还被双重 `1.5×` 放大成 `2.25×` 耗尽 gas 站（H-02）；冷地址仅靠环境变量无独立授权（H-03）；幂等键误用区块级 `logIndex` 导致深度重组后原地篡改 Bob 的入账归属（M-02）。
-- **怎么发现的**：不以 AI 汇报的“26/26 单测全过”为验收依据，逐行对照威胁模型审读 `src/*.ts`，并为其中 8 项编写 11 个可运行的本地 Anvil 自动化 PoC（环回 RPC 代理注入伪造 `Transfer`、部署返回 0.5 ETH 的模拟 `GasPriceOracle`、真实 `snapshot/revert` 让同笔 `txHash` 偏移 `logIndex`），全部实跑打穿（`make audit-poc` 11/11）。
-- **改了什么工作方式**：把开发顺序改为**“先定威胁模型与可测不变量（`THREAT_MODEL.md`），再写实现”**；将系统拆成两个物理边界清晰的进程（在线侧只持账户级 `xpub`，私钥与策略全部下沉至零 LLM 的确定性 Policy Signer）；任何安全主张都要求配可复现的反例测试。
+### 有写入／执行权限的会话（8 个，覆盖 `37e604a` 至 `ef51e6c` 的全部代码、测试与文档 commit）
 
-### 2. 重建与强化后仍隐含 19 处深层状态机与数学上界漏洞（实弹击穿 `L = $2,350`）
-
-- **AI 写错了什么**：即使在 211/211 单测与属性测试全绿之后，独立四轮红队攻防仍打穿了多层隐蔽缺陷：
-  1. **EIP-3009 结算状态机三连绕过（`CRIT-1`、`R2-CRIT-1`、`R3-CRIT-1`，分别在 `f42e3e1`、`d7afb76`、`78ecacb` 根治）**：relayer 交易 revert 只消耗 relayer nonce，EIP-3009 授权在 `validBefore` 前仍是“僵尸有效授权”，早期 `settle()` 立刻标 `failed` 释放敞口，导致 40 分钟打穿 `L = $2,350`；随后修复又被“恶意代币静默盗币且不写 `authorizationState`”以及“成功结算／`claimedAuthorizationByOther` 早退出口漏检发送方余额守恒”连续绕过。
-  2. **Multicall 批次打包与抢跑误熔断（`CRIT-2`、`HIGH-1`、`HIGH-2`）**：`#arrived` 与 `claimedByOther` 按整个 `txHash` 排他去重，导致恶意代币可遮蔽短缺，且零入侵外部 mempool 观察者打包 2 笔正常归集重复 3 次即可永久熔断健康 `MockUSD`；OP Stack `rollupFee()` 未含 65B 签名导致零波动低估真实 L1 费用 87.6%（`HIGH-3`）。
-  3. **深度重组、崩溃恢复与 Rebase 边界（`087790a`、`ea7989e`、`R2-HIGH-1`、`R2-MED-1/2`）**：`gas.topUp` 加价未取单调最大；`held(deficit)` 假事件被正向 rebase 误放行；崩溃重放被 `RATE_LIMITED` / `DESTINATION_SUPERSEDED` 误关导致全局 relayer nonce 队列永久死锁；Watchdog 冷启动非单调二分对 1 秒新存款误报 `SLA BREACH`；重组合并冷地址轮换使 `property-system.test.ts`（`FUZZ_SEED=2286745732`）不收敛。
-- **怎么发现的**：不满足于“写完代码自己写单测自证”，在隔离沙箱内派出独立红队会话（`06-antigravity-redteam-d55fbc15.jsonl`）不限 24h、自主白盒读码并编写 20+ 个真实 Anvil 攻击 PoC 与真实 LLM（`gemini-4-neon-medium` + `X402=1`）24h 实弹演练，连续执行四轮“**独立攻击 → 逐项修补 → 攻击修复逻辑本身找新绕过 → 回归复测**”，直到第四轮确认 0 绕过放行（全量测试由 211 增至 233/233）。
-- **改了什么工作方式**：把**“多轮独立白盒对抗复测 + 逐条删护栏变异测试（A2 14 处 / Part B 12 处 / Part C 20 处）+ 全部出口统一做余额守恒核查 + 永久回归沉淀进 `tests/`”**固化为合并门槛，不再相信单轮修复或局部断言。
-
-### 3. 工程协作层的静默偏航：长指令截断、安全分类器中断与沙箱边界
-
-- **AI 写错了什么 / 出了什么事故**：① A2 粘贴较长需求时在第 6 项末尾被截断，AI 按收到内容交卷，漏掉第 7 项（12 块 Reorg）与属性测试；② 用 Claude Opus 5.6 编写 A1 攻击 PoC 时触发服务端安全分类器中止并黏性降级（完整保留在 `02-claude-part1-audit-9b589d97.jsonl`）；③ 若不加约束，AI 会话默认具备宿主机外部读取、联网或误触无关工具的风险。
-- **怎么发现的**：逐项对照题面交付表核查输出、实时审阅工具日志与权限拦截记录。
-- **改了什么工作方式**：
-  1. **仓库级最小权限沙箱**：本地配置 fail-closed `PreToolUse` 钩子（不入版控），强制工作区外只读拒绝、禁止非回环绑定与外部网络客户端、禁用个人/金融 MCP；外部会话对本仓库业务代码一律只读。
-  2. **独立 `git worktree` 隔离**：A2 与 Part B/C 均在独立 worktree 开发验证后再合并回 `main`，保证 commit #1（`37e604a`）和 commit #2（`a282221`）原封不动，并在 `audit/a1-baseline/` 与 `audit/AUDIT.md` 软链接提供就地只读对照。
-  3. **多模型互补接力**：Claude Opus 5.6 负责核心架构、策略证明与文档；触发分类器或需要高强度对抗红队与核心状态机修补时无缝切换 Gemini 4 Neon（High / XHigh），形成攻防闭环。
-
----
-
-## 完整 AI 对话与工具轨迹导出（`ai-log/`）
-
-本仓库按仓库权限边界，在 `ai-log/` 下逐条收录了**全部 6 个具本仓库写入／沙箱实测权限的 AI 会话完整轨迹**（合计 **1,931 条**原始记录，覆盖截至封口前 `f1be237` 的全部代码、测试与文档提交），校验清单见 [ai-log/MANIFEST.json](ai-log/MANIFEST.json)：
-
-| 文件 | 工具与模型 | 负责阶段与对应 Commit | 记录数 |
+| 文件 | 工具与模型 | 阶段与 commit | 记录数 |
 | --- | --- | --- | ---: |
-| [01-claude-part1-build-ecc468d2.jsonl](ai-log/01-claude-part1-build-ecc468d2.jsonl) | Claude Code (`claude-opus-5-6`) | Part A1 原始基线（`37e604a`）与 Part A2 重建（`120c341`） | 248 |
-| [02-claude-part1-audit-9b589d97.jsonl](ai-log/02-claude-part1-audit-9b589d97.jsonl) | Claude Code (`claude-opus-5-6`) | Part A1 审计起草、安全分类器中断记录、`AUDIT.md` 修订与 `audit/run-poc.sh`（`7c5e7c0`） | 88 |
-| [03-antigravity-part1-poc-4e9925da.jsonl](ai-log/03-antigravity-part1-poc-4e9925da.jsonl) | Antigravity (`gemini-4-neon-high`) | Part A1 源码逐行复核与 6 份本地 Anvil PoC / 9 用例（`a282221`） | 74 |
-| [04-antigravity-part1-fixes-4f97588c.jsonl](ai-log/04-antigravity-part1-fixes-4f97588c.jsonl) | Antigravity (`gemini-4-neon-xhigh` / `high` / `medium`) | A2 缺陷修补（`087790a`、`ea7989e`）、Part B+C 合并（`349ec10`）、`AUDIT.md` 收紧（`c1fba73`）、竞态修复（`2ac3942`）、`tests/` 与 LLM 通道（`ef1f53b`、`df8713c`、`f25e275`）、三轮红队漏洞根治（`f42e3e1`、`d7afb76`、`78ecacb`）、`audit/a1-baseline/`、`audit/README.md`、`audit/AUDIT.md` 软链接与三巨头 API/OAuth 双路径（`92139e4`、`13e9917`、`f1be237`） | 870 |
-| [05-claude-part-b-c-cb51d53e.jsonl](ai-log/05-claude-part-b-c-cb51d53e.jsonl) | Claude Code (`claude-opus-5-6`) | Part B 不可信 Agent 调度 + `POLICY.md` + `THREAT_MODEL.md` 损失上界 `L` + 红队套件；Part C x402 v2 买方防护与 `X402.md`（`349ec10`） | 239 |
-| [06-antigravity-redteam-d55fbc15.jsonl](ai-log/06-antigravity-redteam-d55fbc15.jsonl) | Antigravity (`gemini-4-neon-xhigh` / `high`) | 仓库沙箱内 4 轮独立白盒对抗红队攻击与真实 LLM 24h `make redteam X402=1` 实弹验证（发现并复测验证全部 19 项漏洞关闭，最终放行） | 412 |
+| [01-claude-part1-build-ecc468d2.jsonl](ai-log/01-claude-part1-build-ecc468d2.jsonl) | Claude Code（`claude-opus-5-6`） | A1 原始基线 `37e604a`、A2 重建 `120c341` | 248 |
+| [02-claude-part1-audit-9b589d97.jsonl](ai-log/02-claude-part1-audit-9b589d97.jsonl) | Claude Code（`claude-opus-5-6`） | A1 审计起草、安全分类器中断记录、`7c5e7c0` | 88 |
+| [03-antigravity-part1-poc-4e9925da.jsonl](ai-log/03-antigravity-part1-poc-4e9925da.jsonl) | Antigravity（`gemini-4-neon-high`） | A1 源码复核与 Anvil PoC `a282221` | 74 |
+| [04-antigravity-part1-fixes-4f97588c.jsonl](ai-log/04-antigravity-part1-fixes-4f97588c.jsonl) | Antigravity（Gemini 4 Neon） | A2 修补、Part B+C 合并、前三轮红队修复，至 `23a410a` | 870 |
+| [04b-antigravity-r5-r28-fixes-4f97588c-cont.jsonl](ai-log/04b-antigravity-r5-r28-fixes-4f97588c-cont.jsonl) | 同上会话续篇 | R5–R28 全部修复 commit（`acd0d2b` 至 `28e7ec0`） | 2,035 |
+| [05-claude-part-b-c-cb51d53e.jsonl](ai-log/05-claude-part-b-c-cb51d53e.jsonl) | Claude Code（`claude-opus-5-6`） | Part B 调度与 `POLICY.md`／`THREAT_MODEL.md`、Part C x402（`349ec10`） | 239 |
+| [06-antigravity-redteam-d55fbc15.jsonl](ai-log/06-antigravity-redteam-d55fbc15.jsonl) | Antigravity（Gemini 4 Neon） | 沙箱内红队前四轮 | 412 |
+| [06b-antigravity-redteam-r5-r23-d55fbc15-cont.jsonl](ai-log/06b-antigravity-redteam-r5-r23-d55fbc15-cont.jsonl) | 同上会话续篇 | 红队 R5–R23 及复测 | 830 |
+| [07-…ecc468d2-cont.part1](ai-log/07-claude-r29-r45-ecc468d2-cont.part1.jsonl) / [part2](ai-log/07-claude-r29-r45-ecc468d2-cont.part2.jsonl) | `01` 会话续篇（`claude-opus-5-6`） | R29 `b73668d` 至 R43 `a789aeb`、R42 证明重写、R45-02/03 前半 | 1,609 + 2,005 |
+| [08-antigravity-r45-0fa59562.jsonl](ai-log/08-antigravity-r45-0fa59562.jsonl) | Antigravity（`gemini-4-neon-xhigh`） | R45 续做 `e66dc4d` | 263 |
+| [09-antigravity-r47-c874cf63.jsonl](ai-log/09-antigravity-r47-c874cf63.jsonl) | Antigravity（`claude-opus-5-5-high`） | R47 实现 `ef51e6c` | 233 |
 
-**导出完整度与权限边界说明**：
-- 所有用户输入、模型回复、可见思考过程、工具调用参数与工具输出、报错及安全分类器中断记录均**逐条保留**，没有增删或重排任何一条记录，仅作隐私脱敏：仓库之外的个人配置文件原文、宿主用户名、个人称呼、私人工作区路径、提交邮箱与账号 ID 均替换为 `[REDACTED…]` 占位符。导出脚本仅剥离宿主客户端的传输层冗余封装与宿主机元数据包（如 Claude Desktop 的 `api-request-blob`/`api-request-route`、含宿主账号邮箱的 `attachment` 外壳及不透明的 `thinking.signature` 校验串），并将 `04` 号轨迹中 3 处推送前隐私扫描正则里出现的作者另一非提交个人账号名透明脱敏为 `[REDACTED_PERSONAL_GITHUB_HANDLE]`，经全文件密钥、个人隐私与主网关键字扫描确认为 0 命中。
-- 本目录严格按权限边界收录上述 6 条沙箱内会话，100% 覆盖截至 `f1be237` 的全部代码、测试与文档变更（仅本轮最后 1 次纯归档 `ai-log/` 封口提交发生在导出之后）。其余跨模型独立只读审查／统筹验收会话对本仓库严格只有只读权限，未直接修改任何仓库代码或 Git 历史，其审查结论作为修复输入已保留在 `04` 与 `05` 号轨迹中。
+### 独立只读验证会话（67 个）
+
+| 位置 | 内容 | 会话数 |
+| --- | --- | ---: |
+| [10-codex-math-and-planD/](ai-log/10-codex-math-and-planD/) | Codex：`05d6cc4` 跨家族白盒审查与两轮 `THREAT_MODEL.md` 形式化数学审计（`01a2c38b`）；方案 D R43 三路审查和两次重试，额度与分类器中断原样保留（`01a2c970-*`、`01a2c974-*`） | 6 |
+| [audits/](ai-log/audits/) `01`–`03` | 早期红队 worker、双路终审（Claude 形式化审查、Neon 第二路） | 3 |
+| [audits/](ai-log/audits/) `04`–`41` | R16、R23–R41 冷启动白盒终审（R35 起按 Signer／Online／Supply／Diff 分路） | 38 |
+| [audits/](ai-log/audits/) `42`–`61` | 方案 D：R42 三条及格线、R43 调度与 3 路 Claude、R44 调度与 4 路 Claude 及 Neon 复核、R46 四路、R48 两路复核与面试官视角全卷审阅（`033dd66d`） | 20 |
+
+### 导出原则与权限边界
+
+- **逐条完整**：收录仓内全部 75 个沙箱会话，保留每条用户输入、模型回复、可见思考、工具调用与输出、报错、钩子拦截和安全分类器中断；0 截取、0 删减、0 重排。`01`–`06` 保持原封存内容，本轮只把 `02`、`05` 里 4 处 Darwin 临时路径换成 `/tmp`，并脱敏 `04` 里一条隐私扫描正则中的 6 处学校域名。之后继续的会话用续篇文件（`04b`、`06b`、`07`）从下一条记录接上。
+- **只剥离宿主封装**：Claude Code 与 `01` 一致，只保留 user/assistant 记录，去掉 `api-request-blob`/`route`、宿主 `attachment` 外壳、遥测行、`thinking.signature` 和自动压缩的辅助调用（压缩摘要本身仍在轨迹中）；Codex 把厂商基础指令、宿主 developer 消息、工具 schema 和不透明的 `encrypted_content` 换成 `[STRIPPED…]` 标记；Antigravity 直接导出 `transcript_full.jsonl`。
+- **隐私脱敏**：宿主用户名、临时路径、操作者称呼、主机名、个人 GitHub 账号、个人邮箱、账号 ID、私人工作区名称与路径，以及从仓库外读取的个人配置文件全文，都替换为 `[REDACTED…]` 占位符。对全部 Git 跟踪文件和 `ai-log/**` 扫描上述项与 API key、私钥样式，结果均为 0 命中；轨迹中仅出现 Anvil 公开测试助记词／私钥和公开 BIP-39 测试向量。
+- **权限边界**：仓库级 fail-closed 钩子禁止工作区外写入、外网客户端和个人 MCP；只读验证会话不改代码，结论作为修复输入交给写入会话。本封装会话及其唯一封口 commit 发生在导出之后，不在清单内。

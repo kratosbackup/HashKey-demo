@@ -159,14 +159,14 @@ Conversely (code review only), an RPC withholding logs advances the cursor perma
 
 **Location**
 - `src/sweeper.ts:237`: top-up equals `1.5×` estimated cost with no cap
-- `src/sweeper.ts:291-294`: accepts RPC `estimateGas` uncapped
+- `src/sweeper.ts:291-294`: accepts RPC `estimateGas` uncapped; an inflated estimate inflates the reserved cost and top-up size (unused gas is refunded, so the excess is moved, not burned)
 - `src/sweeper.ts:297-300`, `src/chain.ts:84`: multiplies OP Stack L1 fee by `1.5×` outside `MAX_FEE_GWEI`, then `#topUp` multiplies again by `1.5×` (`2.25×` total)
 - `src/sweeper.ts:128`, `162`: caps only L2 `maxFeePerGas`
-- `src/chain.ts:42-44`: adopts RPC priority fee uncapped
+- `src/chain.ts:42-44`: adopts the RPC priority fee with no independent tip cap; it is bounded only indirectly by `MAX_FEE_GWEI`, so a lying RPC can push every sweep up to the cap
 - `src/sweeper.ts:200`, `216-218`: checks token quantity threshold without comparing value to fee cost
 
 **Exploit Path**
-- *Path A (code review)*: An attacker sends repeated minimum-threshold token deposits across their own deposit addresses, forcing gas-station spend on every sweep while keeping their credited token value.
+- *Path A (code review)*: An attacker sends repeated minimum-threshold token deposits across their own deposit addresses, forcing gas-station spend on every sweep while keeping their credited token value. `37e604a` `README.md:47` recommends setting `minSweep` well above one sweep fee, but nothing in code enforces it, and Path B does not depend on `minSweep`.
 - *Path B*: A misbehaving RPC returns inflated gas estimates or an OP Stack L1 fee spike occurs; a single top-up drains most of the gas station despite `MAX_FEE_GWEI`.
 
 **PoC Verification**: `test/audit-poc/h02-uncapped-gas-topup.poc.ts` deploys a mock OP Stack `GasPriceOracle` returning a 0.5 ETH L1 fee under `MAX_FEE_GWEI=100` and normal L2 `baseFee`. Sweeping 1 token triggers a single top-up of `≥ 1.125 ETH`, starving subsequent users. *(Covers Path B L1 fees; Path A and inflated gas estimates are code review only.)*

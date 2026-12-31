@@ -97,6 +97,14 @@ Calls the configured model once per simulated hour (24 calls total) with the sys
 - Paid gas API: Register the URL, `payTo`, and `maxAmount` under `x402.resources` in `policy.json`, fund the buyer address with a small stablecoin balance, and set `GAS_API_PAID=true`. Existing key directories created before Part C can initialize the buyer key via `npm run signer -- init-buyer --keys <dir>`.
 - `npm run watchdog -- --policy policy.json --xpub <xpub> --users 100 --state data/watchdog.db`: Independent SLA monitor process.
 
+## 15-Minute Reviewer Reading Order
+
+1. [THREAT_MODEL.md](THREAT_MODEL.md): assets, trust boundaries, scoped assumptions, and the `L = $2,350` derivation
+2. [POLICY.md](POLICY.md): every rule the Policy Signer enforces and why the catalog is complete
+3. [AUDIT.md](AUDIT.md): Part A1 findings with local Anvil PoCs (`make audit-poc`)
+4. [X402.md](X402.md): Part C attacks, buyer guard, and spec amendment
+5. Core code: [src/signer/engine.ts](src/signer/engine.ts) → [src/signer/settlement.ts](src/signer/settlement.ts) → [src/watchdog/watchdog.ts](src/watchdog/watchdog.ts)
+
 ## Documentation
 
 - [THREAT_MODEL.md](THREAT_MODEL.md): Assets, trust boundaries, adversary model, security invariants, property tests, and formal proofs for `L` and `L_x402`

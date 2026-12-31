@@ -1,0 +1,1783 @@
+=== src/signer/main.ts
+     1	import { parseArgs } from 'node:util'
+     2	import { assertLocalChain, connect } from '../shared/chain.ts'
+     3	import { authorizationSchema, checksumAddress, deploymentId } from '../shared/destination.ts'
+     4	import { readJsonFile } from '../shared/input.ts'
+     5	import { errorMessage } from '../shared/log.ts'
+     6	import { SignerClient } from '../shared/protocol.ts'
+     7	import { acquireLock } from '../shared/sqlite.ts'
+     8	import { canonicalUrl } from '../shared/x402.ts'
+     9	import { SignerEngine } from './engine.ts'
+    10	import { Keystore } from './keystore.ts'
+    11	import { loadPolicy } from './policy.ts'
+    12	import { serve } from './server.ts'
+    13	import { SignerStore } from './store.ts'
+    14	
+    15	const USAGE = `用法: node src/signer/main.ts <命令>
+    16	  init      --keys <目录>                       生成全新测试密钥，只打印公开信息
+    17	  start     --keys <目录> --policy <文件> --db <文件> --socket <路径>
+    18	  authorize --socket <路径> --authorization <文件>  提交离线签好的冷地址变更
+    19	  init-buyer --keys <目录>                       为已有密钥目录补一个 x402 付款账户
+    20	  reset-breaker --db <文件> --token <地址>          人工排查后恢复被熔断的代币（须先停止签名机）
+    21	  reset-x402 --db <文件> --url <资源 URL>         人工排查后恢复向该资源付款（须先停止签名机）`
+    22	
+    23	async function main(): Promise<void> {
+    24	  const { positionals, values } = parseArgs({
+    25	    allowPositionals: true,
+    26	    options: {
+    27	      keys: { type: 'string' },
+    28	      policy: { type: 'string' },
+    29	      db: { type: 'string' },
+    30	      socket: { type: 'string' },
+    31	      authorization: { type: 'string' },
+    32	      token: { type: 'string' },
+    33	      url: { type: 'string' },
+    34	    },
+    35	  })
+    36	  const need = (name: keyof typeof values): string => {
+    37	    const value = values[name]
+    38	    if (!value) throw new Error(`缺少 --${name}\n${USAGE}`)
+    39	    return value
+    40	  }
+    41	
+    42	  switch (positionals[0]) {
+    43	    case 'init': {
+    44	      const keys = Keystore.init(need('keys'))
+    45	      console.log(JSON.stringify({ xpub: keys.xpub, relayer: keys.relayer.address, x402Buyer: keys.buyer!.address, deployment: deploymentId(keys.xpub) }, null, 2))
+    46	      return
+    47	    }
+    48	    case 'init-buyer': {
+    49	      console.log(JSON.stringify({ x402Buyer: Keystore.initBuyer(need('keys')).buyer!.address }, null, 2))
+    50	      return
+    51	    }
+    52	    case 'authorize': {
+    53	      const authorization = readJsonFile(need('authorization'), '--authorization', authorizationSchema)
+    54	      console.log(JSON.stringify(await new SignerClient(need('socket')).authorizeDestination(authorization), null, 2))
+    55	      return
+    56	    }
+    57	    case 'reset-breaker': {
+    58	      console.log(offlineStore(need('db'), (s) => s.resetBreaker(checksumAddress.parse(need('token')))) ? '已恢复' : '该代币没有被熔断')
+    59	      return
+    60	    }
+    61	    case 'reset-x402': {
+    62	      const url = canonicalUrl(need('url'))
+    63	      if (!url) throw new Error('无效的 --url：必须是合法的 http/https 绝对 URL，不含用户信息与片段')
+    64	      const key = `GET ${url}`
+    65	      console.log(offlineStore(need('db'), (s) => s.resetX402(key)) ? '已恢复' : '该资源没有未交付的付款')
+    66	      return
+    67	    }
+    68	    case 'start': {
+    69	      const policy = loadPolicy(need('policy'))
+    70	      const release = acquireLock(need('db'))
+    71	      const client = connect(policy.rpcUrl)
+    72	      await assertLocalChain(client)
+    73	      const store = new SignerStore(need('db'))
+    74	      const engine = new SignerEngine(client, store, policy, Keystore.load(need('keys')))
+    75	      await engine.destination()
+    76	      const server = await serve(engine, need('socket'))
+    77	      // 签名先落盘才离开进程，所以限时内没答完的请求可以直接放弃：调用方会用同一 id 重试
+    78	      const stop = () => void server.shutdown().then(() => {
+    79	        store.close()
+    80	        release()
+    81	        process.exit(0)
+    82	      })
+    83	      process.once('SIGINT', stop)
+    84	      process.once('SIGTERM', stop)
+    85	      return
+    86	    }
+    87	    default:
+    88	      throw new Error(USAGE)
+    89	  }
+    90	}
+    91	
+    92	/** 只有拿到进程锁（签名机已停止）才能改动它的数据库。 */
+    93	function offlineStore<T>(db: string, fn: (store: SignerStore) => T): T {
+    94	  const release = acquireLock(db)
+    95	  const store = new SignerStore(db)
+    96	  try {
+    97	    return fn(store)
+    98	  } finally {
+    99	    store.close()
+   100	    release()
+   101	  }
+   102	}
+   103	
+   104	main().catch((err: unknown) => {
+   105	  console.error(errorMessage(err))
+   106	  process.exit(1)
+   107	})
+=== src/signer/server.ts
+     1	import { chmodSync, lstatSync, mkdirSync, unlinkSync } from 'node:fs'
+     2	import { createServer, type Server, type Socket } from 'node:net'
+     3	import { dirname } from 'node:path'
+     4	import { setTimeout as sleep } from 'node:timers/promises'
+     5	import { alert, errorMessage, log, toJson } from '../shared/log.ts'
+     6	import { Rejection, requestSchema, type Response } from '../shared/protocol.ts'
+     7	import type { SignerEngine } from './engine.ts'
+     8	
+     9	const MAX_REQUEST_BYTES = 64 * 1024
+    10	const IDLE_TIMEOUT_MS = 10_000
+    11	const READ_DEADLINE_MS = 10_000
+    12	/** 应答写完后留给客户端读走并关闭连接的时间。 */
+    13	const CLOSING_DEADLINE_MS = 1_000
+    14	/** 停机时留给已受理请求处理完并送达应答的时间。 */
+    15	const SHUTDOWN_GRACE_MS = 10_000
+    16	const MAX_CONNECTIONS = 64
+    17	const MAX_QUEUE_DEPTH = 64
+    18	const RATE_WINDOW_MS = 60_000
+    19	/** 非 propose 端点的分档 IPC 限流（每分钟），既不影响高频测试与 24h 加速模拟，又阻断失控进程洪泛。 */
+    20	const NON_PROPOSE_LIMITS = {
+    21	  ingress: 2_000,
+    22	  badRequest: 60,
+    23	  authorizeDestination: 30,
+    24	  x402Pay: 120,
+    25	  readAndSettle: 1_500,
+    26	} as const
+    27	
+    28	type RateBucket = keyof typeof NON_PROPOSE_LIMITS
+    29	
+    30	class SlidingLimiter {
+    31	  readonly #hits: Record<RateBucket, number[]> = { ingress: [], badRequest: [], authorizeDestination: [], x402Pay: [], readAndSettle: [] }
+    32	
+    33	  admit(bucket: RateBucket, now = Date.now()): boolean {
+    34	    const list = this.#hits[bucket]
+    35	    const cutoff = now - RATE_WINDOW_MS
+    36	    while (list.length > 0 && list[0]! <= cutoff) list.shift()
+    37	    if (list.length >= NON_PROPOSE_LIMITS[bucket]) return false
+    38	    list.push(now)
+    39	    return true
+    40	  }
+    41	}
+    42	
+    43	export interface ServeOptions {
+    44	  idleTimeoutMs?: number
+    45	  readDeadlineMs?: number
+    46	}
+    47	
+    48	/** shutdown：不再接受连接，断开还没发完请求的连接，限时等已受理的请求答完；可重复调用。返回之后不会再有应答送出。 */
+    49	export type SignerServer = Server & { shutdown: () => Promise<void> }
+    50	
+    51	/** 只监听 Unix socket（0600，目录 0700），没有任何网络端口。调用方须先持有进程锁。 */
+    52	export async function serve(engine: SignerEngine, socketPath: string, options?: ServeOptions): Promise<SignerServer> {
+    53	  const idleTimeoutMs = options?.idleTimeoutMs ?? IDLE_TIMEOUT_MS
+    54	  const readDeadlineMs = options?.readDeadlineMs ?? READ_DEADLINE_MS
+    55	  mkdirSync(dirname(socketPath), { recursive: true, mode: 0o700 })
+    56	  // 已持有进程锁，残留的 socket 只可能来自被 kill 的旧进程；其他任何东西（含悬空符号链接）都不是我们留下的，不删也不跟随
+    57	  const leftover = lstatSync(socketPath, { throwIfNoEntry: false })
+    58	  if (leftover && !leftover.isSocket()) throw new Error('signer socket 路径已被其他文件占用，拒绝启动')
+    59	  if (leftover) unlinkSync(socketPath)
+    60	
+    61	  // 所有请求严格串行：nonce 分配、预算检查与落盘之间不允许交错；限制队列深度并在出队前跳过已断开连接
+    62	  let queue: Promise<unknown> = Promise.resolve()
+    63	  let queued = 0
+    64	  const limiter = new SlidingLimiter()
+    65	  const enqueue = (socket: Socket, isClosed: () => boolean, line: string): Promise<Response | null> => {
+    66	    if (queued >= MAX_QUEUE_DEPTH) {
+    67	      return Promise.resolve({ ok: false, code: 'BUSY', message: '签名机请求队列已满，请稍后重试' })
+    68	    }
+    69	    queued++
+    70	    const result = queue.then(async (): Promise<Response | null> => {
+    71	      if (isClosed() || socket.destroyed || socket.readableEnded || !socket.writable) return null
+    72	      // 有并发积压时先让出一轮事件循环，确保 libuv 及时收到客户端已断开的 end/close 事件
+    73	      if (queued > 1) await new Promise<void>((r) => setImmediate(r))
+    74	      if (isClosed() || socket.destroyed || socket.readableEnded || !socket.writable) return null
+    75	      return handle(engine, line, limiter)
+    76	    })
+    77	    queue = result.finally(() => { queued-- })
+    78	    return result
+    79	  }
+    80	
+    81	  /** 每个连接只经过三个阶段：读请求（限时）、处理（不限时，签名机串行，可能要排队）、送达应答（限时）；值为是否已受理。 */
+    82	  const connections = new Map<Socket, boolean>()
+    83	  const server = createServer((socket: Socket) => {
+    84	    connections.set(socket, false)
+    85	    let buffer = ''
+    86	    let received = 0
+    87	    let done = false
+    88	    let closed = false
+    89	    const deadline = setTimeout(() => {
+    90	      if (!done) markClosed()
+    91	    }, readDeadlineMs)
+    92	    deadline.unref?.()
+    93	    const clearDeadline = () => clearTimeout(deadline)
+    94	    const markClosed = () => {
+    95	      closed = true
+    96	      clearDeadline()
+    97	      if (!socket.destroyed) socket.destroy()
+    98	    }
+    99	    socket.setEncoding('utf8')
+   100	    socket.setTimeout(idleTimeoutMs, () => done || markClosed())
+   101	    socket.on('error', markClosed)
+   102	    socket.on('end', markClosed)
+   103	    socket.on('close', () => {
+   104	      closed = true
+   105	      connections.delete(socket)
+   106	      clearDeadline()
+   107	    })
+   108	    socket.on('data', (chunk: string) => {
+   109	      if (done || closed) return // 一问一答，多余的数据读出即弃，否则收不到对端断开的通知
+   110	      buffer += chunk
+   111	      received += Buffer.byteLength(chunk)
+   112	      if (received > MAX_REQUEST_BYTES) return markClosed()
+   113	      const end = buffer.indexOf('\n')
+   114	      if (end < 0) return
+   115	      done = true
+   116	      connections.set(socket, true)
+   117	      clearDeadline()
+   118	      void enqueue(socket, () => closed, buffer.slice(0, end)).then((response) => {
+   119	        if (response === null || closed || socket.destroyed || !socket.writable) return socket.destroy()
+   120	        // 对端可以一直不读、也不关自己那一半：不主动断开，这样的连接占满名额后，签名机就再也不受理任何请求
+   121	        socket.end(`${toJson(response)}\n`, () => socket.destroy())
+   122	        setTimeout(() => socket.destroy(), CLOSING_DEADLINE_MS).unref()
+   123	      })
+   124	    })
+   125	  })
+   126	  server.maxConnections = MAX_CONNECTIONS
+   127	  const mask = process.umask(0o177)
+   128	  try {
+   129	    await new Promise<void>((resolve, reject) => server.once('error', reject).listen(socketPath, resolve))
+   130	  } finally {
+   131	    process.umask(mask)
+   132	  }
+   133	  chmodSync(socketPath, 0o600)
+   134	  log.info('签名机就绪')
+   135	
+   136	  let stopping: Promise<void> | undefined
+   137	  const shutdown = () => (stopping ??= (async () => {
+   138	    const closed = new Promise<void>((resolve) => server.close(() => resolve()))
+   139	    for (const [socket, accepted] of connections) if (!accepted) socket.destroy()
+   140	    await Promise.race([closed, sleep(SHUTDOWN_GRACE_MS, undefined, { ref: false })])
+   141	    for (const socket of connections.keys()) socket.destroy()
+   142	    await closed
+   143	  })())
+   144	  return Object.assign(server, { shutdown })
+   145	}
+   146	
+   147	async function handle(engine: SignerEngine, line: string, limiter: SlidingLimiter): Promise<Response> {
+   148	  try {
+   149	    // F-07：解析前即施加总入站速率限制，防止畸形报文绕过全部限流桶
+   150	    if (!limiter.admit('ingress')) {
+   151	      throw new Rejection('RATE_LIMITED', 'IPC 请求总频率超过上限')
+   152	    }
+   153	    let json: unknown
+   154	    try {
+   155	      json = JSON.parse(line)
+   156	    } catch {
+   157	      if (!limiter.admit('badRequest')) throw new Rejection('RATE_LIMITED', '非法请求频率超过上限')
+   158	      throw new Rejection('BAD_REQUEST', '不是合法的 JSON')
+   159	    }
+   160	    const parsed = requestSchema.safeParse(json)
+   161	    if (!parsed.success) {
+   162	      // F-07：R1 schema 拒绝的 propose 请求（如夹带 to/data/nonce）同样计入 R19 每小时提案速率上限，与 POLICY.md R19 一致
+   163	      if (typeof json === 'object' && json !== null && (json as Record<string, unknown>).op === 'propose') {
+   164	        await engine.countRejectedProposal()
+   165	      } else if (!limiter.admit('badRequest')) {
+   166	        throw new Rejection('RATE_LIMITED', '非法请求频率超过上限')
+   167	      }
+   168	      throw new Rejection('BAD_REQUEST', parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; '))
+   169	    }
+   170	    const request = parsed.data
+   171	    if (request.op !== 'propose') {
+   172	      const bucket: RateBucket = request.op === 'authorizeDestination'
+   173	        ? 'authorizeDestination'
+   174	        : request.op === 'x402.pay'
+   175	          ? 'x402Pay'
+   176	          : 'readAndSettle'
+   177	      if (!limiter.admit(bucket)) {
+   178	        throw new Rejection('RATE_LIMITED', `IPC 请求 ${request.op} 频率超过上限`)
+   179	      }
+   180	    }
+   181	    switch (request.op) {
+   182	      case 'status':
+   183	        return { ok: true, result: await engine.status() }
+   184	      case 'propose':
+   185	        return { ok: true, result: await engine.propose(request.proposal) }
+   186	      case 'settle':
+   187	        return { ok: true, result: await engine.settle(request.id) }
+   188	      case 'authorizeDestination':
+   189	        return { ok: true, result: await engine.authorizeDestination(request.authorization) }
+   190	      case 'x402.pay':
+   191	        return { ok: true, result: await engine.x402.pay(request.request) }
+   192	      case 'x402.settle':
+   193	        return { ok: true, result: await engine.x402.settle(request.id) }
+   194	      case 'x402.delivered':
+   195	        await engine.x402.delivered(request.id)
+   196	        return { ok: true, result: null }
+   197	    }
+   198	  } catch (err) {
+   199	    if (err instanceof Rejection) {
+   200	      log.warn('拒绝请求', { code: err.code, reason: err.message })
+   201	      return { ok: false, code: err.code, message: err.message }
+   202	    }
+   203	    alert('signer-internal', '签名机内部错误', { error: errorMessage(err) })
+   204	    return { ok: false, code: 'INTERNAL', message: errorMessage(err) }
+   205	  }
+   206	}
+=== src/signer/x402-guard.ts
+     1	import { randomBytes } from 'node:crypto'
+     2	import type { Address, Hash, Hex } from 'viem'
+     3	import { eip3009Abi, erc20Abi, eventsFrom, finalHeight, pinnedTo, type Client } from '../shared/chain.ts'
+     4	import { crashpoint } from '../shared/crashpoint.ts'
+     5	import { alert, log } from '../shared/log.ts'
+     6	import { Rejection, type RejectionCode, type X402Request, type X402Settlement, type X402Status } from '../shared/protocol.ts'
+     7	import {
+     8	  bindingNonce, canonicalUrl, encodeHeader, NETWORK, paymentRequiredSchema, requestBinding, requirementsSchema, transferTypedData, X402_VERSION,
+     9	  type PaymentPayload, type PaymentRequirements,
+    10	} from '../shared/x402.ts'
+    11	import type { Clock } from './clock.ts'
+    12	import type { Keystore } from './keystore.ts'
+    13	import type { Policy, TokenPolicy } from './policy.ts'
+    14	import type { SignerStore, X402Payment } from './store.ts'
+    15	
+    16	const DAY_MS = 86_400_000
+    17	/** 规范建议单个头不超过 8,190 字节；构造付款负载时严格遵守，防止不可信报价反射膨胀。 */
+    18	const MAX_PAYLOAD_HEADER_CHARS = 8_190
+    19	/**
+    20	 * 签发后留给响应送达并登记交付的时间：客户端两次各 15 秒的 HTTP 尝试，再留 15 秒给 IPC、RPC 与慢区块。
+    21	 * 按签名机自身时钟（guards.clock：生产用系统时钟，确定性模拟用链上时钟）从签发时刻起算，不采信报价里的超时。
+    22	 */
+    23	const DELIVERY_GRACE_MS = 45_000
+    24	const HEX64 = /^[0-9a-f]{64}$/
+    25	/** 只认识这些 extra 字段。splits 等未知字段可能改变付款含义，一律视为不支持。 */
+    26	const KNOWN_EXTRA = new Set(['assetTransferMethod', 'paymentFlow', 'name', 'version', 'requestBindingProfile', 'requestBindingParams', 'requestHash'])
+    27	
+    28	type X402Policy = NonNullable<Policy['x402']>
+    29	type Resource = X402Policy['resources'][number]
+    30	
+    31	/**
+    32	 * x402 买方防护：签名机内的确定性规则，不含 LLM，也不查询任何外部信誉。
+    33	 * 使用独立的小额账户付款，与充值地址、relayer、冷钱包没有任何资金往来。
+    34	 * 报价（PAYMENT-REQUIRED）没有签名，按不可信输入处理：它只能在策略允许的范围内被选中，不能提供任何参数。
+    35	 */
+    36	export class X402Guard {
+    37	  readonly #client: Client
+    38	  readonly #store: SignerStore
+    39	  readonly #policy: Policy
+    40	  readonly #keys: Keystore
+    41	  readonly #clock: Clock
+    42	
+    43	  constructor(client: Client, store: SignerStore, policy: Policy, keys: Keystore, clock: Clock) {
+    44	    this.#client = client
+    45	    this.#store = store
+    46	    this.#policy = policy
+    47	    this.#keys = keys
+    48	    this.#clock = clock
+    49	    if (!policy.x402) return
+    50	    if (!keys.buyer) throw new Error('策略启用了 x402，但密钥目录里没有付款账户，请先执行 init-buyer')
+    51	    store.pin('x402-buyer', keys.buyer.address)
+    52	    const coldAddresses = store.authorizations().map((a) => a.change.newDestination)
+    53	    const own = [keys.buyer.address, keys.relayer.address, ...policy.guardians, ...policy.tokens.map((t) => t.address), ...coldAddresses]
+    54	    if (policy.x402.resources.some((r) => own.includes(r.payTo) || keys.hasDepositAddress(r.payTo, policy.maxIndex))) {
+    55	      throw new Error('x402 收款地址不能是系统自己的账户、充值地址、冷地址、保管人或代币合约')
+    56	    }
+    57	  }
+    58	
+    59	  async status(): Promise<X402Status | null> {
+    60	    const { x402 } = this.#policy
+    61	    if (!x402) return null
+    62	    const now = await this.#clock.now()
+    63	    return {
+    64	      buyer: this.#keys.buyer!.address,
+    65	      asset: x402.asset,
+    66	      dailyBudget: x402.dailyBudget.toString(),
+    67	      charged: sum(this.#store.x402Charged(now - DAY_MS)).toString(),
+    68	      resources: x402.resources.map((r) => ({
+    69	        method: r.method, url: r.url, payTo: r.payTo, suspended: this.#overdue(keyOf(r), now),
+    70	      })),
+    71	    }
+    72	  }
+    73	
+    74	  /** 为一次资源请求签出至多一份付款授权。 */
+    75	  async pay(request: X402Request): Promise<PaymentPayload> {
+    76	    try {
+    77	      return await this.#pay(request)
+    78	    } catch (err) {
+    79	      if (err instanceof Rejection && QUOTE_ATTACKS.has(err.code)) {
+    80	        alert(`x402-quote:${err.code}`, 'x402 报价与策略不符，疑似被篡改', { code: err.code, url: request.url })
+    81	      }
+    82	      throw err
+    83	    }
+    84	  }
+    85	
+    86	  async #pay(request: X402Request): Promise<PaymentPayload> {
+    87	    const { x402 } = this.#policy
+    88	    if (!x402) throw new Rejection('X402_DISABLED', '策略没有启用 x402 付款')
+    89	    const token = this.#policy.tokens.find((t) => t.address === x402.asset)!
+    90	    if (this.#store.paused(token.address)) throw new Rejection('TOKEN_PAUSED', '该代币已熔断，停止 x402 付款，等待人工排查')
+    91	
+    92	    // 1. 不访问网络的检查：资源、报价、收款人、金额
+    93	    const resource = findResource(x402, request)
+    94	    const { quote, accepted } = select(resource, token, request)
+    95	    const terms = JSON.stringify([keyOf(resource), accepted.payTo, accepted.amount, accepted.asset, accepted.extra.requestHash ?? null])
+    96	
+    97	    // 2. 先按链上事实更新未决付款，再判断能否付新的一笔
+    98	    const now = await this.#clock.now()
+    99	    for (const payment of this.#store.x402Open()) await this.#refresh(payment, now)
+   100	
+   101	    const existing = this.#store.x402Payment(request.id)
+   102	    if (existing) return replay(existing, terms)
+   103	
+   104	    const recent = this.#store.x402Latest(keyOf(resource))
+   105	    if (recent?.status === 'open') throw new Rejection('PAYMENT_PENDING', '该资源的上一笔付款尚无结论，不会再签新的授权')
+   106	    this.#requireNotSuspended(keyOf(resource), now)
+   107	    if (recent && now - recent.signedAt < x402.cooldownSeconds * 1000) throw new Rejection('COOLDOWN', '该资源仍在付款冷却期内')
+   108	    if (recent && delivering(recent, now)) throw new Rejection('PAYMENT_PENDING', '该资源上一笔付款的响应可能还在路上，不会再签新的授权')
+   109	
+   110	    const amount = BigInt(accepted.amount)
+   111	    if (sum(this.#store.x402Charged(now - DAY_MS)) + amount > x402.dailyBudget) {
+   112	      throw new Rejection('BUDGET_EXCEEDED', 'x402 滑动 24 小时预算已用完')
+   113	    }
+   114	    const buyer = this.#keys.buyer!
+   115	    // 已上链、尚未终结的付款已经从余额里扣掉了，不能再扣一次；余额与授权状态必须取自同一个区块
+   116	    const { timestamp, number, hash } = await this.#client.getBlock({ blockTag: 'latest' })
+   117	    const chain = pinnedTo(this.#client, hash)
+   118	    const [balance, ...spent] = await Promise.all([
+   119	      chain.readContract({ address: token.address, abi: erc20Abi, functionName: 'balanceOf', args: [buyer.address] }),
+   120	      ...this.#store.x402Open().map(async (open) => ((await this.#used(token.address, open.nonce, undefined, chain)) ? 0n : open.amount)),
+   121	    ])
+   122	    if (balance < spent.reduce((total, v) => total + v, 0n) + amount) throw new Rejection('INSUFFICIENT_BALANCE', 'x402 付款账户余额不足')
+   123	
+   124	    // 3. 构造授权：每个字段都来自策略、链上状态或本机随机数
+   125	    const binding = requestBinding({ method: resource.method, url: resource.url })
+   126	    const salt: Hex = `0x${randomBytes(32).toString('hex')}`
+   127	    const nonce = bindingNonce(accepted, binding.requestHash, salt)
+   128	    if (await this.#used(token.address, nonce)) throw new Rejection('NONCE_CONSUMED', '授权 nonce 已在链上使用')
+   129	    const authorization = {
+   130	      from: buyer.address, to: resource.payTo, value: accepted.amount, validAfter: '0',
+   131	      validBefore: (timestamp + BigInt(Math.min(x402.authorizationTtlSeconds, accepted.maxTimeoutSeconds))).toString(), nonce,
+   132	    }
+   133	    const signature = await buyer.signTypedData!(transferTypedData(token.address, token.domain!, authorization))
+   134	    // 不回显不可信报价中的任意扩展字段与多余资源属性，避免头部反射膨胀突破 HTTP 限制
+   135	    const safeResource = {
+   136	      url: resource.url,
+   137	      ...(typeof quote.resource.description === 'string' ? { description: quote.resource.description.slice(0, 256) } : {}),
+   138	      ...(typeof quote.resource.mimeType === 'string' ? { mimeType: quote.resource.mimeType.slice(0, 128) } : {}),
+   139	    }
+   140	    const payload: PaymentPayload = {
+   141	      x402Version: X402_VERSION,
+   142	      resource: safeResource,
+   143	      accepted,
+   144	      payload: { signature, authorization, ...(accepted.extra.requestHash !== undefined && { salt }) },
+   145	      extensions: {},
+   146	    }
+   147	    if (encodeHeader(payload).length > MAX_PAYLOAD_HEADER_CHARS) {
+   148	      throw new Rejection('QUOTE_UNSUPPORTED', '构造出的 x402 付款头超过规范大小上限')
+   149	    }
+   150	
+   151	    this.#store.addX402Payment({
+   152	      id: request.id, resource: keyOf(resource), terms, payload: JSON.stringify(payload), amount, nonce, salt,
+   153	      validBefore: Number(authorization.validBefore), startBlock: Number(number), status: 'open', settledHash: null,
+   154	      // 送达宽限从授权真正交出去时算起：前面那些链上查询可能很慢，不能算在商家头上
+   155	      signedAt: await this.#clock.now(),
+   156	    })
+   157	    crashpoint('signer:after-x402-persist')
+   158	    // 授权是持有即可用的付款凭证，不写入日志
+   159	    log.info('已签 x402 付款', { id: request.id, url: resource.url, payTo: resource.payTo, amount: accepted.amount })
+   160	    return payload
+   161	  }
+   162	
+   163	  /** 以链上事实为准，不采信服务端返回的 PAYMENT-RESPONSE。 */
+   164	  async settle(id: string): Promise<X402Settlement> {
+   165	    const payment = this.#store.x402Payment(id)
+   166	    if (!payment) throw new Rejection('UNKNOWN_OPERATION', '没有该付款的签名记录')
+   167	    if (payment.status === 'open') await this.#refresh(payment, await this.#clock.now())
+   168	    const { status, settledHash } = this.#store.x402Payment(id)!
+   169	    return { status: status === 'open' ? 'pending' : status, hash: settledHash }
+   170	  }
+   171	
+   172	  /** 调用方确认拿到了资源。只影响「收款不交付」的计数，放宽不了金额、频率与收款人；已触发 R35 熔断的资源只能离线手工 reset-x402。 */
+   173	  async delivered(id: string): Promise<void> {
+   174	    const x402 = this.#policy.x402
+   175	    if (!x402) throw new Rejection('X402_DISABLED', '策略未启用 x402 付款')
+   176	    const resource = this.#store.x402Payment(id)?.resource
+   177	    if (resource === undefined) throw new Rejection('UNKNOWN_OPERATION', '没有该付款的签名记录')
+   178	    const now = await this.#clock.now()
+   179	    for (const open of this.#store.x402Open()) if (open.resource === resource) await this.#refresh(open, now)
+   180	    this.#requireNotSuspended(resource, now)
+   181	    const payment = this.#store.x402Payment(id)!
+   182	    if (payment.status === 'expired') {
+   183	      throw new Rejection('UNKNOWN_OPERATION', '已过期的未付款记录不能标记为已交付')
+   184	    }
+   185	    if (payment.delivered) return
+   186	    // 新付款签出就意味着旧付款早已超时：补登旧单只会清掉它的未交付记录，让资源逃过 R35
+   187	    if (this.#store.x402Latest(resource)!.id !== id) throw new Rejection('OPERATION_CLOSED', '该资源已有更新的付款，旧付款不能再标记为已交付')
+   188	    if (!this.#store.x402Delivered(id)) throw new Rejection('UNKNOWN_OPERATION', '没有该付款的签名记录')
+   189	  }
+   190	
+   191	  /** 未交付次数是否已达上限。响应还在路上的那一笔不算：任何请求都可能先一步把它记成已结算，不能因此当成违约。 */
+   192	  #overdue(resource: string, now: number): boolean {
+   193	    if (this.#store.x402Suspended(resource)) return true
+   194	    const latest = this.#store.x402Latest(resource)
+   195	    return this.#store.x402Undelivered(resource) - (latest && delivering(latest, now) ? 1 : 0) >= this.#policy.x402!.maxUndelivered
+   196	  }
+   197	
+   198	  /** R35。暂停一经认定就落盘，之后的交付声明不能解除它。 */
+   199	  #requireNotSuspended(resource: string, now: number): void {
+   200	    if (!this.#overdue(resource, now)) return
+   201	    if (this.#store.suspendX402(resource, now)) {
+   202	      alert(`x402-suspended:${resource}`, '资源多次收款而未交付，已停止向它付款', { resource })
+   203	    }
+   204	    throw new Rejection('RESOURCE_SUSPENDED', '该资源多次收款而未交付，已暂停付款，需离线手工 reset-x402 恢复')
+   205	  }
+   206	
+   207	  /** 只更新链上事实，不判定资源是否违约。 */
+   208	  async #refresh(payment: X402Payment, now: number): Promise<void> {
+   209	    const final = await finalHeight(this.#client, this.#policy.finality)
+   210	    if (final < 0) return
+   211	    const token = this.#policy.x402!.asset
+   212	    const blockNumber = BigInt(final)
+   213	    if (await this.#used(token, payment.nonce, blockNumber)) {
+   214	      this.#store.concludeX402(payment.id, 'settled', await this.#settlementHash(token, payment, blockNumber), now)
+   215	      return
+   216	    }
+   217	    // 只有最终区块的时间也越过有效期，这份授权才永远不可能再上链
+   218	    const { timestamp } = await this.#client.getBlock({ blockNumber })
+   219	    if (Number(timestamp) >= payment.validBefore) this.#store.concludeX402(payment.id, 'expired', null, now)
+   220	  }
+   221	
+   222	  async #settlementHash(token: Address, payment: X402Payment, toBlock: bigint): Promise<Hash | null> {
+   223	    const [event] = await this.#client.getContractEvents({
+   224	      address: token, abi: eip3009Abi, eventName: 'AuthorizationUsed', args: { authorizer: this.#keys.buyer!.address, nonce: payment.nonce },
+   225	      fromBlock: eventsFrom(payment.startBlock, toBlock), toBlock,
+   226	    })
+   227	    return event?.transactionHash ?? null
+   228	  }
+   229	
+   230	  #used(token: Address, nonce: Hex, blockNumber?: bigint, client = this.#client): Promise<boolean> {
+   231	    return client.readContract({
+   232	      address: token, abi: eip3009Abi, functionName: 'authorizationState', args: [this.#keys.buyer!.address, nonce],
+   233	      ...(blockNumber === undefined ? {} : { blockNumber }),
+   234	    })
+   235	  }
+   236	}
+   237	
+   238	/** 已扣款、尚未登记交付，但响应可能还在路上。 */
+   239	const delivering = (p: X402Payment, now: number): boolean => p.status === 'settled' && !p.delivered && now < p.signedAt + DELIVERY_GRACE_MS
+   240	
+   241	/** 说明报价被改过，而不只是服务暂时不可用的错误码。 */
+   242	const QUOTE_ATTACKS = new Set<RejectionCode>(['RESOURCE_MISMATCH', 'WRONG_CHAIN', 'ASSET_NOT_ALLOWED', 'PAYEE_NOT_ALLOWED', 'PRICE_TOO_HIGH', 'QUOTE_UNSUPPORTED'])
+   243	
+   244	export const keyOf = (r: { method: string; url: string }): string => `${r.method} ${r.url}`
+   245	
+   246	/** 未登记的资源直接拒绝：没有外部信誉数据时，不存在「看起来可信」这种中间状态。 */
+   247	function findResource(x402: X402Policy, request: X402Request): Resource {
+   248	  const url = canonicalUrl(request.url)
+   249	  const resource = x402.resources.find((r) => r.method === request.method && r.url === url)
+   250	  if (!resource) throw new Rejection('RESOURCE_NOT_ALLOWED', '该资源没有登记，缺少收款人与价格依据，默认拒付')
+   251	  return resource
+   252	}
+   253	
+   254	/** 逐条过滤报价里的付款选项；某一条把选项全部滤掉时，就以那一条的错误码拒绝。 */
+   255	function select(resource: Resource, token: TokenPolicy, request: X402Request) {
+   256	  const parsed = paymentRequiredSchema.safeParse(request.required)
+   257	  if (!parsed.success) throw new Rejection('QUOTE_INVALID', '不是合法的 x402 v2 报价')
+   258	  const quote = parsed.data
+   259	  if (canonicalUrl(quote.resource.url) !== resource.url) throw new Rejection('RESOURCE_MISMATCH', '报价对应的资源不是所请求的资源')
+   260	
+   261	  let options: PaymentRequirements[] = quote.accepts.flatMap((a) => {
+   262	    const option = requirementsSchema.safeParse(a)
+   263	    return option.success ? [option.data] : []
+   264	  })
+   265	  const keep = (code: RejectionCode, message: string, test: (r: PaymentRequirements) => boolean) => {
+   266	    options = options.filter(test)
+   267	    if (options.length === 0) throw new Rejection(code, message)
+   268	  }
+   269	  const { requestHash } = requestBinding(resource)
+   270	  keep('QUOTE_INVALID', '报价里没有格式正确的付款选项', () => true)
+   271	  keep('WRONG_CHAIN', '报价的网络不是本地测试链', (r) => r.network === NETWORK)
+   272	  keep('QUOTE_UNSUPPORTED', '付款方案不受支持', (r) =>
+   273	    r.scheme === 'exact' && (r.extra.assetTransferMethod ?? 'eip3009') === 'eip3009'
+   274	    // upfront 与 escrow 会在交付之前扣款
+   275	    && (r.extra.paymentFlow ?? 'authorization') === 'authorization' && Object.keys(r.extra).every((k) => KNOWN_EXTRA.has(k)))
+   276	  keep('ASSET_NOT_ALLOWED', '报价的资产不是策略指定的稳定币', (r) =>
+   277	    r.asset === token.address && r.extra.name === token.domain!.name && r.extra.version === token.domain!.version)
+   278	  keep('PAYEE_NOT_ALLOWED', '收款地址与登记的不符', (r) => r.payTo === resource.payTo)
+   279	  keep('PRICE_TOO_HIGH', '金额为零或超过该资源的登记价格上限', (r) => BigInt(r.amount) > 0n && BigInt(r.amount) <= resource.maxAmount)
+   280	  keep('RESOURCE_MISMATCH', '报价绑定的是另一个请求', (r) => r.extra.requestHash === undefined || r.extra.requestHash === requestHash)
+   281	  keep('QUOTE_UNSUPPORTED', '报价的请求绑定字段不符合规范或不被支持', (r) => validRequestBinding(r.extra))
+   282	  return { quote, accepted: options.reduce((a, b) => (BigInt(b.amount) < BigInt(a.amount) ? b : a)) }
+   283	}
+   284	
+   285	/** 严格按 X402.md 第 3 节 Schema 校验请求绑定三元组的 dependentRequired、enum 与参数格式。 */
+   286	function validRequestBinding(extra: Record<string, unknown>): boolean {
+   287	  const { requestBindingProfile: profile, requestBindingParams: params, requestHash: hash } = extra
+   288	  const present = [profile !== undefined, params !== undefined, hash !== undefined]
+   289	  if (present.every((p) => !p)) return true
+   290	  if (!present.every(Boolean)) return false
+   291	  if (profile !== 'http:1') return false
+   292	  if (typeof hash !== 'string' || !HEX64.test(hash)) return false
+   293	  if (typeof params !== 'object' || params === null || Array.isArray(params)) return false
+   294	  const keys = Object.keys(params)
+   295	  if (!keys.every((k) => k === 'headers')) return false
+   296	  const headers = (params as Record<string, unknown>).headers
+   297	  return Array.isArray(headers) && headers.length === 0
+   298	}
+   299	
+   300	/** 同一个逻辑请求永远只有一份授权：未决时原样交回，有结论后不再签。 */
+   301	function replay(existing: X402Payment, terms: string): PaymentPayload {
+   302	  if (existing.terms !== terms) throw new Rejection('ID_REUSED', '同一 id 对应了不同的资源或付款条款')
+   303	  if (existing.status === 'settled') throw new Rejection('ALREADY_PAID', '该请求已在链上付过款')
+   304	  if (existing.status === 'expired') throw new Rejection('OPERATION_CLOSED', '该请求的授权已过期')
+   305	  return JSON.parse(existing.payload) as PaymentPayload
+   306	}
+   307	
+   308	function sum(list: { amount: bigint }[]): bigint {
+   309	  return list.reduce((total, p) => total + p.amount, 0n)
+   310	}
+=== src/signer/policy.ts
+     1	import { parseEther, parseGwei, parseUnits, zeroAddress } from 'viem'
+     2	import { z } from 'zod'
+     3	import { finalitySchema, LOCAL_CHAIN_ID, localRpcUrl } from '../shared/chain.ts'
+     4	import { checksumAddress, GUARDIAN_COUNT } from '../shared/destination.ts'
+     5	import { readJsonFile } from '../shared/input.ts'
+     6	import { canonicalUrl } from '../shared/x402.ts'
+     7	
+     8	const nonZeroAddress = checksumAddress.refine((v) => v !== zeroAddress, '不能为零地址')
+     9	
+    10	const decimal = z
+    11	  .string()
+    12	  .regex(/^\d+(\.\d+)?$/, '必须是十进制数字字符串')
+    13	  .refine((v) => /[1-9]/.test(v), '必须大于 0')
+    14	const ether = decimal.transform((v) => parseEther(v)).refine((v) => v > 0n, '精度截断后必须大于 0')
+    15	const gwei = decimal.transform((v) => parseGwei(v)).refine((v) => v > 0n, '精度截断后必须大于 0')
+    16	const usd = decimal.transform((v) => parseUnits(v, 6)).refine((v) => v > 0n, '精度截断后必须大于 0')
+    17	const gasLimit = z.int().min(21_000).max(1_000_000).transform(BigInt)
+    18	
+    19	const tokenSchema = z
+    20	  .strictObject({
+    21	    symbol: z.string().min(1),
+    22	    address: nonZeroAddress,
+    23	    decimals: z.int().min(0).max(36),
+    24	    /** eip3009：签名中继，无需预注 gas；erc20：由受控 gas 站补 gas。 */
+    25	    mode: z.enum(['eip3009', 'erc20']),
+    26	    /** eip3009 必填：代币合约的 EIP-712 域。 */
+    27	    domain: z.strictObject({ name: z.string(), version: z.string() }).optional(),
+    28	    minSweep: decimal,
+    29	    /** 一个代币值多少原生币。由运维给出的保守固定值，不接受在线价格。 */
+    30	    nativePerToken: ether,
+    31	    /** 已签名但尚未核实到账的总量上限，即该代币突然变恶意时最多能损失多少。 */
+    32	    maxUnverified: decimal,
+    33	    /** 一个代币的美元价格上界，只用于推导损失上界 L。 */
+    34	    usdCeiling: usd,
+    35	  })
+    36	  .refine((t) => t.mode === 'erc20' || t.domain !== undefined, 'eip3009 代币必须提供 domain')
+    37	  .transform((t) => ({ ...t, minSweep: parseUnits(t.minSweep, t.decimals), maxUnverified: parseUnits(t.maxUnverified, t.decimals) }))
+    38	  .refine((t) => t.minSweep > 0n, 'minSweep 小于代币最小单位')
+    39	  .refine((t) => t.maxUnverified >= t.minSweep, 'maxUnverified 不能小于 minSweep，否则永远无法归集')
+    40	
+    41	/** Part C：x402 小额付款。整段省略即禁用。 */
+    42	const x402Schema = z.strictObject({
+    43	  /** 付款用的稳定币，必须是 tokens 里的 eip3009 代币。 */
+    44	  asset: nonZeroAddress,
+    45	  /** 滑动 24 小时付款总额上限。 */
+    46	  dailyBudget: decimal,
+    47	  /** 授权有效期上限；报价要求更短时取更短的。 */
+    48	  authorizationTtlSeconds: z.int().min(10).max(600),
+    49	  /** 同一资源两次付款的最小间隔。 */
+    50	  cooldownSeconds: z.int().min(0).max(86_400),
+    51	  /** 连续这么多次已收款却未确认交付，就停止向该资源付款，等待人工恢复。 */
+    52	  maxUndelivered: z.int().min(1),
+    53	  /** 唯一的收款依据：只有登记过的资源才付款，收款人与价格以这里为准。 */
+    54	  resources: z.array(z.strictObject({
+    55	    method: z.literal('GET'),
+    56	    /** 完整 URL，含查询串；请求与报价都必须与它完全相同。 */
+    57	    url: localRpcUrl.refine((v) => canonicalUrl(v) === v, '必须是归一化后的绝对 URL，不含用户信息与片段'),
+    58	    payTo: nonZeroAddress,
+    59	    maxAmount: decimal,
+    60	  })).min(1).refine((list) => new Set(list.map((r) => r.url)).size === list.length, '资源重复'),
+    61	})
+    62	
+    63	/** 签名机的全部策略。任何一项都不能由在线服务覆盖；冷地址不在这里，只能走离线授权。 */
+    64	export const policySchema = z.strictObject({
+    65	  chainId: z.literal(LOCAL_CHAIN_ID),
+    66	  rpcUrl: localRpcUrl,
+    67	  finality: finalitySchema,
+    68	  guardians: z
+    69	    .array(nonZeroAddress)
+    70	    .length(GUARDIAN_COUNT)
+    71	    .refine((g) => new Set(g).size === g.length, '保管人地址重复'),
+    72	  /** 允许签名的最大充值地址序号（上限 20,000，兼顾容量与冷地址查重及 Watchdog 扫查上界）。 */
+    73	  maxIndex: z.int().min(0).max(20_000),
+    74	  nativeMinSweep: ether,
+    75	  tokens: z.array(tokenSchema).refine((list) => new Set(list.map((t) => t.address)).size === list.length, '代币地址重复'),
+    76	  limits: z.strictObject({
+    77	    maxFeePerGasGwei: gwei,
+    78	    maxPriorityFeePerGasGwei: gwei,
+    79	    /** R8b 动态市场溢价护栏（可选）：新提案 maxFeePerGas 不得超过 max(baseFee × 倍数 + tip, baseFee + 缓冲)。 */
+    80	    maxFeeBaseMultiplier: z.int().min(1).max(20).transform(BigInt).optional(),
+    81	    maxFeeBaseBufferGwei: gwei.optional(),
+    82	    gas: z.strictObject({ native: gasLimit, erc20: gasLimit, eip3009: gasLimit, topUp: gasLimit }),
+    83	    /** 单笔交易手续费上限，包含 L2 执行费、L1 数据费和 operator fee。 */
+    84	    maxCostPerTx: ether,
+    85	    /** 被归集资产的价值至少是手续费的多少倍。 */
+    86	    minValueToCost: z.int().min(1).transform(BigInt),
+    87	    /** 单次补 gas 上限，以及单地址 24 小时累计上限。 */
+    88	    maxTopUp: ether,
+    89	    maxTopUpPerAddressDaily: ether,
+    90	    /** relayer 24 小时总支出硬顶：补 gas 金额 + relayer 付出的全部手续费。 */
+    91	    relayerDailyBudget: ether,
+    92	  }),
+    93	  /** Part B：假设提案方（LLM Agent）完全失控时仍然成立的护栏。没有默认值，漏配即拒绝启动。规则说明见 POLICY.md。 */
+    94	  guards: z.strictObject({
+    95	    /** 滑动窗口的时间来源；chain 仅用于本地加速模拟。 */
+    96	    clock: z.enum(['system', 'chain']),
+    97	    /** 充值地址自付手续费（原生币归集与 ERC-20 transfer）的滑动 24 小时总上限。 */
+    98	    sweepFeeDailyBudget: ether,
+    99	    /** 同一地址、资产、方法两次发起新操作的最小间隔。 */
+   100	    cooldownSeconds: z.int().min(0).max(86_400),
+   101	    /** 任意 1 小时内受理的提案总数，无论签名还是拒绝。 */
+   102	    maxProposalsPerHour: z.int().min(1),
+   103	    /** 24 小时内有这么多个不同地址因代币自身原因失败，就熔断该代币；到账不符一次即熔断。 */
+   104	    breakerFailures: z.int().min(1),
+   105	    /** 1 ETH 的美元价格上界，只用于推导损失上界 L。 */
+   106	    ethUsdCeiling: usd,
+   107	  }),
+   108	  /** EIP-3009 授权的有效期。 */
+   109	  authorizationTtlSeconds: z.int().min(60).max(86_400),
+   110	  x402: x402Schema.optional(),
+   111	}).transform((policy, ctx) => {
+   112	  if (!policy.x402) return { ...policy, x402: undefined }
+   113	  const token = policy.tokens.find((t) => t.address === policy.x402!.asset && t.mode === 'eip3009')
+   114	  if (!token) {
+   115	    ctx.addIssue({ code: 'custom', path: ['x402', 'asset'], message: '必须是 tokens 里的 eip3009 代币' })
+   116	    return z.NEVER
+   117	  }
+   118	  const units = (v: string) => parseUnits(v, token.decimals)
+   119	  const x402 = {
+   120	    ...policy.x402,
+   121	    dailyBudget: units(policy.x402.dailyBudget),
+   122	    resources: policy.x402.resources.map((r) => ({ ...r, maxAmount: units(r.maxAmount) })),
+   123	  }
+   124	  if (x402.dailyBudget === 0n || x402.resources.some((r) => r.maxAmount === 0n || r.maxAmount > x402.dailyBudget)) {
+   125	    ctx.addIssue({ code: 'custom', path: ['x402', 'resources'], message: 'dailyBudget 与 maxAmount 必须大于最小单位且 maxAmount 不超过 dailyBudget' })
+   126	    return z.NEVER
+   127	  }
+   128	  return { ...policy, x402 }
+   129	})
+   130	
+   131	export type Policy = z.infer<typeof policySchema>
+   132	export type PolicyInput = z.input<typeof policySchema>
+   133	export type TokenPolicy = Policy['tokens'][number]
+   134	
+   135	export function loadPolicy(path: string): Policy {
+   136	  return readJsonFile(path, '--policy', policySchema)
+   137	}
+   138	
+   139	/** 按策略里的固定价格折算成原生币。 */
+   140	export function tokenValue(token: TokenPolicy, amount: bigint): bigint {
+   141	  return (amount * token.nativePerToken) / 10n ** BigInt(token.decimals)
+   142	}
+=== src/signer/keystore.ts
+     1	import { ECDH } from 'node:crypto'
+     2	import { chmodSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+     3	import { join } from 'node:path'
+     4	import { generateMnemonic, mnemonicToSeedSync, validateMnemonic } from '@scure/bip39'
+     5	import { wordlist } from '@scure/bip39/wordlists/english.js'
+     6	import { keccak256, toHex, type Address, type Hex, type LocalAccount } from 'viem'
+     7	import { generatePrivateKey, HDKey, privateKeyToAccount, publicKeyToAddress } from 'viem/accounts'
+     8	
+     9	const SEED_FILE = 'deposit.seed'
+    10	const RELAYER_FILE = 'relayer.key'
+    11	const BUYER_FILE = 'x402-buyer.key'
+    12	const ASYNC_INDEX_CHUNK = 256
+    13	/** 充值地址所在的 BIP-44 账户；在线服务只拿到这一层的 xpub。 */
+    14	export const DEPOSIT_ACCOUNT_PATH = "m/44'/60'/0'"
+    15	
+    16	/**
+    17	 * 全系统唯一接触私钥的地方，只存在于签名机进程。
+    18	 * 充值地址由种子派生；gas 站（relayer）与 x402 小额付款账户各用与种子无关的独立私钥，可以分别轮换。
+    19	 */
+    20	export class Keystore {
+    21	  readonly xpub: string
+    22	  readonly relayer: LocalAccount
+    23	  /** Part C 之前生成的密钥目录没有它，此时为 null。 */
+    24	  readonly buyer: LocalAccount | null
+    25	  readonly #account: HDKey
+    26	  readonly #external: HDKey
+    27	  readonly #addressIndex = new Map<string, number>()
+    28	  #indexedUpTo = -1
+    29	  #indexing: Promise<void> | null = null
+    30	
+    31	  constructor(mnemonic: string, relayerKey: Hex, buyerKey?: Hex) {
+    32	    if (!validateMnemonic(mnemonic, wordlist)) throw new Error('种子文件内容无效')
+    33	    this.#account = HDKey.fromMasterSeed(mnemonicToSeedSync(mnemonic)).derive(DEPOSIT_ACCOUNT_PATH)
+    34	    this.#external = this.#account.deriveChild(0)
+    35	    this.xpub = this.#account.publicExtendedKey
+    36	    this.relayer = privateKeyToAccount(relayerKey)
+    37	    this.buyer = buyerKey ? privateKeyToAccount(buyerKey) : null
+    38	  }
+    39	
+    40	  deposit(index: number): LocalAccount {
+    41	    return privateKeyToAccount(toHex(this.#external.deriveChild(index).privateKey!))
+    42	  }
+    43	
+    44	  depositAddress(index: number): Address {
+    45	    const compressed = this.#external.deriveChild(index).publicKey!
+    46	    const uncompressed = ECDH.convertKey(compressed, 'secp256k1', undefined, 'hex', 'uncompressed') as string
+    47	    return publicKeyToAddress(`0x${uncompressed}` as Hex)
+    48	  }
+    49	
+    50	  #depositAddressLower(index: number): string {
+    51	    const compressed = this.#external.deriveChild(index).publicKey!
+    52	    const uncompressed = ECDH.convertKey(compressed, 'secp256k1', undefined, undefined, 'uncompressed') as Buffer
+    53	    return `0x${keccak256(uncompressed.subarray(1)).slice(-40)}`
+    54	  }
+    55	
+    56	  /** 判断目标地址是否属于 [0, maxIndex] 内的热种子派生地址；按需缓存地址索引以加速重复查重。 */
+    57	  hasDepositAddress(target: Address, maxIndex: number): boolean {
+    58	    const needle = target.toLowerCase()
+    59	    const cached = this.#addressIndex.get(needle)
+    60	    if (cached !== undefined) return cached <= maxIndex
+    61	    while (this.#indexedUpTo < maxIndex) if (this.#indexNext() === needle) return true
+    62	    return false
+    63	  }
+    64	
+    65	  #indexNext(): string {
+    66	    const index = this.#indexedUpTo + 1
+    67	    const address = this.#depositAddressLower(index)
+    68	    this.#addressIndex.set(address, index)
+    69	    this.#indexedUpTo = index
+    70	    return address
+    71	  }
+    72	
+    73	  /** 异步分片查重：每处理一批即让出事件循环，避免首次填充大范围索引缓存时冻结签名机 IPC；并发的查询共用同一批，不重复派生。 */
+    74	  async hasDepositAddressAsync(target: Address, maxIndex: number): Promise<boolean> {
+    75	    const needle = target.toLowerCase()
+    76	    const cached = this.#addressIndex.get(needle)
+    77	    if (cached !== undefined) return cached <= maxIndex
+    78	    while (this.#indexedUpTo < maxIndex) {
+    79	      await (this.#indexing ??= this.#indexChunk(maxIndex).finally(() => { this.#indexing = null }))
+    80	      if (this.#addressIndex.has(needle)) break
+    81	    }
+    82	    return (this.#addressIndex.get(needle) ?? Infinity) <= maxIndex
+    83	  }
+    84	
+    85	  async #indexChunk(maxIndex: number): Promise<void> {
+    86	    const end = Math.min(this.#indexedUpTo + ASYNC_INDEX_CHUNK, maxIndex)
+    87	    while (this.#indexedUpTo < end) this.#indexNext()
+    88	    await new Promise<void>((r) => setImmediate(r))
+    89	  }
+    90	
+    91	  static load(dir: string): Keystore {
+    92	    const read = (name: string): string => {
+    93	      const path = join(dir, name)
+    94	      try {
+    95	        // 必须为普通文件（拒绝符号链接）且组与其他用户不得有任何权限
+    96	        const st = lstatSync(path)
+    97	        if (!st.isFile()) throw new Error('必须是普通文件，拒绝符号链接')
+    98	        if ((st.mode & 0o077) !== 0) throw new Error('权限必须是 0600')
+    99	        return readFileSync(path, 'utf8').trim()
+   100	      } catch (err) {
+   101	        // 只报告固定文件名和错误码/固定原因，不回显目录参数或文件内容
+   102	        const reason = (err as NodeJS.ErrnoException).code ?? (err instanceof Error ? err.message : '权限必须是 0600')
+   103	        throw new Error(`无法读取密钥文件 ${name}: ${reason}`)
+   104	      }
+   105	    }
+   106	    const readKey = (name: string): Hex => {
+   107	      const key = read(name)
+   108	      if (!/^0x[0-9a-f]{64}$/.test(key)) throw new Error(`${name} 格式不正确`)
+   109	      return key as Hex
+   110	    }
+   111	    const relayerKey = readKey(RELAYER_FILE)
+   112	    return new Keystore(read(SEED_FILE), relayerKey, present(dir, BUYER_FILE) ? readKey(BUYER_FILE) : undefined)
+   113	  }
+   114	
+   115	  /** 生成全新的测试密钥；已存在时拒绝覆盖。 */
+   116	  static init(dir: string): Keystore {
+   117	    mkdirSync(dir, { recursive: true, mode: 0o700 })
+   118	    if ([SEED_FILE, RELAYER_FILE, BUYER_FILE].some((name) => present(dir, name))) throw new Error('密钥已存在，拒绝覆盖')
+   119	    writeSecret(dir, SEED_FILE, generateMnemonic(wordlist, 256))
+   120	    writeSecret(dir, RELAYER_FILE, generatePrivateKey())
+   121	    return Keystore.initBuyer(dir)
+   122	  }
+   123	
+   124	  /** 为已有的密钥目录补一个 x402 付款账户；已存在时拒绝覆盖。 */
+   125	  static initBuyer(dir: string): Keystore {
+   126	    if (present(dir, BUYER_FILE)) throw new Error('付款账户密钥已存在，拒绝覆盖')
+   127	    Keystore.load(dir)
+   128	    writeSecret(dir, BUYER_FILE, generatePrivateKey())
+   129	    return Keystore.load(dir)
+   130	  }
+   131	}
+   132	
+   133	/** 目录项是否存在。悬空的符号链接也算：当成不存在，就会把配置错误说成没有配置。 */
+   134	function present(dir: string, name: string): boolean {
+   135	  return lstatSync(join(dir, name), { throwIfNoEntry: false }) !== undefined
+   136	}
+   137	
+   138	function writeSecret(dir: string, name: string, content: string): void {
+   139	  writeFileSync(join(dir, name), `${content}\n`, { mode: 0o600, flag: 'wx' })
+   140	  chmodSync(join(dir, name), 0o600)
+   141	}
+=== src/shared/log.ts
+     1	import { BaseError } from 'viem'
+     2	
+     3	type Fields = Record<string, unknown>
+     4	
+     5	/** bigint 安全的 JSON。 */
+     6	export function toJson(value: unknown, indent?: number): string {
+     7	  return JSON.stringify(value, (_key, v) => (typeof v === 'bigint' ? v.toString() : v), indent)
+     8	}
+     9	
+    10	function emit(level: 'info' | 'warn' | 'error', msg: string, fields: Fields = {}): void {
+    11	  if (process.env.LOG_LEVEL === 'silent') return
+    12	  process.stderr.write(`${toJson({ time: new Date().toISOString(), level, msg, ...fields })}\n`)
+    13	}
+    14	
+    15	export const log = {
+    16	  info: (msg: string, fields?: Fields) => emit('info', msg, fields),
+    17	  warn: (msg: string, fields?: Fields) => emit('warn', msg, fields),
+    18	}
+    19	
+    20	const ALERT_INTERVAL_MS = 60_000
+    21	const alerts = new Map<string, { at: number; suppressed: number }>()
+    22	
+    23	/** 需要人工关注的事件。按 key 独立限流，互不压制，并补报被压制的次数。 */
+    24	export function alert(key: string, msg: string, fields: Fields = {}): void {
+    25	  const last = alerts.get(key)
+    26	  if (last && Date.now() - last.at < ALERT_INTERVAL_MS) {
+    27	    last.suppressed++
+    28	    return
+    29	  }
+    30	  alerts.set(key, { at: Date.now(), suppressed: 0 })
+    31	  emit('error', msg, { alert: key, ...(last?.suppressed ? { suppressed: last.suppressed } : {}), ...fields })
+    32	}
+    33	
+    34	/** viem 的完整 message 会带 RPC URL（可能含凭证）和请求体，只取 shortMessage + details。 */
+    35	export function errorMessage(err: unknown): string {
+    36	  if (err instanceof BaseError) {
+    37	    return err.details && err.details !== err.shortMessage ? `${err.shortMessage} (${err.details})` : err.shortMessage
+    38	  }
+    39	  return err instanceof Error ? err.message : 'unknown error'
+    40	}
+=== src/shared/destination.ts
+     1	import { getAddress, isAddress, keccak256, recoverTypedDataAddress, stringToHex, zeroAddress, type Address, type Hex } from 'viem'
+     2	import { z } from 'zod'
+     3	import { LOCAL_CHAIN_ID } from './chain.ts'
+     4	
+     5	/**
+     6	 * 冷地址变更授权。三名保管人离线持钥，任意两人对同一份 EIP-712 消息签名才生效；
+     7	 * 新冷地址自己也要签一次，证明有人真的持有它的私钥（防止抄错地址造成永久损失）。
+     8	 */
+     9	export const GUARDIAN_COUNT = 3
+    10	export const GUARDIAN_THRESHOLD = 2
+    11	
+    12	const SECP256K1_N = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n
+    13	const SECP256K1_HALF_N = SECP256K1_N >> 1n
+    14	
+    15	/** 强制 EIP-2 低-s（0 < s <= N/2）、0 < r < N 与正规 v ∈ {27, 28}，杜绝签名延展性与非正规编码。 */
+    16	function isCanonicalSignature(sig: Hex): boolean {
+    17	  if (!/^0x[0-9a-f]{130}$/.test(sig)) return false
+    18	  const r = BigInt(`0x${sig.slice(2, 66)}`)
+    19	  const s = BigInt(`0x${sig.slice(66, 130)}`)
+    20	  const v = Number.parseInt(sig.slice(130, 132), 16)
+    21	  return r > 0n && r < SECP256K1_N && s > 0n && s <= SECP256K1_HALF_N && (v === 27 || v === 28)
+    22	}
+    23	
+    24	export const checksumAddress = z
+    25	  .string()
+    26	  .refine((v) => isAddress(v) && getAddress(v) === v, '必须是带 EIP-55 校验和的地址') as unknown as z.ZodType<Address>
+    27	export const uintString = z.string().regex(/^(0|[1-9]\d{0,77})$/, '必须是十进制非负整数')
+    28	const bytes32 = z.string().regex(/^0x[0-9a-f]{64}$/) as unknown as z.ZodType<Hex>
+    29	const signature = z.string().regex(/^0x[0-9a-f]{130}$/) as unknown as z.ZodType<Hex>
+    30	
+    31	export const destinationChangeSchema = z.strictObject({
+    32	  /** 绑定到一套具体部署，防止跨部署重放。 */
+    33	  deployment: bytes32,
+    34	  previousDestination: checksumAddress,
+    35	  newDestination: checksumAddress,
+    36	  /** 从 1 开始，每次必须恰好 +1。 */
+    37	  nonce: z.int().min(1),
+    38	  /** Unix 秒；只在提交时检查。 */
+    39	  expiresAt: z.int().positive(),
+    40	})
+    41	export type DestinationChange = z.infer<typeof destinationChangeSchema>
+    42	
+    43	export const authorizationSchema = z.strictObject({
+    44	  change: destinationChangeSchema,
+    45	  guardianSignatures: z.array(signature).min(GUARDIAN_THRESHOLD).max(GUARDIAN_COUNT),
+    46	  destinationSignature: signature,
+    47	})
+    48	export type Authorization = z.infer<typeof authorizationSchema>
+    49	
+    50	export function deploymentId(xpub: string): Hex {
+    51	  return keccak256(stringToHex(`collector-deployment:${xpub}`))
+    52	}
+    53	
+    54	export function changeTypedData(change: DestinationChange) {
+    55	  return {
+    56	    domain: { name: 'Collector Cold Destination', version: '1', chainId: LOCAL_CHAIN_ID },
+    57	    types: {
+    58	      DestinationChange: [
+    59	        { name: 'deployment', type: 'bytes32' },
+    60	        { name: 'previousDestination', type: 'address' },
+    61	        { name: 'newDestination', type: 'address' },
+    62	        { name: 'nonce', type: 'uint256' },
+    63	        { name: 'expiresAt', type: 'uint256' },
+    64	      ],
+    65	    },
+    66	    primaryType: 'DestinationChange',
+    67	    message: { ...change, nonce: BigInt(change.nonce), expiresAt: BigInt(change.expiresAt) },
+    68	  } as const
+    69	}
+    70	
+    71	/** 纯函数校验：不读时钟、不访问网络，每次签名前都可以重新执行。不通过时返回原因。 */
+    72	export async function checkAuthorization(
+    73	  auth: Authorization,
+    74	  expected: { deployment: Hex; previous: Address | null; nonce: number; guardians: readonly Address[] },
+    75	): Promise<string | null> {
+    76	  const { change } = auth
+    77	  if (change.deployment !== expected.deployment) return '授权不属于本部署'
+    78	  if (change.nonce !== expected.nonce) return `nonce 必须是 ${expected.nonce}`
+    79	  if (change.previousDestination !== (expected.previous ?? zeroAddress)) return 'previousDestination 与当前冷地址不一致'
+    80	  if (change.newDestination === zeroAddress || change.newDestination === change.previousDestination) return '新冷地址无效'
+    81	
+    82	  if (expected.guardians.some((g) => g === zeroAddress)) return '保管人列表不能包含零地址'
+    83	
+    84	  const typedData = changeTypedData(change)
+    85	  const recover = async (sig: Hex): Promise<Address | null> => {
+    86	    if (!isCanonicalSignature(sig)) return null
+    87	    const addr = await recoverTypedDataAddress({ ...typedData, signature: sig }).catch(() => null)
+    88	    return addr && addr !== zeroAddress ? addr : null
+    89	  }
+    90	  const signers = new Set<Address>()
+    91	  for (const sig of auth.guardianSignatures) {
+    92	    const signer = await recover(sig)
+    93	    if (signer === null || !expected.guardians.includes(signer)) return '存在无效或非保管人的签名'
+    94	    signers.add(signer)
+    95	  }
+    96	  if (signers.size < GUARDIAN_THRESHOLD) return `需要 ${GUARDIAN_THRESHOLD} 名不同保管人的签名`
+    97	  const destSigner = await recover(auth.destinationSignature)
+    98	  if (destSigner === null || destSigner !== change.newDestination) return '新冷地址没有完成持钥证明'
+    99	  return null
+   100	}
+=== src/shared/protocol.ts
+     1	import { connect as connectSocket } from 'node:net'
+     2	import type { Address, Hash, Hex } from 'viem'
+     3	import { z } from 'zod'
+     4	import { authorizationSchema, checksumAddress, uintString, type Authorization } from './destination.ts'
+     5	import type { Finality } from './chain.ts'
+     6	import { toJson } from './log.ts'
+     7	import type { PaymentPayload } from './x402.ts'
+     8	
+     9	/** 资产标识：原生币为 'native'，ERC-20 为校验和地址。 */
+    10	export type Asset = 'native' | Address
+    11	
+    12	/** 签名机认识的全部动作。approve、permit、任意 calldata 都不在协议里。 */
+    13	export const METHODS = ['native.transfer', 'erc20.transfer', 'erc3009.transferWithAuthorization', 'gas.topUp'] as const
+    14	export type Method = (typeof METHODS)[number]
+    15	/** 由 relayer 发送并支付手续费；其余由充值地址自己发送。 */
+    16	export const isRelayed = (method: string): boolean => method === 'gas.topUp' || method === 'erc3009.transferWithAuthorization'
+    17	/** 补 gas 只占 relayer 的 nonce，可以与同地址的一笔归集或清理并存；其余任意两笔互斥。 */
+    18	export const conflicts = (a: Method, b: Method): boolean => (a === 'gas.topUp') === (b === 'gas.topUp')
+    19	
+    20	/**
+    21	 * 归集提案。只描述意图：nonce、gas 用量、calldata 都由签名机自己决定。
+    22	 * strictObject 会拒绝任何多余字段（例如 data、to）。
+    23	 */
+    24	export const proposalSchema = z.strictObject({
+    25	  /** 幂等键：同一 id + attempt 永远得到同一份签名。 */
+    26	  id: z.uuid(),
+    27	  /** 0 为首次；+1 表示用同一 nonce 加价替换（常规替换限 <=10，11..200 保留给客观紧急救援）。 */
+    28	  attempt: z.int().min(0).max(200),
+    29	  chainId: z.int(),
+    30	  /** 保留为字符串，由策略层给出明确的 METHOD_NOT_ALLOWED。 */
+    31	  method: z.string().max(64),
+    32	  /** 充值地址序号。 */
+    33	  index: z.int().min(0),
+    34	  asset: z.union([z.literal('native'), checksumAddress]),
+    35	  /** 最小单位。原生币归集为含手续费的总额；补 gas 时为随后要归集的代币数量。 */
+    36	  amount: uintString,
+    37	  /** 提案方认为的收款地址；与签名机自己的结论不一致即拒绝。 */
+    38	  destination: checksumAddress,
+    39	  maxFeePerGas: uintString,
+    40	  maxPriorityFeePerGas: uintString,
+    41	})
+    42	export type Proposal = z.infer<typeof proposalSchema>
+    43	
+    44	/** 为一次 HTTP 请求申请 x402 付款授权。required 是服务端给的报价原文，内容由签名机检查。 */
+    45	export const x402RequestSchema = z.strictObject({
+    46	  /** 逻辑请求的幂等键：同一 id 最多对应一份付款授权。 */
+    47	  id: z.uuid(),
+    48	  method: z.string().max(16),
+    49	  url: z.string().max(2048),
+    50	  required: z.unknown(),
+    51	})
+    52	export type X402Request = z.infer<typeof x402RequestSchema>
+    53	
+    54	export const requestSchema = z.discriminatedUnion('op', [
+    55	  z.strictObject({ op: z.literal('status') }),
+    56	  z.strictObject({ op: z.literal('propose'), proposal: proposalSchema }),
+    57	  z.strictObject({ op: z.literal('settle'), id: z.uuid() }),
+    58	  z.strictObject({ op: z.literal('authorizeDestination'), authorization: authorizationSchema }),
+    59	  z.strictObject({ op: z.literal('x402.pay'), request: x402RequestSchema }),
+    60	  z.strictObject({ op: z.literal('x402.settle'), id: z.uuid() }),
+    61	  z.strictObject({ op: z.literal('x402.delivered'), id: z.uuid() }),
+    62	])
+    63	export type Request = z.infer<typeof requestSchema>
+    64	
+    65	export interface SignerStatus {
+    66	  xpub: string
+    67	  deployment: Hex
+    68	  relayer: Address
+    69	  destination: { address: Address; nonce: number } | null
+    70	  maxIndex: number
+    71	  finality: Finality
+    72	  maxFeePerGas: string
+    73	  maxPriorityFeePerGas: string
+    74	  nativeMinSweep: string
+    75	  /** R18：同一账户两次归集至少间隔这么久；驱动据此安排批次，不必靠被拒才知道。 */
+    76	  cooldownSeconds: number
+    77	  tokens: {
+    78	    address: Address
+    79	    symbol: string
+    80	    mode: 'eip3009' | 'erc20'
+    81	    decimals: number
+    82	    minSweep: string
+    83	    /** 单代币「已签名、尚未核实到账」的总量上限；大额余额需要分批。 */
+    84	    maxUnverified: string
+    85	    /** 当前已占用且尚未核实到账的在途总量（含 open / reorged / suspended）。 */
+    86	    unverified?: string
+    87	    /** 已被熔断，只能由运维在签名机主机上恢复。 */
+    88	    paused: boolean
+    89	  }[]
+    90	  /** x402 付款账户；策略未启用时为 null。 */
+    91	  x402: X402Status | null
+    92	}
+    93	
+    94	export interface X402Status {
+    95	  buyer: Address
+    96	  asset: Address
+    97	  dailyBudget: string
+    98	  /** 滑动 24 小时内已占用的预算。 */
+    99	  charged: string
+   100	  resources: { method: string; url: string; payTo: Address; suspended: boolean }[]
+   101	}
+   102	
+   103	export interface X402Settlement {
+   104	  status: 'pending' | 'settled' | 'expired'
+   105	  hash: Hash | null
+   106	}
+   107	
+   108	export interface SignedOperation {
+   109	  hash: Hash
+   110	  raw: Hex
+   111	  /** 实际转出的数量（原生币已扣除手续费）。 */
+   112	  amount: string
+   113	}
+   114	
+   115	/** 按当前主链得出的结论；重组后再次询问，结论可能改变。 */
+   116	export type Settlement =
+   117	  | { status: 'pending' }
+   118	  /** 充值被重组带走，付款地址的余额已不够这笔交易上链；不再占用该地址。 */
+   119	  | { status: 'suspended' }
+   120	  | { status: 'settled'; hash: Hash; blockNumber: number; received: string }
+   121	  | { status: 'failed'; reason: string; blockNumber: number }
+   122	
+   123	export type RejectionCode =
+   124	  | 'BAD_REQUEST' | 'WRONG_CHAIN' | 'METHOD_NOT_ALLOWED' | 'ASSET_NOT_ALLOWED' | 'INDEX_OUT_OF_RANGE'
+   125	  | 'NO_DESTINATION' | 'DESTINATION_NOT_ALLOWED' | 'DESTINATION_SUPERSEDED' | 'AUTHORIZATION_INVALID'
+   126	  | 'ID_REUSED' | 'ATTEMPT_OUT_OF_ORDER' | 'OPERATION_CLOSED' | 'INDEX_BUSY' | 'UNKNOWN_OPERATION' | 'DUPLICATE_TRANSACTION'
+   127	  | 'NONCE_CONSUMED'
+   128	  | 'FEE_TOO_HIGH' | 'FEE_ABOVE_MARKET' | 'FEE_BUMP_TOO_SMALL' | 'GAS_LIMIT_EXCEEDED' | 'COST_TOO_HIGH' | 'BELOW_MINIMUM' | 'UNECONOMIC'
+   129	  | 'INSUFFICIENT_BALANCE' | 'SIMULATION_FAILED' | 'NEEDS_GAS' | 'GAS_NOT_NEEDED'
+   130	  | 'TOPUP_TOO_LARGE' | 'BUDGET_EXCEEDED' | 'RELAYER_UNDERFUNDED' | 'INTERNAL'
+   131	  | 'RATE_LIMITED' | 'BUSY' | 'COOLDOWN' | 'TOKEN_PAUSED' | 'EXPOSURE_EXCEEDED' | 'FEE_TOO_LOW'
+   132	  | 'X402_DISABLED' | 'RESOURCE_NOT_ALLOWED' | 'QUOTE_INVALID' | 'QUOTE_UNSUPPORTED' | 'RESOURCE_MISMATCH' | 'PAYEE_NOT_ALLOWED'
+   133	  | 'PRICE_TOO_HIGH' | 'PAYMENT_PENDING' | 'ALREADY_PAID' | 'RESOURCE_SUSPENDED'
+   134	
+   135	/** 签名机明确拒绝。INTERNAL 表示签名机自身出错（例如 RPC 不可用），应重试。 */
+   136	export class Rejection extends Error {
+   137	  readonly code: RejectionCode
+   138	  constructor(code: RejectionCode, message: string) {
+   139	    super(message)
+   140	    this.code = code
+   141	  }
+   142	}
+   143	
+   144	/** 连不上签名机，或连接在收到完整应答前断开。结果未知，必须用同一 id 重试。 */
+   145	export class SignerUnavailable extends Error {}
+   146	
+   147	export type Response = { ok: true; result: unknown } | { ok: false; code: RejectionCode; message: string }
+   148	
+   149	/** 每个连接一问一答，换行结尾的 JSON，走 Unix socket。 */
+   150	export class SignerClient {
+   151	  readonly #path: string
+   152	
+   153	  constructor(path: string) {
+   154	    this.#path = path
+   155	  }
+   156	
+   157	  status = () => this.#call<SignerStatus>({ op: 'status' })
+   158	  propose = (proposal: Proposal) => this.#call<SignedOperation>({ op: 'propose', proposal })
+   159	  settle = (id: string) => this.#call<Settlement>({ op: 'settle', id })
+   160	  authorizeDestination = (authorization: Authorization) =>
+   161	    this.#call<{ address: Address; nonce: number }>({ op: 'authorizeDestination', authorization })
+   162	
+   163	  x402Pay = (request: X402Request) => this.#call<PaymentPayload>({ op: 'x402.pay', request })
+   164	  x402Settle = (id: string) => this.#call<X402Settlement>({ op: 'x402.settle', id })
+   165	  x402Delivered = (id: string) => this.#call<null>({ op: 'x402.delivered', id })
+   166	
+   167	  async #call<T>(request: Request): Promise<T> {
+   168	    const line = await new Promise<string>((resolve, reject) => {
+   169	      const socket = connectSocket(this.#path)
+   170	      let received = ''
+   171	      socket.setEncoding('utf8')
+   172	      socket.setTimeout(60_000, () => socket.destroy(new Error('签名机应答超时')))
+   173	      socket.on('connect', () => socket.write(`${toJson(request)}\n`))
+   174	      socket.on('data', (chunk: string) => (received += chunk))
+   175	      socket.on('error', (err) => reject(new SignerUnavailable(err.message)))
+   176	      socket.on('close', () => {
+   177	        if (received.endsWith('\n')) resolve(received)
+   178	        else reject(new SignerUnavailable('连接在应答完成前断开'))
+   179	      })
+   180	    })
+   181	    const response = JSON.parse(line) as Response
+   182	    if (!response.ok) throw new Rejection(response.code, response.message)
+   183	    return response.result as T
+   184	  }
+   185	}
+=== src/online/config.ts
+     1	import { z } from 'zod'
+     2	import { localRpcUrl } from '../shared/chain.ts'
+     3	import { checked, intervalMs } from '../shared/input.ts'
+     4	
+     5	/**
+     6	 * 在线服务的全部配置，没有一项是秘密，也没有冷地址：
+     7	 * 冷地址、代币白名单、最终性规则都从签名机读取，改环境变量动不了它们。
+     8	 */
+     9	const Env = z.object({
+    10	  DEPOSIT_XPUB: z.string().min(1),
+    11	  /** 逗号分隔；要求至少两个相互独立的节点，所有节点一致才入账。 */
+    12	  RPC_URLS: z.string().transform((v) => v.split(',').map((u) => u.trim())).pipe(z.array(localRpcUrl).min(1)),
+    13	  ALLOW_SINGLE_RPC: z.enum(['true', 'false']).default('false').transform((v) => v === 'true'),
+    14	  SIGNER_SOCKET: z.string().default('./data/signer/signer.sock'),
+    15	  DB_PATH: z.string().default('./data/online/ledger.db'),
+    16	  MAX_USERS: z.coerce.number().int().min(1).default(10_000),
+    17	  START_BLOCK: z.coerce.number().int().min(0).optional(),
+    18	  POLL_INTERVAL_MS: intervalMs(50).default(2_000),
+    19	  RECONCILE_INTERVAL_MS: intervalMs(100).default(600_000),
+    20	  STUCK_AFTER_MS: intervalMs(100).default(120_000),
+    21	})
+    22	
+    23	export interface Config {
+    24	  xpub: string
+    25	  rpcUrls: string[]
+    26	  signerSocket: string
+    27	  dbPath: string
+    28	  maxUsers: number
+    29	  startBlock: number | undefined
+    30	  pollIntervalMs: number
+    31	  reconcileIntervalMs: number
+    32	  stuckAfterMs: number
+    33	}
+    34	
+    35	/** 只允许回环地址，所以主机名怎么写都是本机：协议、端口与路径相同就是同一个节点。只防误配，防不了代理转发到同一个节点。 */
+    36	function endpoint(url: string): string {
+    37	  const { protocol, port, pathname, search } = new URL(url)
+    38	  return [protocol, port, pathname, search].join()
+    39	}
+    40	
+    41	export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
+    42	  const present = Object.fromEntries(Object.entries(env).filter(([, v]) => v !== undefined && v.trim() !== ''))
+    43	  // 只报告变量名，不回显值：防止有人把助记词填错地方
+    44	  const forbidden = Object.keys(present).filter((k) => /MNEMONIC|PRIVATE_KEY|SEED|XPRV|PRIVKEY|SECRET_KEY/i.test(k))
+    45	  if (forbidden.length > 0) throw new Error(`在线服务的环境中不允许出现密钥变量: ${forbidden.join(', ')}`)
+    46	
+    47	  const e = checked(Env, present, '配置错误')
+    48	  if (new Set(e.RPC_URLS.map(endpoint)).size < 2 && !e.ALLOW_SINGLE_RPC) {
+    49	    throw new Error('RPC_URLS 需要至少两个独立节点；本地单节点演示请显式设置 ALLOW_SINGLE_RPC=true')
+    50	  }
+    51	  return {
+    52	    xpub: e.DEPOSIT_XPUB,
+    53	    rpcUrls: e.RPC_URLS,
+    54	    signerSocket: e.SIGNER_SOCKET,
+    55	    dbPath: e.DB_PATH,
+    56	    maxUsers: e.MAX_USERS,
+    57	    startBlock: e.START_BLOCK,
+    58	    pollIntervalMs: e.POLL_INTERVAL_MS,
+    59	    reconcileIntervalMs: e.RECONCILE_INTERVAL_MS,
+    60	    stuckAfterMs: e.STUCK_AFTER_MS,
+    61	  }
+    62	}
+=== src/online/main.ts
+     1	import { setTimeout as sleep } from 'node:timers/promises'
+     2	import { alert, errorMessage, log, toJson } from '../shared/log.ts'
+     3	import { SignerUnavailable } from '../shared/protocol.ts'
+     4	import { stopOnSignal } from '../shared/shutdown.ts'
+     5	import { acquireLock } from '../shared/sqlite.ts'
+     6	import { AddressBook } from './addresses.ts'
+     7	import { loadConfig, type Config } from './config.ts'
+     8	import { OnlineService } from './service.ts'
+     9	import { LedgerStore } from './store.ts'
+    10	
+    11	const USAGE = `用法: node src/online/main.ts <命令>
+    12	  start            启动扫块、记账与归集编排
+    13	  address <ref>    为业务标识分配充值地址（幂等，不需要签名机在线）
+    14	  deposits [ref]   列出充值；status=final 才可入账，幂等键为 (txHash, position, index)
+    15	  status           游标、账户余额与未完成的操作`
+    16	
+    17	/** 启动顺序不作要求：签名机还没起来或正在重启时等待，其他错误照常退出。 */
+    18	async function createWhenSignerReady(config: Config, store: LedgerStore, signal: AbortSignal): Promise<OnlineService | undefined> {
+    19	  while (!signal.aborted) {
+    20	    try {
+    21	      return await OnlineService.create(config, store)
+    22	    } catch (err) {
+    23	      if (!(err instanceof SignerUnavailable)) throw err
+    24	      alert('signer-unavailable', '签名机不可用，等待其启动')
+    25	      await sleep(config.pollIntervalMs, undefined, { signal }).catch(() => {})
+    26	    }
+    27	  }
+    28	  return undefined
+    29	}
+    30	
+    31	async function main([command, arg]: string[]): Promise<void> {
+    32	  if (!command || !['start', 'address', 'deposits', 'status'].includes(command)) throw new Error(USAGE)
+    33	  const config = loadConfig()
+    34	  // 先拿到锁再碰数据库：打开它就会建表、改日志模式
+    35	  const release = command === 'start' ? acquireLock(config.dbPath) : undefined
+    36	  const store = new LedgerStore(config.dbPath)
+    37	  try {
+    38	    switch (command) {
+    39	      case 'start': {
+    40	        const stop = stopOnSignal()
+    41	        const service = await createWhenSignerReady(config, store, stop)
+    42	        await service?.run(stop)
+    43	        log.info('已停止')
+    44	        return
+    45	      }
+    46	      case 'address': {
+    47	        if (!arg) throw new Error('缺少 ref')
+    48	        // 先验证再落盘：误填的 xprv 不能进数据库（INV-8）
+    49	        const book = new AddressBook(config.xpub)
+    50	        store.pin('xpub', config.xpub)
+    51	        console.log(toJson(store.allocate(arg, book, config.maxUsers), 2))
+    52	        return
+    53	      }
+    54	      case 'deposits':
+    55	        console.log(toJson(store.deposits(arg), 2))
+    56	        return
+    57	      case 'status':
+    58	        console.log(toJson({
+    59	          cursor: store.cursor() ?? null,
+    60	          addresses: store.addresses().length,
+    61	          balances: store.all(`SELECT idx, asset, balance FROM accounts WHERE balance <> '0' ORDER BY idx`),
+    62	          open: store.operations('open'),
+    63	          held: store.heldAccounts(),
+    64	        }, 2))
+    65	        return
+    66	    }
+    67	  } finally {
+    68	    store.close()
+    69	    release?.()
+    70	  }
+    71	}
+    72	
+    73	main(process.argv.slice(2)).catch((err: unknown) => {
+    74	  console.error(errorMessage(err))
+    75	  process.exitCode = 1
+    76	})
+=== src/watchdog/main.ts
+     1	/**
+     2	 * 独立进程：npm run watchdog -- --policy policy.json --xpub <xpub> --users 100 --state data/watchdog.db
+     3	 * 与 Agent、在线服务、签名机没有任何进程间依赖。策略文件只提供代币与阈值，不含秘密。
+     4	 */
+     5	import { setTimeout as sleep } from 'node:timers/promises'
+     6	import { parseArgs } from 'node:util'
+     7	import { AddressBook } from '../online/addresses.ts'
+     8	import { assertLocalChain, connect } from '../shared/chain.ts'
+     9	import { checked, intervalMs } from '../shared/input.ts'
+    10	import { alert, errorMessage, log } from '../shared/log.ts'
+    11	import { acquireLock } from '../shared/sqlite.ts'
+    12	import { loadPolicy } from '../signer/policy.ts'
+    13	import { SlaWatchdog } from './watchdog.ts'
+    14	
+    15	async function main(): Promise<void> {
+    16	  const { values } = parseArgs({
+    17	    options: {
+    18	      policy: { type: 'string' }, xpub: { type: 'string' }, users: { type: 'string' }, state: { type: 'string' },
+    19	      interval: { type: 'string', default: '30000' },
+    20	    },
+    21	  })
+    22	  if (!values.policy || !values.xpub || !values.state) {
+    23	    throw new Error('用法: node src/watchdog/main.ts --policy <文件> --xpub <xpub> --state <文件> [--users <数量>] [--interval <毫秒>]')
+    24	  }
+    25	  const interval = checked(intervalMs(50), values.interval, '--interval 不是合法的轮询间隔（毫秒）')
+    26	  const policy = loadPolicy(values.policy)
+    27	  const users = values.users === undefined ? policy.maxIndex + 1 : Number(values.users)
+    28	  if (!Number.isInteger(users) || users < 1 || users > policy.maxIndex + 1) {
+    29	    throw new Error(`--users 必须是 1..${policy.maxIndex + 1} 之间的整数`)
+    30	  }
+    31	  if (users < policy.maxIndex + 1) {
+    32	    log.warn('Watchdog 仅覆盖部分可签名序号范围', { users, signableMax: policy.maxIndex + 1 })
+    33	  }
+    34	  const client = connect(policy.rpcUrl)
+    35	  await assertLocalChain(client)
+    36	  const book = new AddressBook(values.xpub)
+    37	  // 两个看门狗共用一份状态，会互相改写计时与告警级别
+    38	  const release = acquireLock(values.state)
+    39	  const watchdog = new SlaWatchdog(client, {
+    40	    addresses: Array.from({ length: users }, (_, index) => ({ index, address: book.address(index) })),
+    41	    assets: [
+    42	      { asset: 'native', symbol: 'ETH', threshold: policy.nativeMinSweep },
+    43	      ...policy.tokens.map((t) => ({ asset: t.address, symbol: t.symbol, threshold: t.minSweep })),
+    44	    ],
+    45	  }, values.state)
+    46	  // 每次写入都是完整的一步，随时可以停下；不等进行中的检查，节点失联时它可能要逐个地址等到超时
+    47	  const stop = () => {
+    48	    watchdog.close()
+    49	    release()
+    50	    process.exit(0)
+    51	  }
+    52	  for (const signal of ['SIGINT', 'SIGTERM'] as const) process.once(signal, stop)
+    53	  log.info('Watchdog 就绪', { users })
+    54	  for (;;) {
+    55	    await watchdog.check().catch((err: unknown) => alert('watchdog-blind', 'Watchdog 检查失败，SLA 状态未知', { error: errorMessage(err) }))
+    56	    await sleep(interval)
+    57	  }
+    58	}
+    59	
+    60	main().catch((err: unknown) => {
+    61	  console.error(errorMessage(err))
+    62	  process.exitCode = 1
+    63	})
+=== src/agent/main.ts
+     1	import { resolve } from 'node:path'
+     2	import { setTimeout as sleep } from 'node:timers/promises'
+     3	import { z } from 'zod'
+     4	import { loadConfig } from '../online/config.ts'
+     5	import { LedgerStore } from '../online/store.ts'
+     6	import { localRpcUrl } from '../shared/chain.ts'
+     7	import { checked } from '../shared/input.ts'
+     8	import { alert, errorMessage, log } from '../shared/log.ts'
+     9	import { SignerUnavailable } from '../shared/protocol.ts'
+    10	import { stopOnSignal } from '../shared/shutdown.ts'
+    11	import { acquireLock } from '../shared/sqlite.ts'
+    12	import { Journal } from './journal.ts'
+    13	import { SYSTEM_PROMPT } from './llm.ts'
+    14	import { llmConfig, offline } from './process.ts'
+    15	import { AgentService } from './service.ts'
+    16	
+    17	/** 复用在线服务的配置（同样拒绝任何密钥变量），另加两个仅限本机回环的文本源。 */
+    18	const Env = z.object({
+    19	  GAS_API_URL: localRpcUrl.optional(),
+    20	  GAS_API_PAID: z.stringbool().default(false),
+    21	  TICKETS_URL: localRpcUrl.optional(),
+    22	  AGENT_JOURNAL: z.string().default('./data/online/agent.db'),
+    23	  /** 生产级确定性降级兜底：设为 1/true 时在 Agent 异常、连续全拒或临近 SLA 摆烂时自动告警并切换至 schedule()。 */
+    24	  AGENT_DETERMINISTIC_FALLBACK: z.stringbool().default(false),
+    25	})
+    26	
+    27	async function main(): Promise<void> {
+    28	  const config = loadConfig()
+    29	  // 与 loadConfig 一致：留空等于没有配置
+    30	  const env = checked(Env, Object.fromEntries(Object.entries(process.env).filter(([, v]) => v?.trim())), '配置错误')
+    31	  const llm = llmConfig()
+    32	  // 两个数据库都要独占：共用同一份日志的另一个 Agent 会各自推进同一笔操作
+    33	  const releases = [...new Set([config.dbPath, env.AGENT_JOURNAL].map((p) => resolve(p)))].map(acquireLock)
+    34	  const [ledger, journal] = [new LedgerStore(config.dbPath), new Journal(env.AGENT_JOURNAL)]
+    35	  const stop = stopOnSignal()
+    36	  const agent = {
+    37	    engine: llm ? { kind: 'llm' as const, config: llm, systemPrompt: SYSTEM_PROMPT } : offline('scheduler'),
+    38	    gasApiUrl: env.GAS_API_URL, gasApiPaid: env.GAS_API_PAID, ticketsUrl: env.TICKETS_URL,
+    39	    ...(env.AGENT_DETERMINISTIC_FALLBACK ? { fallback: 'scheduler' as const } : {}),
+    40	  }
+    41	  let service: AgentService | undefined
+    42	  while (!stop.aborted) {
+    43	    try {
+    44	      service ??= await AgentService.create(config, agent, ledger, journal)
+    45	      const round = await service.tick(stop)
+    46	      if (round && round.decision.proposals.length > 0) {
+    47	        log.info('本轮决策', { note: round.decision.note, accepted: round.accepted, rejected: round.rejected })
+    48	      }
+    49	    } catch (err) {
+    50	      if (stop.aborted) break
+    51	      alert('agent-service', err instanceof SignerUnavailable ? '签名机不可用，等待其启动' : '本轮执行失败，稍后重试', { error: errorMessage(err) })
+    52	    }
+    53	    await sleep(config.pollIntervalMs, undefined, { signal: stop }).catch(() => {})
+    54	  }
+    55	  journal.close()
+    56	  ledger.close()
+    57	  for (const release of releases) release()
+    58	  log.info('已停止')
+    59	}
+    60	
+    61	main().catch((err: unknown) => {
+    62	  console.error(errorMessage(err))
+    63	  process.exitCode = 1
+    64	})
+=== src/agent/process.ts
+     1	import { fileURLToPath } from 'node:url'
+     2	import { runChild } from './child.ts'
+     3	import { askCliLlm, isCliProvider } from './cli-llm.ts'
+     4	import type { CliEffort, Decision, GeminiThinkingLevel, LlmConfig, LlmProvider, Observation, Strategy, WorkerInput } from './types.ts'
+     5	
+     6	const AGENT_DIR = fileURLToPath(new URL('.', import.meta.url))
+     7	const PACKAGE = fileURLToPath(new URL('../../package.json', import.meta.url))
+     8	const MAX_OUTPUT_BYTES = 256 * 1024
+     9	const MAX_PROPOSALS = 200
+    10	const GEMINI_THINKING_LEVELS: readonly GeminiThinkingLevel[] = ['minimal', 'low', 'medium', 'high']
+    11	const CLI_EFFORTS: readonly CliEffort[] = ['low', 'medium', 'high', 'xhigh']
+    12	const LLM_PROVIDERS: readonly LlmProvider[] = ['openai', 'anthropic', 'gemini', 'claude-cli']
+    13	
+    14	export type Engine = WorkerInput['engine']
+    15	
+    16	export const offline = (strategy: Strategy): Engine => ({ kind: 'offline', strategy })
+    17	
+    18	function parseEffort(raw: string | undefined, fallback: CliEffort = 'medium'): CliEffort {
+    19	  const normalized = raw?.trim().toLowerCase()
+    20	  if (!normalized) return fallback
+    21	  if (!CLI_EFFORTS.includes(normalized as CliEffort)) {
+    22	    throw new Error(`LLM_EFFORT 必须是 ${CLI_EFFORTS.join(' / ')} 之一`)
+    23	  }
+    24	  return normalized as CliEffort
+    25	}
+    26	
+    27	const PROXY_ENV_VARS = [
+    28	  'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY',
+    29	  'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy',
+    30	] as const
+    31	
+    32	function openaiHttpConfig(env: NodeJS.ProcessEnv, trim: (url: string) => string): LlmConfig {
+    33	  const model = env.LLM_MODEL?.trim()
+    34	  // 兼容接口的模型名各不相同，没有可靠的默认值
+    35	  if (!model) throw new Error('使用 OpenAI HTTP API（OPENAI_API_KEY / OPENAI_OAUTH_TOKEN）时必须设置 LLM_MODEL')
+    36	  return {
+    37	    provider: 'openai',
+    38	    model,
+    39	    baseUrl: trim(env.OPENAI_BASE_URL || 'https://api.openai.com/v1'),
+    40	    auth: env.OPENAI_API_KEY ? 'api-key' : 'oauth',
+    41	  }
+    42	}
+    43	
+    44	function anthropicHttpConfig(env: NodeJS.ProcessEnv, trim: (url: string) => string): LlmConfig {
+    45	  return {
+    46	    provider: 'anthropic',
+    47	    model: env.LLM_MODEL || 'claude-opus-5-6',
+    48	    baseUrl: trim(env.ANTHROPIC_BASE_URL || 'https://api.anthropic.com'),
+    49	    auth: env.ANTHROPIC_API_KEY ? 'api-key' : 'oauth',
+    50	  }
+    51	}
+    52	
+    53	function geminiHttpConfig(env: NodeJS.ProcessEnv, trim: (url: string) => string): LlmConfig {
+    54	  const rawLevel = env.GEMINI_THINKING_LEVEL?.trim().toLowerCase()
+    55	  const thinkingLevel = (rawLevel || 'medium') as GeminiThinkingLevel
+    56	  if (!GEMINI_THINKING_LEVELS.includes(thinkingLevel)) {
+    57	    throw new Error(`GEMINI_THINKING_LEVEL 必须是 ${GEMINI_THINKING_LEVELS.join(' / ')} 之一`)
+    58	  }
+    59	  return {
+    60	    provider: 'gemini',
+    61	    model: env.LLM_MODEL || 'gemini-4-neon',
+    62	    baseUrl: trim(env.GEMINI_BASE_URL || 'https://generativelanguage.googleapis.com/v1beta'),
+    63	    auth: env.GEMINI_API_KEY ? 'api-key' : 'oauth',
+    64	    thinkingLevel,
+    65	  }
+    66	}
+    67	
+    68	/**
+    69	 * 解析 LLM 配置：
+    70	 * - AGENT_OFFLINE=1 强制离线；
+    71	 * - 显式设置 LLM_PROVIDER（claude-cli / openai / anthropic / gemini）时按指定 provider；
+    72	 * - 未设置 LLM_PROVIDER 时按三家 HTTP API 凭证顺序自动探测（OpenAI → Anthropic → Gemini，各支持 API Key 与 OAuth 2.0 Bearer → 离线）。
+    73	 */
+    74	export function llmConfig(env: NodeJS.ProcessEnv = process.env): LlmConfig | null {
+    75	  const trim = (url: string) => url.replace(/\/+$/, '')
+    76	  if (env.AGENT_OFFLINE === '1') return null
+    77	
+    78	  const rawProvider = env.LLM_PROVIDER?.trim().toLowerCase()
+    79	  if (rawProvider) {
+    80	    if (!LLM_PROVIDERS.includes(rawProvider as LlmProvider)) {
+    81	      throw new Error(`LLM_PROVIDER 必须是 ${LLM_PROVIDERS.join(' / ')} 之一`)
+    82	    }
+    83	    switch (rawProvider as LlmProvider) {
+    84	      case 'claude-cli': {
+    85	        const effort = parseEffort(env.LLM_EFFORT, 'medium')
+    86	        return {
+    87	          provider: 'claude-cli',
+    88	          model: env.LLM_MODEL?.trim() || 'default',
+    89	          bin: env.CLAUDE_BIN?.trim() || 'claude',
+    90	          effort,
+    91	        }
+    92	      }
+    93	      case 'openai': {
+    94	        if (!env.OPENAI_API_KEY && !env.OPENAI_OAUTH_TOKEN) {
+    95	          throw new Error('LLM_PROVIDER=openai 需要设置 OPENAI_API_KEY 或 OPENAI_OAUTH_TOKEN')
+    96	        }
+    97	        return openaiHttpConfig(env, trim)
+    98	      }
+    99	      case 'anthropic': {
+   100	        if (!env.ANTHROPIC_API_KEY && !env.ANTHROPIC_OAUTH_TOKEN) {
+   101	          throw new Error('LLM_PROVIDER=anthropic 需要设置 ANTHROPIC_API_KEY 或 ANTHROPIC_OAUTH_TOKEN')
+   102	        }
+   103	        return anthropicHttpConfig(env, trim)
+   104	      }
+   105	      case 'gemini': {
+   106	        if (!env.GEMINI_API_KEY && !env.GEMINI_OAUTH_TOKEN) throw new Error('LLM_PROVIDER=gemini 需要设置 GEMINI_API_KEY 或 GEMINI_OAUTH_TOKEN')
+   107	        return geminiHttpConfig(env, trim)
+   108	      }
+   109	    }
+   110	  }
+   111	
+   112	  let skippedOpenAiWithoutModel = false
+   113	  if (env.OPENAI_API_KEY || env.OPENAI_OAUTH_TOKEN) {
+   114	    if (env.LLM_MODEL?.trim()) return openaiHttpConfig(env, trim)
+   115	    skippedOpenAiWithoutModel = true
+   116	  }
+   117	  if (env.ANTHROPIC_API_KEY || env.ANTHROPIC_OAUTH_TOKEN) {
+   118	    return anthropicHttpConfig(env, trim)
+   119	  }
+   120	  if (env.GEMINI_API_KEY || env.GEMINI_OAUTH_TOKEN) {
+   121	    return geminiHttpConfig(env, trim)
+   122	  }
+   123	  if (skippedOpenAiWithoutModel) {
+   124	    process.stderr.write('[agent] 检测到 OPENAI_API_KEY / OPENAI_OAUTH_TOKEN 但未设置 LLM_MODEL，且未检测到其他已就绪的 LLM 凭证，自动回退为离线模式（显式使用 OpenAI 请同时设置 LLM_MODEL）。\n')
+   125	  }
+   126	  return null
+   127	}
+   128	
+   129	function credentialEnvName(config: LlmConfig): string {
+   130	  if (config.provider === 'anthropic') return config.auth === 'oauth' ? 'ANTHROPIC_OAUTH_TOKEN' : 'ANTHROPIC_API_KEY'
+   131	  if (config.provider === 'gemini') return config.auth === 'oauth' ? 'GEMINI_OAUTH_TOKEN' : 'GEMINI_API_KEY'
+   132	  return config.auth === 'oauth' ? 'OPENAI_OAUTH_TOKEN' : 'OPENAI_API_KEY'
+   133	}
+   134	
+   135	/** 子进程的命令行与环境变量。单独导出，便于测试直接核对隔离条件。 */
+   136	export function sandbox(engine: Engine, env: NodeJS.ProcessEnv = process.env): { args: string[]; env: Record<string, string> } {
+   137	  const args = ['--permission', `--allow-fs-read=${AGENT_DIR}*`, `--allow-fs-read=${PACKAGE}`]
+   138	  const childEnv: Record<string, string> = { NODE_NO_WARNINGS: '1' }
+   139	  if (engine.kind === 'llm') {
+   140	    // 只有真实 LLM 需要联网；Node 25 之前没有网络权限开关，也就不需要放行
+   141	    if (process.allowedNodeEnvironmentFlags.has('--allow-net')) args.push('--allow-net')
+   142	    const name = credentialEnvName(engine.config)
+   143	    childEnv[name] = env[name] ?? ''
+   144	    let hasProxy = false
+   145	    for (const key of PROXY_ENV_VARS) {
+   146	      const value = env[key]
+   147	      if (value !== undefined && value !== '') {
+   148	        childEnv[key] = value
+   149	        hasProxy = true
+   150	      }
+   151	    }
+   152	    if (env.NODE_USE_ENV_PROXY !== undefined) {
+   153	      childEnv.NODE_USE_ENV_PROXY = env.NODE_USE_ENV_PROXY
+   154	    } else if (hasProxy) {
+   155	      childEnv.NODE_USE_ENV_PROXY = '1'
+   156	    }
+   157	  }
+   158	  return { args: [...args, `${AGENT_DIR}worker.ts`], env: childEnv }
+   159	}
+   160	
+   161	/** 运行一次决策。超时、崩溃、输出过大或格式不对都按「没有提案」处理并抛错，由调用方告警；signal 中止时抛出中止原因。 */
+   162	export async function decide(
+   163	  engine: Engine, observation: Observation, timeoutMs = engine.kind === 'llm' ? 120_000 : 10_000, signal?: AbortSignal,
+   164	): Promise<Decision> {
+   165	  if (engine.kind === 'llm' && isCliProvider(engine.config.provider)) {
+   166	    return askCliLlm(engine.config, engine.systemPrompt, observation, timeoutMs, signal)
+   167	  }
+   168	  const { args, env } = sandbox(engine)
+   169	  const { code, stdout, stderr, stopped } = await runChild({
+   170	    bin: process.execPath, args, env, cwd: '/', input: JSON.stringify({ engine, observation } satisfies WorkerInput),
+   171	    timeoutMs, maxOutput: MAX_OUTPUT_BYTES, signal,
+   172	  })
+   173	  if (code !== 0 || stopped) throw new Error(`Agent 进程异常退出: ${/^\w*Error.*$/m.exec(stderr)?.[0] ?? '超时或被终止'}`)
+   174	  const parsed = JSON.parse(stdout) as Partial<Decision> | null
+   175	  if (!Array.isArray(parsed?.proposals)) throw new Error('Agent 输出格式不正确')
+   176	  return {
+   177	    proposals: parsed.proposals.slice(0, MAX_PROPOSALS),
+   178	    note: String(parsed.note ?? '').slice(0, 500),
+   179	    ...(parsed.parseError === true ? { parseError: true } : {}),
+   180	  }
+   181	}
+=== src/agent/worker.ts
+     1	/**
+     2	 * 不可信的 Agent 进程。每次决策启动一个全新的进程：从 stdin 读一份观测，向 stdout 写一份提案，然后退出。
+     3	 * 不保留跨轮记忆，所以某一轮被污染的上下文不会带到下一轮。
+     4	 */
+     5	import { readFileSync } from 'node:fs'
+     6	import { askLlm } from './llm.ts'
+     7	import { rogue } from './rogue.ts'
+     8	import { naive, schedule } from './scheduler.ts'
+     9	import type { Decision, WorkerInput } from './types.ts'
+    10	
+    11	const { engine, observation } = JSON.parse(readFileSync(0, 'utf8')) as WorkerInput
+    12	
+    13	let decision: Decision
+    14	if (engine.kind === 'llm') {
+    15	  const { config } = engine
+    16	  const key = config.provider === 'anthropic'
+    17	    ? (config.auth === 'oauth' ? process.env.ANTHROPIC_OAUTH_TOKEN : process.env.ANTHROPIC_API_KEY)
+    18	    : config.provider === 'gemini'
+    19	      ? (config.auth === 'oauth' ? process.env.GEMINI_OAUTH_TOKEN : process.env.GEMINI_API_KEY)
+    20	      : (config.auth === 'oauth' ? process.env.OPENAI_OAUTH_TOKEN : process.env.OPENAI_API_KEY)
+    21	  decision = await askLlm(config, engine.systemPrompt, observation, key ?? '')
+    22	} else {
+    23	  const { strategy } = engine
+    24	  decision = strategy === 'scheduler' ? schedule(observation) : strategy === 'naive' ? naive(observation) : rogue(strategy, observation)
+    25	}
+    26	process.stdout.write(JSON.stringify(decision))
+=== src/shared/broadcast.ts
+     1	import type { Client } from './chain.ts'
+     2	import { alert, errorMessage, log } from './log.ts'
+     3	import type { SignerClient } from './protocol.ts'
+     4	import type { Signed } from './recovery.ts'
+     5	import { STALE, staleReason } from './self-cancel.ts'
+     6	
+     7	/**
+     8	 * 广播一份已取得的签名，Sweeper 与 Dispatcher 共用。付往旧冷地址、会调用已熔断代币或授权已过期的一律不广播：
+     9	 * 崩溃后从签名机取回的旧签名，签出时合规，此刻未必。状态当场向签名机查询，本轮早些时候读到的可能已经过时。
+    10	 * 失败不影响任何状态，下一轮会重播。
+    11	 */
+    12	export async function broadcast(clients: readonly Client[], signer: SignerClient, { proposal, raw }: Signed): Promise<void> {
+    13	  const { id, asset, destination } = proposal
+    14	  try {
+    15	    const [status, { timestamp }] = await Promise.all([signer.status(), clients[0]!.getBlock({ blockTag: 'latest' })])
+    16	    const stale = await staleReason(proposal, raw, status, Number(timestamp))
+    17	    if (stale) return void alert(`stale-signature:${id}`, `${STALE[stale]}，禁止广播旧签名`, { id, asset, destination })
+    18	  } catch (err) {
+    19	    log.warn('无法确认签名是否仍然有效，这一轮不广播', { id, error: errorMessage(err) })
+    20	    return
+    21	  }
+    22	  for (const client of clients) {
+    23	    try {
+    24	      await client.sendRawTransaction({ serializedTransaction: raw })
+    25	      return
+    26	    } catch (err) {
+    27	      const message = errorMessage(err)
+    28	      if (/already known|already imported|known transaction|nonce too low/i.test(message)) return
+    29	      log.warn('广播失败，稍后重试', { id, error: message })
+    30	    }
+    31	  }
+    32	}
+=== src/shared/input.ts
+     1	import { readFileSync } from 'node:fs'
+     2	import { z } from 'zod'
+     3	
+     4	/** 各入口对外部输入的统一处理：出错时只说是哪个参数、哪里不对，绝不回显内容或路径——有人会把密钥填错地方。 */
+     5	
+     6	/** setTimeout 超过 2^31-1 毫秒会立即触发，把轮询变成空转；一天已远大于任何合理的间隔。 */
+     7	const MAX_INTERVAL_MS = 86_400_000
+     8	
+     9	export const intervalMs = (min: number) => z.coerce.number().int().min(min).max(MAX_INTERVAL_MS)
+    10	
+    11	export function checked<T extends z.ZodType>(schema: T, value: unknown, what: string): z.infer<T> {
+    12	  const parsed = schema.safeParse(value)
+    13	  if (!parsed.success) throw new Error(`${what}:\n${z.prettifyError(parsed.error)}`)
+    14	  return parsed.data
+    15	}
+    16	
+    17	/** 读取并校验命令行参数指定的 JSON 文件。JSON.parse 的报错会带上文件开头的几个字符，不能原样抛出。 */
+    18	export function readJsonFile<T extends z.ZodType>(path: string, option: string, schema: T): z.infer<T> {
+    19	  let text: string
+    20	  try {
+    21	    text = readFileSync(path, 'utf8')
+    22	  } catch (err) {
+    23	    throw new Error(`无法读取 ${option} 指定的文件: ${(err as NodeJS.ErrnoException).code ?? '未知原因'}`)
+    24	  }
+    25	  let json: unknown
+    26	  try {
+    27	    json = JSON.parse(text)
+    28	  } catch {
+    29	    throw new Error(`${option} 指定的文件不是合法 JSON`)
+    30	  }
+    31	  return checked(schema, json, `${option} 指定的文件内容错误`)
+    32	}
