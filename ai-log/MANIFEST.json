@@ -6,7 +6,7 @@
     "jsonl_files": 81,
     "sidecar_text_files": 2,
     "jsonl_records": 24072,
-    "bytes_total": 109519787,
+    "bytes_total": 109522385,
     "core_write_files": 12,
     "verification_files": 69
   },
@@ -1635,8 +1635,8 @@
       "file": "audits/62-orchestrator-takehome-3d32fc47.part1.jsonl",
       "format": "antigravity-jsonl",
       "records": 5001,
-      "bytes": 8177745,
-      "sha256": "b23a89015f5aa02e6ca9894b1afd083ab671c67e2993a7da6a00eb384c0a8c96",
+      "bytes": 8180343,
+      "sha256": "39788d98995a8c213083244c5733840c37f8a8b4b9d6f605ef120a52dd8f3f82",
       "models": [
         "gemini-4-neon-xhigh"
       ],
